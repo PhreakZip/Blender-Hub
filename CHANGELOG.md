@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.14.1 — 2026-12-10
+- Window cap raised from 4 to 10 (`BLENDER_HUB_MAX_WINDOWS`), so each agent/model can keep its own window while several work in parallel. ~700 MB of RAM per window; the 1.5 GB free-RAM guard still applies.
+
 ## 0.14.0 — 2026-11-20
 - Live window during long commands: the worker redraws the 3D view while a command runs, at safe points only — after each top-level `bpy.ops` call returns (renders included), on the agent's frame changes, on `link(ob)` and after every turntable view (the panel shows `turntable 5/12`) — so the user sees the model being built and reviewed instead of a frozen window. Never inside an operator, render/bake/composite job, file load or undo, or outside Object Mode (drawing inside the render callback crashed the Vulkan backend). Throttled (`BLENDER_HUB_LIVE_EVERY`, default 0.25 s, plus an adaptive gap on heavy scenes); the watchdog never interrupts a draw. `refresh()` in `hub_exec` for property-only loops. No tokens: nothing goes back to the agent.
 - 163-check suite.

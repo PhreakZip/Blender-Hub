@@ -47,7 +47,7 @@ AUTOSAVE_S = os.environ.get("BLENDER_HUB_AUTOSAVE", "300")
 GUI_DEFAULT = os.environ.get("BLENDER_HUB_GUI_DEFAULT", "1").strip().lower() not in ("0", "false", "no", "off", "")
 
 
-MAX_WINDOWS = int(os.environ.get("BLENDER_HUB_MAX_WINDOWS", "4"))  # windows never idle-exit: separate, lower cap
+MAX_WINDOWS = int(os.environ.get("BLENDER_HUB_MAX_WINDOWS", "10"))  # windows never idle-exit: separate, lower cap
 _FALSE = ("0", "false", "no", "off", "")
 
 

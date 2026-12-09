@@ -35,7 +35,7 @@ Built for Claude (Desktop / Code) and any MCP client. Windows only. No dependenc
 - **Windows 10/11** (the hub uses Windows file locks and process APIs).
 - **Python 3.10+** on PATH (`py -3` or `python`). No pip packages.
 - **Blender 4.2+** (tested on 5.3). Auto-detected from Program Files, Steam, PATH or the `.blend` file association; or set `BLENDER_EXE`.
-- RAM: about **210 MB per idle background worker** and about **700 MB per window** (plus some GPU memory). The hub refuses to start a worker when free RAM is below 1.5 GB, and caps open windows at 4 (`BLENDER_HUB_MAX_WINDOWS`).
+- RAM: about **210 MB per idle background worker** and about **700 MB per window** (plus some GPU memory). The hub refuses to start a worker when free RAM is below 1.5 GB, and caps open windows at 10 (`BLENDER_HUB_MAX_WINDOWS`; ~7 GB of RAM with all 10 open).
 - A desktop session that can open a Blender window (agents work in a visible window by default). On VMs/RDP/remote machines without OpenGL, install with `-Background`.
 
 ## Install (humans)
@@ -230,7 +230,7 @@ Environment variables (set them in the MCP entry's `env`):
 |---|---|---|
 | `BLENDER_EXE` | auto-detect | Blender executable |
 | `BLENDER_HUB_STATE` | `%LOCALAPPDATA%\blender-hub` | registry, logs, autosaves, archives, renders |
-| `BLENDER_HUB_MAX_WINDOWS` | `4` | cap on open windows (they never idle-exit) |
+| `BLENDER_HUB_MAX_WINDOWS` | `10` | cap on open windows (they never idle-exit) |
 | `BLENDER_HUB_MODULES` | — | `NAME=PATH;...` Python files preloaded into every `hub_exec` (see Shared modules) |
 | `BLENDER_HUB_OVERLAY` | `1` | live panel in windows (who is working); `0` hides it |
 | `BLENDER_HUB_GUI_DEFAULT` | `1` | MCP tools open a window unless `gui=false`; `0` makes background the default (the Python API always defaults to background) |
