@@ -1,16 +1,17 @@
 """Checks of windowless modeling: shared render worker, unsaved images, live model export, the app's server and the
 motion test of rigs (hub_measure moves=[...]).
 
-    python tests/test_app.py render | robust | safe | live | export | server | rig | photo | images      (independent parts: they can run at the same time)
+    python tests/test_app.py render | robust | safe | live | export | server | rig | joints | photo | images      (independent parts: they can run at the same time)
     python tests/test_app.py                             (all, one after the other)
 
-Own state folder and ports (temp folder, 9101-12053): never touches a real session. No browser needed.
+Own state folder and ports (temp folder, 9101-12293): never touches a real session. No browser needed.
 """
 import contextlib
 import http.client
 import json
 import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -21,9 +22,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -51,7 +52,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -1064,7 +1065,7 @@ r.animation_data.action.name = "Pop"
     r = go(["Arm y0..20"], 'r = arm(); r.location.z = -2')
     check("a model that does not stand on z=0 has no floor", "ground" not in r, r)
     r = go(["Arm mz-3..0"], 'arm(); bpy.data.objects.remove(bpy.data.objects["post"]); skin(bpy.data.objects["Rig"], box("foot", (.3, .3, .3), (0, 0, .15), "Base"))')
-    check("the clear range ends at the floor", "ground" in r and r["clear"][0].startswith("Arm mz-1.9"), r)
+    check("the clear range ends at the floor", "ground" in r and "all (floor at Arm mz-1.9" in r["clear"][0], r)
     names = """
 r = rig([("Base", None, (0, 0, 0))] + [(n, "Base", (0, 0, 2)) for n in ("Arm (upper left)", "Arm, left", "Arm  two", "Arm x2", "Arm.L.001")])
 skin(r, box("post", (.2, 2, 1), (1.5, 0, .5), "Base"), *[box(n, (1.8, .2, .2), (1.2, 0, 2), n) for n in ("Arm (upper left)", "Arm, left", "Arm  two", "Arm x2", "Arm.L.001")])
@@ -1129,6 +1130,104 @@ bpy.ops.object.select_all(action="DESELECT"); o.select_set(True); r.select_set(T
     stop.set()
     th.join(20)
     check("the app sees the model move during the test", len(seen) >= 3, len(seen))
+
+
+# ================================================================ joints: machines and bodies with a known answer
+R15 = """
+G = args.get("gap", 0.0); LIFT = args.get("lift", 0.0)
+r = rig([("Root", None, (0, 0, LIFT)), ("LowerTorso", "Root", (0, 0, 2.71 + LIFT)), ("UpperTorso", "LowerTorso", (0, 0, 3.11 + LIFT)), ("Head", "UpperTorso", (0, 0, 4.71 + LIFT))]
+    + [x for s, y in (("L", 1), ("R", -1)) for x in (("UpperArm." + s, "UpperTorso", (0, y, 4.47 + LIFT)), ("LowerArm." + s, "UpperArm." + s, (0, y * 1.5, 3.535 + LIFT)),
+    ("UpperLeg." + s, "LowerTorso", (0, y * .5, 2.71 + LIFT)), ("LowerLeg." + s, "UpperLeg." + s, (0, y * .5, 1.5 + LIFT)), ("Foot." + s, "LowerLeg." + s, (0, y * .5, .3 + LIFT)))])
+def b2(n, sz, loc): return box(n, tuple(q - G for q in sz), (loc[0], loc[1], loc[2] + LIFT), n)
+obs = [b2("LowerTorso", (1, 2, .4), (0, 0, 2.91)), b2("UpperTorso", (1, 2, 1.6), (0, 0, 3.91)), b2("Head", (1.2, 1.2, 1.2), (0, 0, 5.31))]
+for s, y in (("L", 1), ("R", -1)):
+    obs += [b2("UpperArm." + s, (1, 1, 1.17), (0, y * 1.5, 4.12)), b2("LowerArm." + s, (1, 1, 1.05), (0, y * 1.5, 3.01)),
+            b2("UpperLeg." + s, (1, 1, 1.21), (0, y * .5, 2.105)), b2("LowerLeg." + s, (1, 1, 1.2), (0, y * .5, .9)), b2("Foot." + s, (1, 1, .3), (0, y * .5, .15))]
+skin(r, *obs)
+"""
+TWO = """
+x, y = args.get("at", (0, 0)); g = args.get("gap", 0); w = args.get("w", (1, 1))
+r = rig([("Up", None, (x, y, 3)), ("Low", "Up", (x, y, 2))]); r.name = "Rig"
+skin(r, box("up", (*w, 1 - g / 2), (x, y, 2.5 + g / 4), "Up"), box("low", (*w, 1 - g / 2), (x, y, 1.5 - g / 4), "Low"))
+"""
+PISTON = """
+out = args["out"]; r = rig([("Base", None, (0, 0, 0)), ("Rod", "Base", (0, 0, 1.2))])
+skin(r, cyl("base", .15, 1.2, (0, 0, .6), "Base"), cyl("rod", .08, 1, (0, 0, .7 + out), "Rod"))
+"""
+DOOR = """
+r = rig([("Frame", None, (0, 0, 0)), ("Door", "Frame", (-.5, .05, 0))]); f = box("frame", (1.4, .3, 2.2), (0, 0, 1.1)); c = box("hole", (1, 1, 2), (0, 0, 1))
+m = f.modifiers.new("b", "BOOLEAN"); m.object = c; m.solver = "EXACT"; bpy.context.view_layer.objects.active = f; bpy.ops.object.modifier_apply(modifier="b"); bpy.data.objects.remove(c)
+f.vertex_groups.new(name="Frame").add(range(len(f.data.vertices)), 1, "REPLACE"); g = args.get("gap", 0); skin(r, f, box("leaf", (1 - g, .1, 2 - g), (0, 0, 1), "Door"))
+"""
+JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), clear range of the first move or None
+    ("two blocks", TWO, {}, ["Low y0..90"], None, None), ("two blocks elsewhere", TWO, {"at": (.3, .7)}, ["Low y0..90"], None, None), ("two blocks, third place", TWO, {"at": (0, 1.5)}, ["Low y0..90"], None, None),
+    ("two blocks, gap .01", TWO, {"gap": .01}, ["Low y0..90"], None, None), ("two blocks, gap .03", TWO, {"gap": .03}, ["Low y-90..0"], None, None), ("bent to 110", TWO, {}, ["Low y0..110"], None, None),
+    ("paper doll elbow", TWO, {"w": (1, .3)}, ["Low y0..90"], None, None), ("flat hinge across", TWO, {"w": (.3, 1)}, ["Low y0..90"], None, None),
+    ("folded into itself", TWO, {}, ["Low y0..170"], ["Up>Low"], (100, 165)),
+    ("R15 arms", R15, {"lift": 1}, ["UpperArm.L y-90..90", "UpperArm.R y-90..90", "UpperArm.L x0..90", "UpperArm.R x-90..0"], None, None),
+    ("R15 arms with gaps", R15, {"lift": 1, "gap": .02}, ["UpperArm.L x0..90", "UpperArm.R x-90..0", "UpperArm.L y-90..90"], None, None),
+    ("R15 elbow and knee", R15, {"lift": 1}, ["LowerArm.L y-100..0", "LowerArm.R y-100..0", "LowerLeg.L y0..100"], None, None), ("R15 elbow and knee with gaps", R15, {"lift": 1, "gap": .02}, ["LowerArm.L y-100..0", "LowerLeg.L y0..100"], None, None),
+    ("R15 head and torso", R15, {"lift": 1}, ["Head z-70..70", "Head y-20..20", "UpperTorso y-10..10"], None, None),
+    ("R15 leg", R15, {"lift": 1}, ["UpperLeg.L y-60..60"], None, None),
+    ("R15 arm into the torso", R15, {"lift": 1}, ["UpperArm.L x-60..0"], ["+", "UpperTorso>UpperArm.L", "UpperTorso>LowerArm.L"], (-14, 0)),
+    ("canopy", 'r = rig([("Body", None, (0, 0, 0)), ("Lever", "Body", (0, 0, 1))]); bpy.ops.mesh.primitive_uv_sphere_add(radius=1.2, location=(0, 0, 1.2)); g = bpy.context.object; g.name = "glass"; g.vertex_groups.new(name="Body").add(range(len(g.data.vertices)), 1, "REPLACE"); skin(r, g, box("lever", (.08, .08, .6), (0, 0, 1.3), "Lever"))',
+     {}, ["Lever x-60..60"], None, None),
+    ("a long lever through the canopy", 'r = rig([("Body", None, (0, 0, 0)), ("Lever", "Body", (0, 0, .3))]); bpy.ops.mesh.primitive_uv_sphere_add(radius=1.2, location=(0, 0, 1.2)); g = bpy.context.object; g.name = "glass"; g.vertex_groups.new(name="Body").add(range(len(g.data.vertices)), 1, "REPLACE"); skin(r, g, box("lever", (.08, .08, 1.7), (0, 0, 1.2), "Lever"))',
+     {}, ["Lever x-60..60"], ["Body>Lever"], None),
+    ("arm in a room", 'r = arm(); bpy.data.objects.remove(bpy.data.objects["post"]); box("room", (12, 12, 8), (0, 0, 3.9))', {}, ["Arm y-40..0"], None, None),
+    ("body under a sky", R15 + 'bpy.ops.mesh.primitive_uv_sphere_add(radius=20)', {"lift": 1}, ["UpperArm.L y-90..90"], None, None),
+    *[(f"piston, end {o} out", PISTON, {"out": o}, ["Rod mz0..0.6"], None, None) for o in (-.05, -.01, 0, .02, .05, .2)],
+    ("piston bent out of its cylinder", PISTON, {"out": .1}, ["Rod y0..60"], ["Base>Rod"], (0, 25)),
+    ("piston pushed out sideways", PISTON, {"out": 0}, ["Rod mx0..0.4"], ["Base>Rod"], None),
+    *[(f"magazine, {o} out", 'r = rig([("Grip", None, (0, 0, 0)), ("Mag", "Grip", (0, 0, 0))]); o = args["out"]; skin(r, box("grip", (.4, .25, 1), (0, 0, .5), "Grip"), box("mag", (.2, .1, .6), (0, 0, .3 - o), "Mag"))', {"out": o}, ["Mag mz-0.5..0"], None, None) for o in (0, .01, .05, .1)],
+    ("trap spikes", 'r = rig([("Base", None, (0, 0, 0)), ("Sp", "Base", (0, 0, .5))]); skin(r, box("base", (2, 2, .8), (0, 0, .4), "Base"), *[cyl(f"s{i}", .06, .6, (i % 4 * .4 - .6, i // 4 * .4 - .6, .5), "Sp", n=6) for i in range(16)])', {}, ["Sp mz0..0.5"], None, None),
+    ("door that fits exactly", DOOR, {}, ["Door z0..90"], None, None), ("door with a gap", DOOR, {"gap": .01}, ["Door z0..90"], None, None), ("door against its frame", DOOR, {}, ["Door z-90..0"], ["Frame>Door"], (-10, 0)),
+    ("boom and a wall far away", 'r = rig([("Post", None, (0, 0, 0)), ("Boom", "Post", (0, 0, 1))]); skin(r, box("post", (.3, .3, .8), (0, 0, .4), "Post"), box("boom", (6, .15, .15), (3, 0, 1), "Boom")); box("wall", (3, .2, 2), (0, 4.5, 1))', {}, ["Boom z0..90"], ["Boom>wall"], (40, 89)),
+    ("boom lifting off its cradle", 'r = rig([("Base", None, (0, 0, 0)), ("Boom", "Base", (0, 0, 1))]); skin(r, box("e1", (.4, .1, 1.3), (0, .2, .65), "Base"), box("e2", (.4, .1, 1.3), (0, -.2, .65), "Base"), box("cradle", (.3, .4, .9), (2, 0, .45), "Base"), box("boom", (3, .2, .2), (1.3, 0, 1), "Boom"))',
+     {}, ["Boom y-60..0"], None, None),
+    ("jaw closed on its teeth", 'r = rig([("Skull", None, (0, 0, 2)), ("Jaw", "Skull", (-.5, 0, 1.9))]); skin(r, box("skull", (1.2, 1, .7), (0, 0, 2.4), "Skull"), *[box(f"t{i}", (.08, .08, .1), (.5, -.4 + .2 * i, 2), "Skull") for i in range(5)], box("jaw", (1.1, .9, .2), (.04, 0, 1.85), "Jaw"))',
+     {}, ["Jaw y0..35"], None, None),
+    ("a neighbour that comes off", TWO, {}, ["Up z0..10, Low mx1.2"], None, None),
+    ("a leg on the floor", R15, {}, ["UpperLeg.L y-60..60"], None, None),
+    ("smooth elbow with one pinched face", 'r = rig([("Up", None, (0, 0, 1)), ("Low", "Up", (1, 0, 1))])\no = cyl("arm", .22, 2, (1, 0, 1), None, (0, math.pi / 2, 0), 24); bpy.context.view_layer.objects.active = o; bpy.ops.object.mode_set(mode="EDIT"); bpy.ops.mesh.select_all(action="SELECT"); bpy.ops.mesh.bisect\nbm = bmesh.from_edit_mesh(o.data)\nfor i in range(1, 40): bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:], plane_co=(i / 20, 0, 1), plane_no=(1, 0, 0))\nbmesh.update_edit_mesh(o.data); bpy.ops.object.mode_set(mode="OBJECT")\na, b = o.vertex_groups.new(name="Up"), o.vertex_groups.new(name="Low")\nfor v in o.data.vertices:\n    k = min(max((v.co.x - .7) / .6, 0), 1); a.add([v.index], 1 - k, "REPLACE"); b.add([v.index], k, "REPLACE")\nskin(r, o)',
+     {}, ["Low y-100..0"], None, None),
+]
+
+
+def part_joints(hub, H):
+    H.start_worker("j1")
+    t = lease(H, "j1", ttl=3000)
+    for name, build, args, moves, bad, rng in JOINT_CASES:
+        run(H, "j1", t, RIG + build, args=args)
+        r = H.rig_test("j1", token=t, moves=moves)
+        r = r.get("result") or r
+        got = sorted(x.split(" ")[0] for x in r.get("cross", []))
+        want = sorted(bad or [])
+        ok = (set(want) - {"+"} <= set(got) if "+" in want else [sorted(x.split(">")) for x in got] == [sorted(x.split(">")) for x in want]) and r.get("ok") == (not bad) and "open" not in r
+        if ok and rng:
+            m = re.search(r"([\d.-]+)\.\.([\d.-]+) of", r["clear"][0])
+            ok = bool(m) and rng[0] <= max((float(m.group(1)), float(m.group(2))), key=abs) <= rng[1]
+        check(f"{name}: {moves[0]}" + ("" if not args else f" {args}"), ok, r)
+    # a full turn past thin things
+    import random
+    rnd, miss = random.Random(5), []
+    for w in (.02, .03, .04):
+        for _ in range(6):
+            a, d = rnd.uniform(0, math.tau), rnd.uniform(1.5, 2.9)
+            run(H, "j1", t, RIG + f'r = rig([("Base", None, (0, 0, 0)), ("Fan", "Base", (0, 0, 2))]); skin(r, box("blade", (3, {w}, .15), (1.5, 0, 2), "Fan"), box("post", ({w}, {w}, 3), ({d * math.cos(a)}, {d * math.sin(a)}, 1.5), "Base"))')
+            r = H.rig_test("j1", token=t, moves=["Fan spin(0,0,1)"])["result"]
+            if r["ok"]:
+                miss.append((w, round(math.degrees(a), 2), round(d, 2)))
+    check("thin blades and thin posts at any angle", len(miss) == 0, miss)
+    run(H, "j1", t, RIG + R15)
+    r = H.rig_test("j1", token=t, moves=["UpperLeg.L y-60..60"])["result"]
+    check("the floor is told apart from a crossing", r["ok"] and "all (floor at" in r["clear"][0] and "ground" in r, r)
+    run(H, "j1", t, 'b = bpy.data.objects["Rig"].pose.bones["UpperLeg.L"]; b.rotation_mode = "XYZ"; b.keyframe_insert("rotation_euler", frame=1); b.rotation_euler = (1, 0, 0); b.keyframe_insert("rotation_euler", frame=10); bpy.data.objects["Rig"].animation_data.action.name = "Step"')
+    r = H.rig_test("j1", token=t, moves=["Step"])["result"]
+    check("in an animation the floor is a fault", not r["ok"] and "ground" in r, r)
+    run(H, "j1", t, RIG + 'arm(); bpy.data.objects.remove(bpy.data.objects["post"]); bpy.ops.mesh.primitive_grid_add(x_subdivisions=460, y_subdivisions=460, size=1, location=(1.7, 0, .9), rotation=(0, math.pi / 2, 0)); bpy.context.object.name = "heavy"')
+    r = H.rig_test("j1", token=t, moves=["Arm y0..60"])["result"]
+    check("a loose mesh too heavy to test is not passed over", not r["ok"] and "heavy" in r.get("cut", ""), r)
 
 
 # ================================================================ photo
