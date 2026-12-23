@@ -5,6 +5,7 @@
 .EXAMPLE
   powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Test
   powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeCode
+  powershell -ExecutionPolicy Bypass -File install.ps1 -App       # only the app: BlenderHub.exe + desktop shortcut
   powershell -ExecutionPolicy Bypass -File install.ps1 -Check
   powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Uninstall
 #>
@@ -18,6 +19,9 @@ param(
   [switch]$Uninstall,
   [switch]$Yes,
   [switch]$Background,
+  [switch]$Windows,
+  [switch]$App,
+  [switch]$NoApp,
   [string[]]$Module,
   [string]$Blender,
   [string]$Config,
@@ -64,6 +68,9 @@ if ($Test)          { $a += "--test" }
 if ($Uninstall)     { $a += "--uninstall" }
 if ($Yes)           { $a += "--yes" }
 if ($Background)    { $a += "--background" }
+if ($Windows)       { $a += "--windows" }
+if ($App)           { $a += "--app" }
+if ($NoApp)         { $a += "--no-app" }
 foreach ($m in $Module) { $a += @("--module", $m) }
 if ($Blender)       { $a += @("--blender", $Blender) }
 if ($Config)        { $a += @("--config", $Config) }

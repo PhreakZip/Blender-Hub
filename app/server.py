@@ -1,0 +1,668 @@
+"""Blender Hub app: local server + window. Standard library only.
+
+    pythonw app/server.py --open              # what BlenderHub.exe runs: start (or focus) the app
+    pythonw app/server.py --auto --state DIR  # what the hub runs when an agent starts working without a window
+    python  app/server.py --serve             # server only, prints the address (tests, any browser)
+
+It is a VIEWER. It reads the hub's registry, asks each worker for its status and its model (worker.py: live_watch /
+live_blob) and serves them to one page. It never leases a worker, never runs code in Blender and never writes to the
+registry. While no page is visible it watches nothing, and it exits by itself when the page is closed.
+
+Only this computer can reach it (127.0.0.1) and only a page that has the token: exact Host, same Origin, bearer token.
+Worker secrets and lease tokens never leave this process.
+"""
+import contextlib
+import ctypes
+import glob
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATIC = os.path.join(HERE, "static")
+VERSION = "0.15.0"
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+TITLE = "Blender Hub"
+QUIET_AFTER_CLOSE_S = 8 * 3600   # the user closed the app: agents do not pop it up again for this long
+KEEP_FINISHED = 24               # finished models that stay on the bench
+CACHE_MB = 768
+MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+        ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
+BLOB_RE = re.compile(r"[gt]_[0-9a-f]{32}")
+JOB_RE = re.compile(r"[A-Za-z0-9_\-]{1,32}@\d{6,20}")
+
+
+def _arg(name, default=None):
+    a = sys.argv
+    return a[a.index(name) + 1] if name in a and a.index(name) + 1 < len(a) else default
+
+
+def _load(path, empty):
+    for i in range(8):
+        try:
+            with open(path, encoding="utf-8") as f:
+                return json.load(f)
+        except FileNotFoundError:
+            return empty
+        except (OSError, ValueError):
+            time.sleep(0.01 * (i + 1))
+    return empty
+
+
+def _store(path, data):
+    tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    raw = data if isinstance(data, bytes) else json.dumps(data).encode("utf-8")
+    with open(tmp, "wb") as f:
+        f.write(raw)
+    for i in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.01 * (i + 1))
+    with contextlib.suppress(OSError):
+        os.remove(tmp)
+
+
+def state_dir():
+    """The hub's state folder. An MCP client installed from the Microsoft Store gets a private %LOCALAPPDATA%, so a
+    program started from the desktop would look in the wrong place: the installer writes the real path in launcher.json."""
+    d = _arg("--state") or _load(os.path.join(HERE, "launcher.json"), {}).get("state") or os.environ.get("BLENDER_HUB_STATE") \
+        or os.path.join(os.environ.get("LOCALAPPDATA", HERE), "blender-hub")
+    os.makedirs(d, exist_ok=True)
+    return os.path.realpath(d)
+
+
+STATE = state_dir()
+CACHE = os.path.join(STATE, "app-cache")
+APP_FILE = os.path.join(STATE, "app.json")        # {port, token, pid} of the running server
+PREFS = os.path.join(STATE, "app-prefs.json")     # {closed_at}
+
+
+# ---------------------------------------------------------------- workers
+class Link:
+    """One connection to a worker (one request at a time)."""
+
+    def __init__(self, port, secret, timeout):
+        self.secret = secret
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+        self.f = self.sock.makefile("rwb")
+
+    def ask(self, **req):
+        self.f.write((json.dumps(dict(req, secret=self.secret)) + "\n").encode())
+        self.f.flush()
+        line = self.f.readline()
+        if not line:
+            raise ConnectionError("closed")
+        r = json.loads(line)
+        if "bytes" in r:
+            data = self.f.read(r["bytes"]) if r["bytes"] else b""
+            if len(data) != r["bytes"]:
+                raise ConnectionError("closed mid-blob")
+            return data if r.get("ok") else None
+        if not r.get("ok"):
+            raise RuntimeError(r.get("error"))
+        return r["result"]
+
+    def close(self):
+        with contextlib.suppress(Exception):
+            self.f.close()
+        with contextlib.suppress(Exception):
+            self.sock.close()
+
+
+def _blob_path(bid):
+    return os.path.join(CACHE, "blobs", bid[2:4], bid)
+
+
+def _public(name, st):
+    """What the page may see of a worker. Everything else (secrets, tokens, paths, keys) stays here."""
+    info = st.get("agents_info") or {}
+    last = st.get("agent_last") or {}
+    names = sorted(set(st.get("agents") or []) | set(info), key=lambda a: -(last.get(a) or 0))
+    agents = [{"name": a, "task": (info.get(a) or {}).get("task"), "step": (info.get(a) or {}).get("step"),
+               "step_at": (info.get(a) or {}).get("step_at"), "live": a in (st.get("agents") or []),
+               "stats": (info.get(a) or {}).get("stats")} for a in names[:12]]
+    parts = [{"label": p["label"], "mode": p["mode"]} for p in st.get("participants") or []]
+    file = os.path.basename(st["file"]) if st.get("file") else None
+    return {"worker": name, "gui": bool(st.get("gui")), "file": file, "labels": parts, "agents": agents,
+            "busy": st.get("busy"), "busy_since": round(st["busy_since"], 1) if st.get("busy_since") else None,
+            "overdue": (st.get("busy_overdue_s") or -1) > 60, "progress": st.get("progress"),
+            "rendering": st.get("rendering") or 0, "objects": st.get("objects"),
+            "ram": int(round((st.get("rss_mb") or 0) / 20.0) * 20), "ended": st.get("ended"),
+            "last_at": round(max([*last.values(), 0]) or st.get("last_activity") or 0, 1),
+            "history": (st.get("history") or [])[-60:], "view": st.get("view") or {}, "live_error": st.get("live_error"),
+            "live": st.get("live") or {}, "old": "history" not in st}
+
+
+class Bench:
+    """Every model being worked on, plus the last finished ones. `rev` grows on every visible change."""
+
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.rev = 1
+        self.jobs = {}      # jid -> {"pub", "mseq", "manifest", "state", "sheet"}
+        self.reg = {}       # jid -> registry entry (secret inside: never leaves)
+        self.want = {}      # jid -> (level, until)
+        self.watchers = {}  # jid -> thread
+        self.links = {}
+        self.client_at = 0.0
+        self.visible_until = 0.0
+        self.had_client = False
+        self.bye_at = 0.0
+        self._restore()
+
+    # ---- finished jobs on disk
+    def _job_file(self, jid):
+        return os.path.join(CACHE, "jobs", jid.replace("@", "~") + ".json")
+
+    def _restore(self):
+        os.makedirs(os.path.join(CACHE, "jobs"), exist_ok=True)
+        os.makedirs(os.path.join(CACHE, "blobs"), exist_ok=True)
+        files = sorted(glob.glob(os.path.join(CACHE, "jobs", "*.json")), key=os.path.getmtime, reverse=True)
+        for p in files[KEEP_FINISHED:]:
+            with contextlib.suppress(OSError):
+                os.remove(p)
+        used = set()
+        for p in files[:KEEP_FINISHED]:
+            d = _load(p, None)
+            jid = os.path.basename(p)[:-5].replace("~", "@")
+            if not d or not d.get("pub") or not JOB_RE.fullmatch(jid):
+                continue
+            self.jobs[jid] = {"pub": d["pub"], "manifest": d.get("manifest"), "mseq": 1 if d.get("manifest") else 0,
+                              "state": "closed", "sheet": d.get("sheet"), "end": d.get("end"), "born": d.get("born")}
+            used |= self._refs(d.get("manifest"))
+        blobs = []
+        for p in glob.glob(os.path.join(CACHE, "blobs", "*", "*")):
+            with contextlib.suppress(OSError):
+                blobs.append((os.path.getatime(p), os.path.getsize(p), p))
+        total = sum(b[1] for b in blobs)
+        for at, size, p in sorted(blobs):  # oldest first, never what a kept job shows
+            stale = time.time() - at > 3 * 86400
+            if os.path.basename(p) in used or not (stale or total > CACHE_MB * 2 ** 20):
+                continue
+            with contextlib.suppress(OSError):
+                os.remove(p)
+                total -= size
+
+    @staticmethod
+    def _refs(manifest):
+        out = set()
+
+        def walk(v):
+            if isinstance(v, dict):
+                if isinstance(v.get("tex"), str):
+                    out.add(v["tex"])
+                for x in v.values():
+                    walk(x)
+        for n in (manifest or {}).get("nodes") or []:
+            if n.get("g"):
+                out.add(n["g"])
+        walk((manifest or {}).get("mats") or {})
+        return out
+
+    def _save(self, jid):
+        j = self.jobs[jid]
+        with contextlib.suppress(OSError):
+            _store(self._job_file(jid), {"pub": j["pub"], "manifest": j["manifest"], "sheet": j.get("sheet"),
+                                         "end": j.get("end"), "born": j.get("born")})
+
+    def bump(self):
+        with self.cv:
+            self.rev += 1
+            self.cv.notify_all()
+
+    # ---- status of every worker, once a second while a page is open
+    def poll(self):
+        reg = _load(os.path.join(STATE, "registry.json"), {})
+        alive, changed = set(), False
+        for name, w in list(reg.items()):
+            if not w.get("pid"):
+                continue
+            jid = f"{name}@{int(w.get('started', 0) * 1000)}"
+            alive.add(jid)
+            self.reg[jid] = w
+            try:
+                link = self.links.get(jid)
+                if link is None:
+                    link = self.links[jid] = Link(w["port"], w["secret"], 4)
+                st = link.ask(cmd="status", app=True)
+                if st.get("name") != name:
+                    raise ConnectionError("another worker answers there")
+                pub, state = _public(name, st), "on"
+            except (OSError, ValueError, RuntimeError):
+                old = self.links.pop(jid, None)
+                if old:
+                    old.close()
+                old_j = self.jobs.get(jid)
+                if old_j is None:
+                    continue
+                misses = old_j["misses"] = old_j.get("misses", 0) + 1
+                if misses < 3:
+                    continue
+                pub, state = old_j["pub"], "closed"
+            j = self.jobs.setdefault(jid, {"pub": None, "manifest": None, "mseq": 0, "state": None, "sheet": None,
+                                           "born": w.get("started")})
+            if state == "on":
+                j["misses"] = 0
+                j["pub_full"] = pub
+                sheet_ev = next((e["at"] for e in reversed(pub["history"]) if e["cmd"] in ("turntable", "screenshot")), None)
+                if sheet_ev != j.get("sheet_ev") or j.get("sheet") is None and pub["old"]:
+                    j["sheet_ev"] = sheet_ev
+                    j["look_until"] = time.time() + 900  # the picture arrives a little after the event
+                if j.get("look_until", 0) > time.time() and (pub["rendering"] or time.time() - (sheet_ev or 0) < 30):
+                    new = self._sheet(name, w.get("started", 0))
+                    if new and new != j["sheet"]:
+                        j["sheet"], changed = new, True
+            if pub != j["pub"] or state != j["state"]:
+                if state == "closed" and j["state"] != "closed":
+                    j["end"] = time.time()
+                j["pub"], j["state"], changed = pub, state, True
+        for jid, j in list(self.jobs.items()):
+            if jid not in alive and j["state"] != "closed":  # the Blender process is gone
+                j["state"], j["end"], changed = "closed", time.time(), True
+                self.reg.pop(jid, None)
+                link = self.links.pop(jid, None)
+                if link:
+                    link.close()
+                self._save(jid)
+        if changed:
+            self.bump()
+
+    @staticmethod
+    def _sheet(name, since):
+        best = None
+        with contextlib.suppress(OSError):
+            for e in os.scandir(os.path.join(STATE, "renders", name)):
+                if e.name.endswith("_sheet.png"):
+                    m = e.stat().st_mtime
+                    if m >= since and (best is None or m > best["at"]):
+                        best = {"at": round(m, 2), "file": e.path}
+        return best
+
+    # ---- the live model of the jobs the page is showing
+    def set_want(self, watch):
+        until = time.time() + 40
+        with self.cv:
+            for jid, level in watch.items():
+                self.want[jid] = (level, until)
+            for jid in [k for k in self.want if k not in watch]:
+                self.want.pop(jid)
+        for jid in watch:
+            t = self.watchers.get(jid)
+            if (t is None or not t.is_alive()) and jid in self.reg and self.jobs.get(jid, {}).get("state") == "on" \
+                    and not self.jobs[jid]["pub"]["old"]:
+                t = self.watchers[jid] = threading.Thread(target=self._watch, args=(jid,), daemon=True)
+                t.start()
+
+    def _wanted(self, jid):
+        w = self.want.get(jid)
+        return w[0] if w and w[1] > time.time() and jid in self.reg else None
+
+    def _watch(self, jid):
+        w = self.reg.get(jid)
+        epoch, since, fresh, link = None, 0, True, None
+        try:
+            while w:
+                level = self._wanted(jid)
+                if not level:
+                    return
+                if link is None:
+                    link = Link(w["port"], w["secret"], 60)
+                r = link.ask(cmd="live_watch", level=level, epoch=epoch, since=since, wait=8, fresh=fresh)
+                fresh = False
+                m = r.get("manifest")
+                if not m:
+                    continue
+                epoch, since = r["epoch"], r["seq"]
+                lost = False
+                for bid in self._refs(m):
+                    if not BLOB_RE.fullmatch(bid) or os.path.exists(_blob_path(bid)):
+                        continue
+                    data = link.ask(cmd="live_blob", blob=bid)
+                    if data is None:
+                        lost = True
+                        break
+                    os.makedirs(os.path.dirname(_blob_path(bid)), exist_ok=True)
+                    _store(_blob_path(bid), data)
+                if lost:  # another reader took it, or a newer publish replaced it: ask for everything again
+                    fresh = True
+                    time.sleep(0.3)
+                    continue
+                j = self.jobs[jid]
+                j["manifest"], j["mseq"] = m, j["mseq"] + 1
+                self._save(jid)
+                self.bump()
+                time.sleep(0.15 if level == "full" else 1.0)
+        except (OSError, ValueError, RuntimeError, KeyError):
+            time.sleep(1.0)
+        finally:
+            if link:
+                link.close()
+
+    def view(self):
+        out = []
+        for jid, j in self.jobs.items():
+            if not j["pub"]:
+                continue
+            out.append(dict(j["pub"], id=jid, state=j["state"], mseq=j["mseq"], born=j.get("born"), end=j.get("end"),
+                            sheet=(j["sheet"] or {}).get("at")))
+        out.sort(key=lambda j: j["born"] or 0)
+        return out
+
+    def loop(self, stop):
+        t0 = time.time()
+        while True:
+            now = time.time()
+            if self.had_client and now - self.client_at > 40 or not self.had_client and now - t0 > 120:
+                stop()
+                return
+            if now < self.visible_until:
+                with contextlib.suppress(Exception):
+                    self.poll()
+                time.sleep(1.0)
+            else:
+                time.sleep(0.5)
+
+
+# ---------------------------------------------------------------- http
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "BlenderHub"
+    sys_version = ""
+    bench = token = port = None
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, body=b"", ctype="application/json", cache="no-store"):
+        if not isinstance(body, bytes):
+            body = json.dumps(body, separators=(",", ":")).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Content-Security-Policy", "default-src 'self'; img-src 'self' blob: data:; style-src 'self' 'unsafe-inline'; "
+                         "object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _allowed(self, api):
+        me = f"127.0.0.1:{self.port}"
+        if self.headers.get("Host") != me:  # another name pointing here (DNS rebinding)
+            return False
+        origin = self.headers.get("Origin")
+        if origin and origin != f"http://{me}":
+            return False
+        if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
+            return False
+        if api:
+            got = self.headers.get("Authorization") or ""
+            return secrets.compare_digest(got.encode(), f"Bearer {self.token}".encode())
+        return True
+
+    def do_GET(self):
+        path = self.path.split("?", 1)[0]
+        api = path.startswith("/api/")
+        if not self._allowed(api):
+            return self._send(403, {"error": "forbidden"})
+        if not api:
+            return self._static(path)
+        parts = path.split("/")[2:]
+        b = self.bench
+        if parts == ["ping"]:
+            return self._send(200, {"app": "blender-hub", "version": VERSION, "client": time.time() - b.client_at < 15})
+        if len(parts) == 2 and parts[0] == "blob" and BLOB_RE.fullmatch(parts[1]):
+            try:
+                with open(_blob_path(parts[1]), "rb") as f:
+                    data = f.read()
+            except OSError:
+                return self._send(404, {"error": "gone"})
+            return self._send(200, data, "application/octet-stream", "private, max-age=31536000, immutable")
+        if len(parts) == 2 and parts[0] in ("manifest", "sheet") and JOB_RE.fullmatch(parts[1]):
+            j = b.jobs.get(parts[1])
+            if j and parts[0] == "manifest" and j["manifest"]:
+                return self._send(200, dict(j["manifest"], mseq=j["mseq"]))
+            if j and parts[0] == "sheet" and j["sheet"]:
+                with contextlib.suppress(OSError):
+                    with open(j["sheet"]["file"], "rb") as f:
+                        return self._send(200, f.read(), "image/png")
+        return self._send(404, {"error": "not found"})
+
+    do_HEAD = do_GET
+
+    def _static(self, path):
+        name = "index.html" if path == "/" else path.lstrip("/")
+        if not re.fullmatch(r"[a-z0-9_]+\.(html|js|css|svg|png|ico)", name):
+            return self._send(404, {"error": "not found"})
+        try:
+            with open(os.path.join(STATIC, name), "rb") as f:
+                return self._send(200, f.read(), MIME[os.path.splitext(name)[1]], "no-cache")
+        except OSError:
+            return self._send(404, {"error": "not found"})
+
+    def do_POST(self):
+        if not self._allowed(True):
+            return self._send(403, {"error": "forbidden"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            if not 0 <= n <= 65536:
+                raise ValueError
+            req = json.loads(self.rfile.read(n) or b"{}")
+            assert isinstance(req, dict)
+        except (ValueError, AssertionError):
+            self.close_connection = True
+            return self._send(400, {"error": "bad request"})
+        b = self.bench
+        if self.path == "/api/state":
+            now = time.time()
+            first = not b.had_client or now - b.client_at > 30
+            b.client_at, b.had_client = now, True
+            if first:
+                with contextlib.suppress(OSError):
+                    _store(PREFS, dict(_load(PREFS, {}), closed_at=0))
+            if req.get("visible"):
+                b.visible_until = now + 30
+                watch = req.get("watch") if isinstance(req.get("watch"), dict) else {}
+                b.set_want({k: ("full" if v == "full" else "thumb") for k, v in list(watch.items())[:40] if JOB_RE.fullmatch(str(k))})
+            else:
+                b.visible_until = 0
+                b.set_want({})
+            since = int(req.get("since") or 0)
+            with b.cv:
+                b.cv.wait_for(lambda: b.rev > since, timeout=min(max(float(req.get("wait") or 0), 0), 20))
+                rev = b.rev
+            if b.bye_at < now:  # not the last request of a page that was closed meanwhile
+                b.client_at = time.time()
+            return self._send(200, {"rev": rev, "now": time.time(), "version": VERSION, "jobs": b.view() if rev > since else None})
+        if self.path == "/api/forget":  # remove a finished card from the bench (the .blend and autosaves stay)
+            jid = str(req.get("job"))
+            j = b.jobs.get(jid) if JOB_RE.fullmatch(jid) else None
+            if not j or j["state"] != "closed":
+                return self._send(409, {"error": "still open"})
+            b.jobs.pop(jid)
+            with contextlib.suppress(OSError):
+                os.remove(b._job_file(jid))
+            b.bump()
+            return self._send(200, {})
+        if self.path == "/api/bye":
+            b.bye_at = time.time()
+            b.client_at = time.time() - 25  # a reload comes back within seconds
+            b.visible_until = 0
+            b.set_want({})
+            with contextlib.suppress(OSError):
+                _store(PREFS, dict(_load(PREFS, {}), closed_at=time.time()))
+            return self._send(200, {})
+        return self._send(404, {"error": "not found"})
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+    def handle_error(self, *a):  # a page that navigates away mid-answer is not an error
+        pass
+
+
+# ---------------------------------------------------------------- window
+def _running():
+    """{port, token} of a live server for this state folder, or None."""
+    import urllib.request
+    a = _load(APP_FILE, {})
+    if not a.get("port"):
+        return None
+    try:
+        q = urllib.request.Request(f"http://127.0.0.1:{a['port']}/api/ping", headers={"Authorization": f"Bearer {a['token']}"})
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q, timeout=2) as r:
+            d = json.loads(r.read())
+        return dict(a, client=d.get("client")) if d.get("app") == "blender-hub" else None
+    except Exception:
+        return None
+
+
+def _app_windows():
+    u = ctypes.windll.user32
+    found = []
+    proto = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+    def each(h, _):
+        cls, txt = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(256)
+        u.GetClassNameW(ctypes.c_void_p(h), cls, 64)
+        u.GetWindowTextW(ctypes.c_void_p(h), txt, 256)
+        if cls.value.startswith("Chrome_WidgetWin") and txt.value.endswith(TITLE) and u.IsWindowVisible(ctypes.c_void_p(h)):
+            found.append(h)
+        return True
+    u.EnumWindows(proto(each), None)
+    return found
+
+
+def _focus_window():
+    """Brings an open app window to the front. True if there was one."""
+    u = ctypes.windll.user32
+    found = _app_windows()
+    for h in found[:1]:
+        if u.IsIconic(ctypes.c_void_p(h)):
+            u.ShowWindow(ctypes.c_void_p(h), 9)
+        u.SetForegroundWindow(ctypes.c_void_p(h))
+    return bool(found)
+
+
+def _keep_focus(prev, seconds=8.0):
+    """Edge activates its new window whatever it is told. When an agent (not the user) opened the app, the window the
+    user was typing in gets the keyboard back right away and the app stays behind it."""
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    u.GetForegroundWindow.restype = ctypes.c_void_p
+    t0, back = time.time(), 0
+    while time.time() - t0 < seconds and back < 3:
+        cur = u.GetForegroundWindow()
+        if cur and cur != prev and cur in _app_windows():
+            me, his = k.GetCurrentThreadId(), u.GetWindowThreadProcessId(ctypes.c_void_p(cur), None)
+            u.AttachThreadInput(me, his, True)
+            u.SetForegroundWindow(ctypes.c_void_p(prev))
+            u.AttachThreadInput(me, his, False)
+            back += 1
+        time.sleep(0.01)
+
+
+def _edge():
+    for base in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles"), os.environ.get("LOCALAPPDATA")):
+        p = os.path.join(base or "", "Microsoft", "Edge", "Application", "msedge.exe")
+        if base and os.path.isfile(p):
+            return p
+    return shutil.which("msedge")
+
+
+def open_window(port, token, quiet):
+    url = f"http://127.0.0.1:{port}/#{token}"
+    exe = _edge()
+    if not exe:  # no Edge: the default browser shows the same page
+        os.startfile(url)
+        return
+    if quiet:
+        u = ctypes.windll.user32
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        prev = u.GetForegroundWindow()
+        if prev:
+            threading.Thread(target=_keep_focus, args=(prev,), daemon=True).start()
+    subprocess.Popen([exe, f"--app={url}", f"--user-data-dir={os.path.join(STATE, 'app-window')}", "--no-first-run",
+                      "--no-default-browser-check", "--disable-extensions", "--disable-sync", "--disable-background-networking",
+                      "--disable-component-update", "--window-size=1440,900"],
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def serve(window, quiet=False):
+    bench = Bench()
+    base = int(os.environ.get("BLENDER_HUB_PORT_BASE", "9881")) + 221
+    srv = None
+    for port in range(base, base + 12):
+        try:
+            srv = Server(("127.0.0.1", port), Handler)
+            break
+        except OSError:
+            continue
+    if srv is None:
+        raise RuntimeError("no free port for the app")
+    Handler.bench, Handler.port, Handler.token = bench, srv.server_address[1], secrets.token_urlsafe(24)
+    _store(APP_FILE, {"port": Handler.port, "token": Handler.token, "pid": os.getpid()})
+    if "--serve" in sys.argv:
+        bench.had_client, bench.client_at = True, time.time() + 600  # tests: stay up without a page for a while
+        if sys.stdout:
+            print(f"http://127.0.0.1:{Handler.port}/#{Handler.token}", flush=True)
+    threading.Thread(target=bench.loop, args=(lambda: threading.Thread(target=srv.shutdown, daemon=True).start(),), daemon=True).start()
+    if window:
+        open_window(Handler.port, Handler.token, quiet)
+    try:
+        srv.serve_forever(poll_interval=0.5)
+    finally:
+        srv.server_close()
+        if _load(APP_FILE, {}).get("pid") == os.getpid():
+            with contextlib.suppress(OSError):
+                os.remove(APP_FILE)
+
+
+def main():
+    if "--serve" in sys.argv:
+        return serve(window=False)
+    auto = "--auto" in sys.argv
+    if auto and time.time() - (_load(PREFS, {}).get("closed_at") or 0) < QUIET_AFTER_CLOSE_S:
+        return
+    import msvcrt
+    lock = open(os.path.join(STATE, "app.lock"), "a+")  # two starts at the same moment: one server
+    for _ in range(100):
+        try:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            break
+        except OSError:
+            time.sleep(0.1)
+            run = _running()
+            if run:
+                if not auto and not _focus_window():
+                    open_window(run["port"], run["token"], False)
+                return
+    else:
+        return
+    serve(window=True, quiet=auto)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        with contextlib.suppress(Exception):
+            with open(os.path.join(STATE, "app.log"), "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {type(e).__name__}: {e}\n")
+        raise

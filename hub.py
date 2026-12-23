@@ -24,7 +24,7 @@ import subprocess
 import threading
 import contextlib
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 # the hub runs without a console (pythonw.exe): console children like taskkill would each flash a window
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -40,11 +40,11 @@ PORT_MAX = PORT_BASE + 200
 ADDON_PORT = 9876  # the user's windowed Blender (official addon): never use it
 MAX_WORKERS = int(os.environ.get("BLENDER_HUB_MAX_WORKERS", "10"))
 MIN_FREE_MB = int(os.environ.get("BLENDER_HUB_MIN_FREE_MB", "1500"))
-IDLE_S = os.environ.get("BLENDER_HUB_IDLE", "1800")
-AUTOSAVE_S = os.environ.get("BLENDER_HUB_AUTOSAVE", "300")
-# MCP tools open a window by default (the user watches live; one window per session).
-# The Python API keeps gui=False by default. Set BLENDER_HUB_GUI_DEFAULT=0 for background by default.
-GUI_DEFAULT = os.environ.get("BLENDER_HUB_GUI_DEFAULT", "1").strip().lower() not in ("0", "false", "no", "off", "")
+IDLE_S = os.environ.get("BLENDER_HUB_IDLE", "7200")  # an idle background worker costs ~230 MB and no CPU
+AUTOSAVE_S = os.environ.get("BLENDER_HUB_AUTOSAVE", "5")  # s after a change (never more than ~20% of the time)
+# MCP tools work in background Blenders and the user watches every model in the Blender Hub app (app/server.py).
+# BLENDER_HUB_GUI_DEFAULT=1: a full Blender window per session instead (~2.4 GB of RAM + 1.2 GB of VRAM each).
+GUI_DEFAULT = os.environ.get("BLENDER_HUB_GUI_DEFAULT", "0").strip().lower() not in ("0", "false", "no", "off", "")
 
 
 MAX_WINDOWS = int(os.environ.get("BLENDER_HUB_MAX_WINDOWS", "10"))  # windows never idle-exit: separate, lower cap
@@ -58,7 +58,7 @@ def _parse_bool(v):
 
 
 def _gui_arg(args):
-    """gui from the tool call; when omitted, the GUI_DEFAULT (live window unless configured otherwise)."""
+    """gui from the tool call; when omitted, the GUI_DEFAULT (background + app unless configured otherwise)."""
     v = args.get("gui")
     return GUI_DEFAULT if v is None else _parse_bool(v)
 
@@ -86,6 +86,8 @@ def _write_meta(name, **data):
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(cur, f)
         os.replace(tmp, _meta_path(folder))
+
+
 NAME_RE = re.compile(r"[A-Za-z0-9_\-]{1,32}")
 
 
@@ -313,6 +315,135 @@ class Conn:
             self.sock.close()
 
 
+# ---------------------------------------------------------------- shared render worker
+# Its own file and ports: the pool (registry, limits, acquire, recycling, hub_list_workers) never sees it.
+RENDER_FILE = os.path.join(STATE_DIR, "render.json")
+RENDER_IDLE_S = os.environ.get("BLENDER_HUB_RENDER_IDLE", "180")  # it holds ~2 GB while warm, so it leaves soon
+SHARED_RENDER = os.environ.get("BLENDER_HUB_SHARED_RENDER", "1").strip().lower() not in _FALSE
+
+
+@contextlib.contextmanager
+def _file_lock(path, timeout=60):
+    import msvcrt
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    f = open(path, "a+")
+    t0 = time.time()
+    while True:
+        try:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            break
+        except OSError:
+            if time.time() - t0 > timeout:
+                f.close()
+                raise TimeoutError(f"locked: {path}")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError):
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        f.close()
+
+
+def _render_alive(rec):
+    if not rec or not _is_our_worker(rec):
+        return False
+    try:
+        c = Conn(rec["port"], timeout=3)
+        try:
+            r = c.call({"cmd": "ping", "secret": rec["secret"]})
+        finally:
+            c.close()
+        return bool(r.get("ok") and r["result"].get("name") == "_render")
+    except (OSError, ValueError):
+        return False
+
+
+def _kill_render(rec):
+    if rec and _is_our_worker(rec):
+        subprocess.run(["taskkill", "/PID", str(rec["pid"]), "/F"], capture_output=True, creationflags=NO_WINDOW)
+
+
+def ensure_render():
+    """The one Blender that renders the pictures of every background worker; boots it when needed."""
+    rec = _read_json(RENDER_FILE, {})
+    if _render_alive(rec):
+        return rec
+    with _file_lock(RENDER_FILE + ".lock"):
+        rec = _read_json(RENDER_FILE, {})
+        if _render_alive(rec):  # another process started it while we waited
+            return rec
+        _kill_render(rec)
+        jobs = os.path.join(STATE_DIR, "jobs")  # left behind by a crash
+        for d in glob.glob(os.path.join(jobs, "*")):
+            with contextlib.suppress(OSError):
+                if time.time() - os.path.getmtime(d) > 3600:
+                    shutil.rmtree(d, ignore_errors=True)
+        for port in range(PORT_MAX + 1, PORT_MAX + 21):
+            if not _port_free(port):
+                continue
+            secret = secrets.token_hex(16)
+            log_path = os.path.join(STATE_DIR, "_render.log")
+            with open(log_path, "w", encoding="utf-8", errors="replace") as log:
+                p = subprocess.Popen([BLENDER, "-b", "--factory-startup", "--python", WORKER, "--", "--port", str(port),
+                                      "--name", "_render", "--secret", secret, "--role", "render", "--autosave", "0",
+                                      "--idle", RENDER_IDLE_S, "--state", STATE_DIR],
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+            ident = _proc_identity(p.pid)
+            rec = {"port": port, "secret": secret, "pid": p.pid, "created": ident[1] if ident else None}
+            t0 = time.time()
+            while time.time() - t0 < 60 and p.poll() is None:
+                if _render_alive(rec):
+                    _write_json(RENDER_FILE, rec)
+                    return rec
+                time.sleep(0.1)
+            if p.poll() is None:
+                p.kill()
+        raise RuntimeError("the render worker did not start")
+
+
+# ---------------------------------------------------------------- the Blender Hub app (viewer)
+APP_SERVER = os.path.join(HERE, "app", "server.py")
+APP_AUTO = os.environ.get("BLENDER_HUB_APP", "1").strip().lower() not in _FALSE
+
+
+def _tell_launcher():
+    """BlenderHub.exe is started by the user, outside the MCP client. A client installed from the Microsoft Store gives
+    its children a private %LOCALAPPDATA%: only the hub knows where its state really is, so it leaves the path there."""
+    path = os.path.join(HERE, "app", "launcher.json")
+    cur = _read_json(path, {})
+    real = os.path.dirname(os.path.realpath(REGISTRY))  # a file: a folder alone may resolve to the public path
+    if os.path.isfile(REGISTRY) and cur.get("state") != real:
+        w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+        _write_json(path, {"python": w if os.path.isfile(w) else sys.executable, **cur, "state": real})
+
+
+def open_app():
+    """Opens the viewer when an agent starts working without a window. Silent and best effort: the work never
+    depends on it. The app itself decides whether to show up (already open, or closed by the user recently)."""
+    if not APP_AUTO or not os.path.isfile(APP_SERVER):
+        return
+
+    def go():
+        if not os.environ.get("BLENDER_HUB_STATE"):
+            with contextlib.suppress(Exception):
+                _tell_launcher()
+        with contextlib.suppress(Exception):
+            w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            cmd = [w if os.path.isfile(w) else sys.executable, APP_SERVER, "--auto", "--state", STATE_DIR]
+            breakaway = 0x01000000  # not tied to the MCP client's process job, when the job allows it
+            for flags in (NO_WINDOW | breakaway, NO_WINDOW):
+                try:
+                    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                     creationflags=flags, close_fds=True)
+                    return
+                except OSError:
+                    continue
+    threading.Thread(target=go, daemon=True).start()
+
+
 class Hub:
     def __init__(self):
         self._conns = {}
@@ -431,7 +562,7 @@ class Hub:
             cmd = [BLENDER] + ([] if gui else ["-b"]) + ["--factory-startup"] + ([blend] if blend else []) + [
                 "--python", WORKER, "--", "--port", str(port), "--name", name, "--secret", secret,
                 "--idle", "0" if gui else IDLE_S, "--autosave", AUTOSAVE_S, "--state", STATE_DIR, "--keys", keys_path,
-                "--keep", "20" if gui else "5"]
+                "--keep", "20"]
             with open(log_path, "w", encoding="utf-8", errors="replace") as log:
                 # stdin=DEVNULL: Blender must not inherit (and steal) the MCP stdio
                 # NO_WINDOW in both modes: blender.exe is a console program, and with the hub running as
@@ -516,6 +647,9 @@ class Hub:
                 subprocess.run(["taskkill", "/PID", str(w["pid"]), "/F"], capture_output=True, creationflags=NO_WINDOW)
         with _locked():
             _write_reg({})
+        with contextlib.suppress(Exception):
+            _kill_render(_read_json(RENDER_FILE, {}))
+            _write_json(RENDER_FILE, {})
 
     def restart_worker(self, name, gui=None, default_gui=False, _from_kill=False):
         """Dead worker (crash/idle/closed window): boots it again from its autosave.
@@ -779,6 +913,56 @@ class Hub:
             return c
 
     def call(self, name, cmd, **params):
+        if SHARED_RENDER and (cmd == "turntable" or (cmd == "screenshot" and not params.get("image"))) \
+                and not self._w(name).get("gui") and str(params.get("shading") or "").lower() != "cycles":
+            return self._call_picture(name, cmd, params)
+        return self._call(name, cmd, **params)
+
+    def _call_picture(self, name, cmd, params):
+        """A background worker's picture, rendered by the shared render worker (same code, same pixels).
+        Whatever goes wrong over there, the owner renders it itself: a picture always comes back."""
+        t0 = time.perf_counter()
+        first = self._call(name, "render_begin", **dict(params, what=cmd))
+        if not first.get("ok"):
+            if "unknown command" in (first.get("error") or ""):  # worker still running an older worker.py
+                return self._call(name, cmd, **params)
+            return first
+        got = first["result"]
+        if "done" in got:
+            return dict(first, result=got["done"])
+        if "local" in got:
+            last = self._call(name, cmd, **params)
+        else:
+            job, answer = got["job"], None
+            for _ in range(2):
+                rec = None
+                try:
+                    rec = ensure_render()
+                    c = Conn(rec["port"], timeout=600)
+                    try:
+                        r = c.call({"cmd": "render_job", "secret": rec["secret"], "job": job})
+                    finally:
+                        c.close()
+                    if r.get("ok"):
+                        answer = r["result"]
+                    break  # an error answer would repeat itself: straight to the local render
+                except TimeoutError:
+                    _kill_render(rec)
+                    break
+                except (OSError, ConnectionError, ValueError, RuntimeError):  # it crashed or was leaving: once more
+                    continue
+            last = self._call(name, "render_commit", token=params.get("token"), job=job["id"], result=answer)
+        out = dict(last)
+        for k in ("agent_key", "warning"):  # given only once, with the first answer
+            if first.get(k) and not out.get(k):
+                out[k] = first[k]
+        if first.get("notices"):
+            out["notices"] = first["notices"] + (out.get("notices") or [])
+        if out.get("ms") is not None:
+            out["ms"] = round((time.perf_counter() - t0) * 1000, 2)
+        return out
+
+    def _call(self, name, cmd, **params):
         w = self._w(name)
         req = dict({k: v for k, v in params.items() if not k.startswith("_")}, cmd=cmd, secret=w["secret"])
         conn = self._conn(name, w)
@@ -810,12 +994,11 @@ S = {"type": "string"}
 TOKEN = S
 KEY = S
 NOTE = S
-WIN = "(window workers)"
 TOOLS = [
-    ("hub_acquire", "Lease a free Blender worker (boots one if needed). Opens a window the user watches live by default; gui=false for background/batch. Returns worker + token (keep both). mode: exclusive (default) | shared. When done: hub_release, then ask the user before closing the window (hub_stop_worker).",
+    ("hub_acquire", "Lease a free Blender worker (boots one if needed). The user watches in the Blender Hub app; gui=true opens a Blender window instead. Returns worker + token (keep both). mode: exclusive (default) | shared. When done: hub_release.",
      {"mode": {"type": "string", "enum": ["exclusive", "shared"]},
       "label": {"type": "string", "description": "what you are doing (shown live)"},
-      "blend": S, "ttl": {"type": "number"}, "gui": {"type": "boolean", "description": "default true"}}, ["label"]),
+      "blend": S, "ttl": {"type": "number"}, "gui": {"type": "boolean"}}, ["label"]),
     ("hub_lease", "Join a specific worker; returns a token. mode exclusive (default) | shared (to work next to others).",
      {"worker": S, "mode": {"type": "string", "enum": ["exclusive", "shared"]},
       "label": {"type": "string", "description": "what you are doing (shown live)"}, "ttl": {"type": "number"}}, ["worker", "label"]),
@@ -823,11 +1006,11 @@ TOOLS = [
     ("hub_release", "Release your lease.", {"worker": S, "token": TOKEN}, ["worker", "token"]),
     ("hub_list_workers", "Short status of every worker (leases, agents and what they do, busy, RAM). verbose=true for everything.",
      {"verbose": {"type": "boolean"}}, []),
-    ("hub_start_worker", "Boot a worker with a name/.blend (hub_acquire does it for you). Window by default; gui=false for background.",
+    ("hub_start_worker", "Boot a worker with a name/.blend (hub_acquire does it for you).",
      {"name": S, "blend": S, "gui": {"type": "boolean"}}, ["name"]),
-    ("hub_view", f"Frame the user's viewport on a collection/objects {WIN}. Optional shading (VERTEX, MATERIAL).",
+    ("hub_view", "Point the user's view (and hub_screenshot) at a collection/objects. Optional shading (VERTEX, MATERIAL).",
      {"worker": S, "token": TOKEN, "collection": S, "objects": {"type": "array", "items": S}, "shading": S}, ["worker", "token"]),
-    ("hub_screenshot", f"What the user sees {WIN}: the 3D viewport, longest side `size` px (default 1024). full=true: whole window; shading: solid/material/rendered/wireframe for this capture; image: Render Result, an image name or file (any worker). Prefer hub_turntable.",
+    ("hub_screenshot", "One picture of the scene as the user sees it, longest side `size` px (default 1024). full=true: a whole Blender window; shading: solid/material/rendered/wireframe; image: Render Result, an image name or file. Prefer hub_turntable.",
      {"worker": S, "token": TOKEN, "size": {"type": "integer"}, "full": {"type": "boolean"}, "shading": S, "image": S}, ["worker", "token"]),
     ("hub_stop_worker", "Stop a worker (refused while another session holds a lease).", {"name": S, "token": TOKEN}, ["name"]),
     ("hub_restart_worker", "Boot a dead/closed worker again from its newest autosave (keeps its window mode unless gui is given).",
@@ -839,7 +1022,7 @@ TOOLS = [
      {"archive": S, "name": S, "gui": {"type": "boolean"}}, ["archive"]),
     ("hub_kill_worker", "Kill a hung worker and boot it from autosave (only the sole lease holder, or when its job is past its own timeout + grace).",
      {"name": S, "token": TOKEN}, ["name"]),
-    ("hub_exec", "Run bpy Python as `agent`: `code`, or `script` (path to a saved .py; edit the file between runs instead of re-sending code) with optional `args` (dict, available as `args`). Objects created go to Agent_<agent> (link(ob) for bpy.data.objects.new); set `result` to return data; refresh() redraws the window mid-script; modules from BLENDER_HUB_MODULES (e.g. K) are preloaded. timeout s (default 120). The first call that names a new agent returns agent_key: keep it.",
+    ("hub_exec", "Run bpy Python as `agent`: `code`, or `script` (path to a saved .py; edit the file between runs instead of re-sending code) with optional `args` (dict, available as `args`). Objects created go to Agent_<agent> (link(ob) for bpy.data.objects.new); set `result` to return data; refresh() shows the work mid-script; modules from BLENDER_HUB_MODULES (e.g. K) are preloaded. timeout s (default 120). The first call that names a new agent returns agent_key: keep it.",
      {"worker": S, "token": TOKEN, "agent": S, "agent_key": KEY, "code": S, "script": S, "args": {"type": "object"},
       "timeout": {"type": "number"}, "note": NOTE},
      ["worker", "token", "agent"]),
@@ -920,8 +1103,11 @@ def _round_floats(v, nd=4):
 def _tool_call(hub, name, args):
     """Returns (data, png_image_or_None); raises on error."""
     if name == "hub_acquire":
-        return hub.acquire(args.get("mode", "exclusive"), args.get("label"), args.get("blend"), args.get("ttl", 900),
-                           gui=_gui_arg(args)), None
+        g = _gui_arg(args)
+        out = hub.acquire(args.get("mode", "exclusive"), args.get("label"), args.get("blend"), args.get("ttl", 900), gui=g)
+        if not g:
+            open_app()
+        return out, None
     if name == "hub_start_worker":
         g = _gui_arg(args)
         if g:
@@ -1028,12 +1214,12 @@ def serve_mcp():
                 res = {"protocolVersion": asked if asked in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0],
                        "capabilities": {"tools": {}},
                        "serverInfo": {"name": "blender-hub", "version": VERSION},
-                       "instructions": "Multi-agent Blender. hub_acquire(label=...) -> keep worker+token (a window the user watches opens by default). "
+                       "instructions": "Multi-agent Blender. hub_acquire(label=...) -> keep worker+token (the user watches live in the Blender Hub app). "
                                        "Use one `agent` name; keep the agent_key from its first call (pass it only to resume after the lease expired). "
                                        "hub_note(task=) at start; note= (short line, shown live) on each hub_exec. "
                                        "Change only your Agent_<agent> collection; undo anything listed in `violations`; `notices` mean someone changed your objects. "
                                        "Review with hub_turntable (one image), fit parts with hub_measure, read positions/sizes with hub_scene (text); use hub_screenshot sparingly (images cost tokens). "
-                                       "Done: hub_release, ask the user before closing the window."}
+                                       "Done: hub_release (gui=true: ask the user before closing the window)."}
             elif method == "tools/list":
                 res = {"tools": [{"name": n, "description": d,
                                   "inputSchema": {"type": "object", "properties": p, "required": r}}

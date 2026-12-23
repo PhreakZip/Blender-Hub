@@ -41,6 +41,7 @@ import threading
 import traceback
 import io
 import contextlib
+import collections
 import linecache
 import shutil
 
@@ -54,11 +55,11 @@ try:
 except Exception:
     np = None
 
-VERSION = "0.14.0"
+VERSION = "0.15.0"
 LEASE_TTL_DEFAULT = 900.0
 LEASE_TTL_MAX = 3600.0
-NET_CMDS = {"ping", "status", "check_token"}   # answered outside the queue, without bpy
-NO_TOKEN_CMDS = {"lease"}
+NET_CMDS = {"ping", "status", "check_token", "live_watch", "live_blob"}   # answered outside the queue, without bpy
+NO_TOKEN_CMDS = {"lease", "render_job"}
 MESH_TYPES = {"MESH", "CURVE", "FONT", "SURFACE", "META"}
 BASE = "base"
 
@@ -68,7 +69,7 @@ def _args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     out = {"port": "9881", "name": "worker", "host": "127.0.0.1", "secret": "", "idle": "1800",
            "autosave": "300", "keep": "5", "state": os.path.join(os.environ.get("TEMP", "."), "blender-hub"),
-           "keys": ""}
+           "keys": "", "role": "model"}
     i = 0
     while i < len(argv):
         k = argv[i].lstrip("-")
@@ -95,11 +96,15 @@ NOTICES = {}                   # owner -> [notices]
 PENDING = {}                   # token -> requests queued/running (does not expire while > 0)
 STATUS = {"busy": None, "busy_since": None, "busy_token": None, "busy_deadline": None, "file": None, "commands": 0, "dirty": False,
           "last_activity": time.time(), "last_autosave": None, "autosave_path": None,
-          "started": time.time(), "objects": 0, "owners": {}, "gui": not bpy.app.background}
+          "started": time.time(), "objects": 0, "owners": {}, "gui": not bpy.app.background,
+          "ended": None, "last_error": None}
 JOBS = queue.Queue()
 AGENT_LAST = {}                # agent -> time of its last command (live overlay)
 AGENT_INFO = {}                # agent -> {"task", "step", "step_at", "last_change", "stats"} (what it is doing)
 MODULES = {}                   # name -> {"path", "mtime", "ns" (dict) or None, "error"}
+HISTORY = collections.deque(maxlen=80)   # what each command did (the app's activity list)
+RENDER_JOBS = {}               # id -> turntable/screenshot being rendered by the shared render worker
+VIEW = {}                      # background workers: where hub_view points (hub_screenshot and the app use it)
 RUNNING = True
 MAIN_TID = threading.get_ident()
 
@@ -143,6 +148,7 @@ def _gc_leases():
         for tok in [k for k, p in PARTS.items() if p["expires"] <= t and PENDING.get(k, 0) == 0]:
             EXPIRED[tok] = t
             PARTS.pop(tok)
+            STATUS["ended"] = {"why": "expired", "at": time.time()}
             for ag in [a for a, o in AGENTS.items() if o == tok]:
                 AGENTS.pop(ag)  # the name stays bound to the agent_key
         for tok in [k for k, v in EXPIRED.items() if t - v > 86400]:
@@ -164,7 +170,7 @@ def _renew(tok):
     with LOCK:
         p = PARTS.get(tok)
         if p:
-            p["expires"] = _now() + p["ttl"]
+            p["expires"] = max(_now() + p["ttl"], p.pop("min_expires", 0))
 
 
 def _check_token(req):
@@ -738,7 +744,8 @@ def cmd_renew(req):
 def cmd_release(req):
     tok = req["token"]
     with LOCK:
-        PARTS.pop(tok, None)
+        if PARTS.pop(tok, None):
+            STATUS["ended"] = {"why": "released", "at": time.time()}
         for ag in [a for a, o in AGENTS.items() if o == tok]:
             AGENTS.pop(ag)
     return {"released": True}
@@ -835,7 +842,7 @@ def _live_refresh(force=False):
         return
     # context.mode only reflects the active object: any object left in Edit/Sculpt mode keeps a stale draw mesh
     with contextlib.suppress(Exception):
-        if any(o.mode != "OBJECT" for o in bpy.context.view_layer.objects):
+        if _edit_mode():
             return
     t0 = time.perf_counter()
     try:
@@ -914,7 +921,17 @@ def _ensure_object_mode():
 
 
 def cmd_view(req):
-    """Window mode: frames the viewport camera on the target (collection/objects) for whoever is watching."""
+    """Frames the target (collection/objects) for whoever is watching: the window's viewport or, without a window,
+    the view that hub_screenshot uses and that the Blender Hub app offers to go to."""
+    if bpy.app.background:
+        obs = _targets(req)
+        bpy.context.view_layer.update()
+        lo, hi = _bbox(obs)
+        VIEW.update(center=[round(v, 5) for v in (lo + hi) / 2], radius=max((hi - lo).length / 2, 1e-3),
+                    names=[o.name for o in obs], seq=VIEW.get("seq", 0) + 1, at=time.time())
+        if req.get("shading"):
+            VIEW["color"] = str(req["shading"]).upper()
+        return {"framed": [o.name for o in obs]}
     win = _gui_window()
     area, region = _view3d(win)
     if area is None:
@@ -954,6 +971,8 @@ def cmd_screenshot(req):
     size = min(max(int(req.get("size") or 1024), 256), 2048)
     if req.get("image"):  # an image instead of the screen: "Render Result", an image in the file, or a file path
         return _image_to_png(str(req["image"]), path, size)
+    if bpy.app.background:
+        return _photo_done(_photo_prepare(req), None)
     win = _gui_window()
     full = bool(req.get("full"))
     _redraw()
@@ -1005,6 +1024,40 @@ def cmd_screenshot(req):
     return {"path": path, "size": [w, h], "area": "window" if area is None else "viewport"}
 
 
+def _photo_prepare(req):
+    """hub_screenshot without a window: one picture of the whole visible scene from the hub_view camera
+    (or framing everything), 16:9 with the longest side = size. Same cost in tokens as the window capture."""
+    size = min(max(int(req.get("size") or 1024), 256), 2048)
+    want = str(req.get("shading") or "solid").lower()
+    if want not in ("solid", "material", "rendered", "wireframe"):
+        raise ValueError("shading must be solid, material, rendered or wireframe")
+    bpy.context.view_layer.update()
+    obs = [o for o in bpy.context.scene.objects if o.type in MESH_TYPES and o.visible_get()
+           and o.display_type not in ("WIRE", "BOUNDS")]
+    if not obs:
+        raise ValueError("nothing visible in the scene yet")
+    if VIEW.get("center") and any(n in bpy.data.objects for n in VIEW.get("names", ())):
+        center, radius = list(VIEW["center"]), VIEW["radius"]
+    else:
+        lo, hi = _bbox(obs)
+        center, radius = list((lo + hi) / 2), max((hi - lo).length / 2, 1e-3)
+    shading = {"material": "rendered"}.get(want, want)
+    return {"what": "screenshot", "names": [o.name for o in obs], "n": 1, "size": size, "shading": shading,
+            "timeline": None, "scene_cam": False, "warning": None, "key": None, "fp": None,
+            "req": {"_agent": "view", "sheet": False, "isolate": want != "rendered",
+                    "color": VIEW.get("color") or "MATERIAL", "tag": f"screen{int(time.time() * 1000)}",
+                    "fixed_view": {"center": center, "radius": radius, "az": -60.0, "el": 20.0,
+                                   "w": size, "h": max(16, round(size * 9 / 16))}}}
+
+
+def _photo_done(p, result):
+    if result is None:
+        obs = [bpy.data.objects[n] for n in p["names"] if n in bpy.data.objects]
+        result = _turntable_render(p["req"], obs, 1, p["size"], p["shading"])
+    fv = p["req"]["fixed_view"]
+    return {"path": result["frames"][0], "size": [fv["w"], fv["h"]], "area": "viewport"}
+
+
 def _clean_text(v, n=120):
     """One line for the panel: newlines and control characters become spaces (blf draws them badly)."""
     return " ".join("".join(ch if ch.isprintable() else " " for ch in str(v or "")).split())[:n]
@@ -1044,6 +1097,7 @@ def _record_change(agent, before):
             info["last_change"] = {"added": added[:20], "removed": removed[:20], "changed": changed[:20],
                                    "n_added": len(added), "n_removed": len(removed), "n_changed": len(changed),
                                    "at": time.time()}
+            STATUS["just_changed"] = info["last_change"]
         info["stats"] = {"objects": len(after), "faces": faces}
 
 
@@ -1153,7 +1207,7 @@ def cmd_exec(req):
     mods = {n: inst[1] for (n, a), inst in AGENT_MODS.items() if a == agent and n in MODULES and MODULES[n].get("code")}
     ns = {**mods, "bpy": bpy, "bmesh": bmesh, "mathutils": mathutils, "np": np, "math": math,
           "agent": agent, "coll": coll, "link": link, "result": None,
-          "refresh": lambda: _live_refresh(force=True)}  # long scripts: show the work in the window now
+          "refresh": _refresh_now}  # long scripts: show the work now (window and app)
     buf = io.StringIO()
     err = None
     timeout = min(max(float(req.get("timeout", 120)), 1.0), 1800.0)
@@ -1186,6 +1240,11 @@ def cmd_exec(req):
     if err:
         out["error"] = err
     return out
+
+
+def _refresh_now():
+    _live_refresh(force=True)
+    _publish(mid=True)
 
 
 def _count_hits(tree, origin, direction, limit=64):
@@ -1389,8 +1448,8 @@ def _all_nodes(tree, seen):
             yield from _all_nodes(nd.node_tree, seen)
 
 
-def cmd_turntable(req):
-    """Review turntable: N frames around the target, from low to high, + contact sheet.
+def _tt_prepare(req):
+    """Everything cmd_turntable decides before rendering (validation, reuse of an unchanged sheet).
 
     If nothing the sheet depends on changed since this agent's last identical turntable, it returns
     {"unchanged": true, ...} without rendering (force=true renders anyway)."""
@@ -1432,15 +1491,222 @@ def cmd_turntable(req):
     cached = TT_CACHE.get(key)
     if (fp and not req.get("force") and cached and cached[0] == fp and cached[1].get("sheet")
             and os.path.exists(cached[1]["sheet"]) and os.path.getmtime(cached[1]["sheet"]) == cached[2]):
-        return dict(cached[1], unchanged=True)
-    result = _turntable_render(req, obs, n, size, shading, timeline, scene_cam)
-    if warning:
-        result["warning"] = warning
+        return {"cached": dict(cached[1], unchanged=True)}
+    return {"what": "turntable", "names": [o.name for o in obs], "n": n, "size": size, "shading": shading,
+            "timeline": timeline, "scene_cam": scene_cam, "warning": warning, "key": key, "fp": fp,
+            "req": {k: req[k] for k in ("_agent", "isolate", "color", "elev", "cols", "sheet", "tag", "out_dir")
+                    if req.get(k) is not None}}
+
+
+def cmd_turntable(req):
+    """Review turntable: N frames around the target, from low to high, + contact sheet (rendered in this Blender;
+    the hub normally sends background workers' sheets to the shared render worker, see cmd_render_begin)."""
+    p = _tt_prepare(req)
+    if p.get("cached"):
+        return p["cached"]
+    obs = [bpy.data.objects[n] for n in p["names"]]
+    return _tt_store(p, _turntable_render(p["req"], obs, p["n"], p["size"], p["shading"], p["timeline"], p["scene_cam"]))
+
+
+def _tt_store(p, result):
+    key, fp = p["key"], p["fp"]
+    if p["warning"]:
+        result["warning"] = p["warning"]
     if fp and result.get("sheet") and os.path.exists(result["sheet"]):
         TT_CACHE[key] = (fp, result, os.path.getmtime(result["sheet"]))
         while len(TT_CACHE) > TT_CACHE_MAX:
             TT_CACHE.pop(next(iter(TT_CACHE)))
     return result
+
+
+# ---------------------------------------------------------------- shared render worker
+# A background Blender that never renders stays at ~230 MB with no video memory; the first EEVEE sheet takes it to
+# ~2 GB + 1.2 GB of VRAM until it exits. So the hub hands the pictures of every background worker to ONE extra
+# Blender (--role render): the owner writes a copy of its file, the render worker opens it and runs the very same
+# _turntable_render. Anything that a file round trip could change is rendered locally instead.
+def _local_reason(p):
+    """Why this picture must be rendered in this Blender (None = safe to hand over)."""
+    sc = bpy.context.scene
+    if not bpy.app.background:
+        return "window worker"
+    if p["shading"] == "cycles":
+        return "cycles runs on the CPU"  # no video memory, and it would hold up everyone else's sheets
+    if len(bpy.data.scenes) > 1 or len(sc.view_layers) > 1:
+        return "several scenes or view layers"
+    if _edit_mode():
+        return "object in edit mode"
+    if _unbaked_sims():
+        return "unbaked simulation"
+    if p["timeline"] and _animated_values():
+        pass  # frame_set drives everything: the file is enough
+    elif any(getattr(d, "animation_data", None) for cn in _ANIM_COLLS for d in getattr(bpy.data, cn, []) or []):
+        vals = _animated_values()
+        if vals:
+            sf = sc.frame_current_final
+            for idb in {v[0] for v in vals}:
+                ad = idb.animation_data
+                if ad.nla_tracks or not ad.action:
+                    return "NLA animation"
+                for fc in _fcurves(ad.action):
+                    try:
+                        cur = idb.path_resolve(fc.data_path)
+                        cur = cur[fc.array_index] if hasattr(cur, "__len__") and not isinstance(cur, str) else cur
+                        if abs(float(cur) - fc.evaluate(sf)) > 1e-5:
+                            return "unkeyed edits on animated values"
+                    except Exception:
+                        return "animation that could not be checked"
+    for cn in _ANIM_COLLS:
+        for d in getattr(bpy.data, cn, []) or []:
+            ad = getattr(d, "animation_data", None)
+            if ad and any(dr.driver.type == "SCRIPTED" for dr in ad.drivers):
+                return "scripted drivers"
+    trees = [d.node_tree for c in (bpy.data.materials, bpy.data.worlds, bpy.data.lights) for d in c if d.node_tree]
+    for tree in trees + list(bpy.data.node_groups):
+        for nd in tree.nodes:
+            if getattr(getattr(nd, "image", None), "type", "") == "RENDER_RESULT":  # its own `users` is never 0
+                return "material reads the Render Result"
+    for im in bpy.data.images:
+        if im.is_dirty and im.users and (im.source not in ("GENERATED", "FILE")):
+            return "unsaved image sequence, tiles or movie"
+    return None
+
+
+def _edit_mode():
+    """Any object of the view layer outside Object Mode. The list holds None for an object removed since the last
+    update (every turntable removes its rig), hence the test."""
+    return any(o is not None and o.mode != "OBJECT" for o in bpy.context.view_layer.objects)
+
+
+def cmd_render_begin(req):
+    """Validates like the real command and writes the job for the render worker.
+    Returns {"done": result} (unchanged sheet), {"local": reason} or {"job": {...}}."""
+    p = _photo_prepare(req) if req.get("what") == "screenshot" else _tt_prepare(req)
+    if p.get("cached"):
+        return {"done": p["cached"]}
+    why = _local_reason(p)
+    if why:
+        return {"local": why}
+    jid = secrets.token_hex(8)
+    folder = os.path.join(ARGS["state"], "jobs", jid)
+    os.makedirs(folder, exist_ok=True)
+    blend = os.path.join(folder, "scene.blend")
+    out_dir = os.path.abspath(p["req"].get("out_dir") or os.path.join(ARGS["state"], "renders", ARGS["name"]))
+    STATUS["saving"] = True
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True, compress=False, relative_remap=True)
+        _save_images(blend)
+    except Exception as e:
+        shutil.rmtree(folder, ignore_errors=True)
+        return {"local": f"could not write the copy: {e}"}
+    finally:
+        STATUS["saving"] = False
+    tag = p["req"].get("tag") or str(int(time.time() * 1000))
+    job = {"id": jid, "blend": blend, "params": dict(p["req"], out_dir=out_dir, tag=tag), "names": p["names"], "n": p["n"],
+           "size": p["size"], "shading": p["shading"], "timeline": p["timeline"], "scene_cam": p["scene_cam"],
+           "frame": bpy.context.scene.frame_current, "subframe": bpy.context.scene.frame_subframe}
+    with LOCK:
+        for old in [k for k, v in RENDER_JOBS.items() if time.time() - v["at"] > 900]:
+            RENDER_JOBS.pop(old)
+        RENDER_JOBS[jid] = {"p": p, "at": time.time(), "token": req["token"], "folder": folder}
+    return {"job": job}
+
+
+def cmd_render_commit(req):
+    """The hub brings the render worker's answer back (or none: then the picture is rendered here)."""
+    with LOCK:
+        j = RENDER_JOBS.get(str(req.get("job")))
+        if not j or j["token"] != req["token"]:
+            raise ValueError("unknown render job")
+        RENDER_JOBS.pop(str(req["job"]))
+    shutil.rmtree(j["folder"], ignore_errors=True)
+    p, result = j["p"], req.get("result")
+    if p["what"] == "screenshot":
+        return _photo_done(p, result)
+    if result is None:
+        obs = [bpy.data.objects[n] for n in p["names"] if n in bpy.data.objects]
+        if not obs:
+            raise ValueError("the objects of this sheet no longer exist")
+        p["fp"] = None  # the scene may have moved on since the sheet was asked for: never call it unchanged later
+        result = _turntable_render(p["req"], obs, p["n"], p["size"], p["shading"], p["timeline"], p["scene_cam"])
+    return _tt_store(p, result)
+
+
+def cmd_render_job(req):
+    """Render worker only: opens the copy and renders it."""
+    if ARGS["role"] != "render":
+        raise PermissionError("not a render worker")
+    job = req["job"]
+    TT_CACHE.clear()
+    bpy.ops.wm.open_mainfile(filepath=job["blend"], load_ui=False)
+    _load_images(job["blend"])
+    sc = bpy.context.scene
+    if sc.frame_current != job["frame"] or abs(sc.frame_subframe - job["subframe"]) > 1e-6:
+        raise RuntimeError("the copy opened on another frame")
+    missing = [n for n in job["names"] if n not in bpy.data.objects]
+    if missing:
+        raise RuntimeError(f"objects missing in the copy: {missing[:5]}")
+    obs = [bpy.data.objects[n] for n in job["names"]]
+    return _turntable_render(job["params"], obs, job["n"], job["size"], job["shading"], job["timeline"], job["scene_cam"])
+
+
+# ---------------------------------------------------------------- unsaved images
+def _unsaved_images():
+    """Images painted or generated in memory: a .blend does NOT store their pixels unless they are packed."""
+    return [i for i in bpy.data.images if i.is_dirty and i.source in ("GENERATED", "FILE") and i.users
+            and i.type not in ("RENDER_RESULT", "COMPOSITING") and i.size[0] > 0 and i.size[1] > 0]
+
+
+def _save_images(blend):
+    """Writes the pixels of unsaved images next to the .blend (<file>.images/), exactly as they are in memory."""
+    if np is None:
+        return 0
+    imgs = _unsaved_images()
+    folder = blend + ".images"
+    if not imgs:
+        return 0
+    os.makedirs(folder, exist_ok=True)
+    index = []
+    for k, im in enumerate(imgs):
+        w, h = im.size
+        px = np.empty(w * h * im.channels, dtype=np.float32)
+        im.pixels.foreach_get(px)
+        if not im.is_float:
+            px = np.rint(px * 255.0).clip(0, 255).astype(np.uint8)
+        np.save(os.path.join(folder, f"{k}.npy"), px)
+        index.append({"name": im.name, "lib": im.library.filepath if im.library else None, "w": w, "h": h,
+                      "float": bool(im.is_float), "channels": im.channels, "file": f"{k}.npy"})
+    with open(os.path.join(folder, "index.json"), "w", encoding="utf-8") as f:
+        json.dump(index, f)
+    return len(index)
+
+
+def _load_images(blend):
+    """Puts back what _save_images wrote (no-op without a <file>.images folder)."""
+    folder = blend + ".images"
+    try:
+        with open(os.path.join(folder, "index.json"), encoding="utf-8") as f:
+            index = json.load(f)
+    except (OSError, ValueError):
+        return 0
+    n = 0
+    for e in index:
+        im = next((i for i in bpy.data.images if i.name == e["name"]
+                   and (i.library.filepath if i.library else None) == e["lib"]), None)
+        if im is None:
+            continue
+        px = np.load(os.path.join(folder, e["file"]), allow_pickle=False)
+        if not e["float"]:
+            px = px.astype(np.float32) / 255.0
+        if tuple(im.size) != (e["w"], e["h"]) or im.channels != e["channels"] or bool(im.is_float) != e["float"]:
+            im.source = "GENERATED"  # its file is missing: only the pixels in memory existed
+            im.generated_width, im.generated_height = e["w"], e["h"]
+            im.use_generated_float = e["float"]
+        if len(im.pixels) != px.size:
+            raise RuntimeError(f"unsaved image {e['name']} could not be restored")
+        im.pixels.foreach_set(px)
+        im.update()
+        n += 1
+    return n
 
 
 def _timeline_frames(v):
@@ -1613,6 +1879,9 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
         tile_w, tile_h = (size, max(16, round(size * aspect))) if aspect <= 1 else (max(16, round(size / aspect)), size)
     else:
         tile_w, tile_h = size, size
+    fixed = req.get("fixed_view")  # hub_screenshot without a window: one camera, its own aspect
+    if fixed:
+        tile_w, tile_h = fixed["w"], fixed["h"]
     frame0, subframe0 = sc.frame_current, sc.frame_subframe
     anim_vals = _animated_values() if timeline else []  # frame_set below re-evaluates fcurves: keep unkeyed edits
     wires = []
@@ -1770,6 +2039,12 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             radius = max((hi - lo).length / 2, 1e-3)
             cam_data.lens_unit = "FOV"
             dist = radius / math.sin(cam_data.angle / 2) * 1.08
+            if fixed:
+                lo_all, hi_all = lo, hi
+                center, radius = mathutils.Vector(fixed["center"]), fixed["radius"]
+                half = math.atan(math.tan(cam_data.angle / 2) * min(tile_w, tile_h) / max(tile_w, tile_h))
+                dist = radius / math.sin(half) * 1.02
+                radius = max(radius, (hi_all - center).length, (lo_all - center).length)  # clip planes: the whole scene
             cam_data.clip_start = max(dist - radius * 2, 1e-3) * 0.5
             cam_data.clip_end = dist + radius * 4
         el_lo, el_hi = req.get("elev", (-15.0, 60.0))
@@ -1785,7 +2060,9 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                     _drop_wires(wires, rig)
                     wires = _wire_copies(obs, tag, size, rig, scene_cam)
             if cam is not None:
-                if timeline:  # one fixed three-quarter view for the whole strip
+                if fixed:
+                    az, el = math.radians(fixed["az"]), math.radians(fixed["el"])
+                elif timeline:  # one fixed three-quarter view for the whole strip
                     az, el = math.radians(30), math.radians(20)
                 else:
                     az = math.radians(i * 360.0 / n + 30)
@@ -2612,6 +2889,7 @@ def cmd_quit(req):
 CMDS = {k[4:]: v for k, v in list(globals().items()) if k.startswith("cmd_")}
 TOUCHES_SCENE = {"exec", "claim", "merge", "assets"}
 NEEDS_AGENT = {"exec", "claim", "turntable", "export_collection", "note", "assets"}
+NOT_WORK = {"lease", "renew", "release", "info", "render_commit", "render_job", "quit", "agent_key"}  # not listed as activity
 
 
 def dispatch(req):
@@ -2620,9 +2898,11 @@ def dispatch(req):
     if fn is None:
         raise ValueError(f"unknown command: {cmd}")
     token, extra = None, {}
+    if ARGS["role"] == "render" and cmd != "render_job":
+        raise PermissionError("this Blender only renders pictures for the hub")
     if cmd not in NO_TOKEN_CMDS:
         token = _check_token(req)
-        if cmd in NEEDS_AGENT:
+        if cmd in NEEDS_AGENT or (cmd == "render_begin" and req.get("what") != "screenshot"):
             req["_agent"], key, warn = _bind_agent(req, token)
             STATUS["busy_agent"] = req["_agent"]
             AGENT_LAST[req["_agent"]] = time.time()
@@ -2637,7 +2917,7 @@ def dispatch(req):
     with LOCK:
         exclusive = PARTS.get(token, {}).get("mode") == "exclusive"
     touches = cmd in TOUCHES_SCENE and not (cmd == "assets" and str(req.get("action") or "search") != "import")
-    if touches or cmd in {"measure", "turntable", "export_collection", "save", "view"}:
+    if touches or cmd in {"measure", "turntable", "export_collection", "save", "view", "render_begin"}:
         warn = _ensure_object_mode()
         if warn:
             extra["warning"] = (extra.get("warning", "") + " | " if extra.get("warning") else "") + warn
@@ -2651,7 +2931,7 @@ def dispatch(req):
         except Exception:  # unusual object data must never fail the command itself
             own_before = None
     # job deadline, exposed in status: a timeout kill only applies after it (+ margin)
-    limit = {"exec": min(max(float(req.get("timeout", 120)), 1.0), 1800.0), "turntable": 1800.0}.get(cmd, 600.0)
+    limit = {"exec": min(max(float(req.get("timeout", 120)), 1.0), 1800.0), "turntable": 1800.0, "render_commit": 1800.0, "render_job": 1800.0}.get(cmd, 600.0)
     STATUS["busy_deadline"] = time.time() + limit
     try:
         result = fn(req)
@@ -2670,7 +2950,122 @@ def dispatch(req):
         STATUS["dirty"] = True
     if cmd == "lease":
         token = result["token"]
+        STATUS["ended"] = None
+    if cmd == "render_begin" and result.get("job"):  # the picture is rendered elsewhere: the lease must outlive it
+        with LOCK:
+            if token in PARTS:
+                PARTS[token]["min_expires"] = _now() + 600
     return result, extra, token
+
+
+# ---------------------------------------------------------------- live model for the Blender Hub app
+# Costs nothing while nobody watches: live_export.py is only imported after the first live_watch, and a publish only
+# happens BETWEEN commands (after the answer went out) or where the script itself calls refresh().
+LIVE_CV = threading.Condition()
+LIVE_PUB = {"until": 0.0, "gap": 0.25, "pending": False, "seq": 0, "epoch": f"{os.getpid()}-{int(time.time())}",
+            "manifest": None, "blobs": {}, "known": set(), "last": 0.0, "cost": 0.0, "skipped": 0, "info": {}, "error": None,
+            "fresh": False}
+_LIVE_MOD = None
+
+
+def _live_watch(req):
+    """Network thread. Long poll: answers when a newer model than `since` exists, or after `wait` s."""
+    now = time.time()
+    P = LIVE_PUB
+    with LIVE_CV:
+        idle = P["until"] < now
+        P["until"] = now + 35
+        P["gap"] = 2.0 if req.get("level") == "thumb" else 0.25
+        same = req.get("epoch") == P["epoch"]
+        if req.get("fresh"):
+            P["fresh"] = True
+        if idle or req.get("fresh") or P["manifest"] is None:
+            P["pending"] = True
+            JOBS.put(None)  # wakes the main thread without counting as work
+        since = int(req.get("since") or 0) if same else -1
+        LIVE_CV.wait_for(lambda: P["manifest"] is not None and P["seq"] > since and not P["fresh"],
+                         timeout=min(max(float(req.get("wait") or 0), 0.0), 25.0))
+        if P["manifest"] is None or P["seq"] <= since:
+            return {"epoch": P["epoch"], "seq": P["seq"], "manifest": None, "error": P["error"]}
+        return {"epoch": P["epoch"], "seq": P["seq"], "manifest": P["manifest"], "error": P["error"]}
+
+
+def _take_blob(bid):
+    """A blob leaves this process once the app has it (the app keeps it on disk): the worker stays light."""
+    with LIVE_CV:
+        return LIVE_PUB["blobs"].pop(bid, None)
+
+
+def _publish(mid=False):
+    """Main thread. mid=True: inside an exec, called by refresh()."""
+    global _LIVE_MOD
+    P = LIVE_PUB
+    now = time.time()
+    if P["until"] < now:
+        return
+    if mid:
+        if LIVE["in"] or now - P["last"] < max(0.25, 10 * P["cost"]):
+            return
+    elif not P["pending"] or now - P["last"] < max(P["gap"], 4 * P["cost"]):
+        return
+    if LIVE["rendering"] or LIVE["loading"] or np is None:
+        return
+    with contextlib.suppress(Exception):
+        if _edit_mode():
+            return
+    t0 = time.perf_counter()
+    was_in, LIVE["in"] = LIVE["in"], True  # the exec watchdog must not fire inside this
+    try:
+        if _LIVE_MOD is None:
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            try:
+                import live_export
+            finally:
+                sys.path.pop(0)
+            _LIVE_MOD = live_export
+        with LIVE_CV:
+            fresh = P["fresh"] or P["manifest"] is None
+            if P["fresh"]:
+                P["known"], P["blobs"], P["fresh"] = set(), {}, False
+            known = set(P["known"])
+        # another command waiting: let it go first (a few times at most, then finish the pass)
+        stop = (lambda: False) if mid or P["skipped"] >= 3 else (lambda: not JOBS.empty())
+        out = _LIVE_MOD.export(known, _agent_of, stop)
+        if out is None:
+            P["skipped"] += 1
+            return
+        P["skipped"] = 0
+        manifest, blobs = out
+        manifest["view"] = dict(VIEW)
+        if not fresh and not blobs and P["error"] is None \
+                and {**manifest, "at": 0} == {**P["manifest"], "at": 0}:
+            P["pending"] = False  # the command only looked: nothing new to show
+            return
+        with LIVE_CV:
+            P["blobs"].update(blobs)
+            P["known"].update(blobs)
+            P["manifest"], P["error"], P["pending"] = manifest, None, False
+            P["info"] = {"tris": manifest["tris"], "objects": len(manifest["nodes"]), "ms": round((time.perf_counter() - t0) * 1000)}
+            P["seq"] += 1
+            LIVE_CV.notify_all()
+    except Exception as e:  # the live view must never affect the work
+        P["error"], P["pending"] = f"{type(e).__name__}: {e}"[:300], False
+        with LIVE_CV:
+            LIVE_CV.notify_all()
+    finally:
+        LIVE["in"] = was_in
+        P["cost"], P["last"] = time.perf_counter() - t0, time.time()
+        if mid:
+            with EXEC_GUARD:
+                EXEC_STATE["deadline"] += P["cost"]
+
+
+def _agent_of(ob):
+    with contextlib.suppress(Exception):
+        for c in ob.users_collection:
+            if c.name.startswith("Agent_"):
+                return c.name[6:]
+    return None
 
 
 # ---------------------------------------------------------------- autosave / idle
@@ -2685,6 +3080,7 @@ def _autosave(force=False):
         STATUS["saving"] = True
         try:
             bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
+            _save_images(path)
         finally:
             STATUS["saving"] = False
         STATUS["last_save_s"] = time.perf_counter() - t_save
@@ -2692,6 +3088,7 @@ def _autosave(force=False):
         for f in old:
             with contextlib.suppress(OSError):
                 os.remove(f)
+            shutil.rmtree(f + ".images", ignore_errors=True)
         STATUS.update(dirty=False, last_autosave=time.time(), autosave_path=path)
     except Exception as e:
         print(f"[hub-worker] autosave failed: {e}", flush=True)
@@ -2704,7 +3101,7 @@ def _modules_view():
     return {n: ("ok" if m.get("ns") is not None else (m.get("error") or "not loaded")) for n, m in items}
 
 
-def _status():
+def _status(app=False):
     rss, peak = _rss_mb()
     _gc_leases()
     with LOCK:
@@ -2713,7 +3110,16 @@ def _status():
         agents = sorted(AGENTS)
         owners = dict(STATUS["owners"])
         reissues = {a: v[-1] for a, v in REISSUES.items() if v}
-    return {"name": ARGS["name"], "pid": os.getpid(), "port": ARGS["port"], "worker": VERSION,
+    more = {}
+    if app:  # only the Blender Hub app asks for this: hub_list_workers stays as short as it was
+        with LOCK:
+            more = {"ended": STATUS["ended"], "history": list(HISTORY), "last_error": STATUS["last_error"],
+                    "rendering": sum(1 for j in RENDER_JOBS.values() if time.time() - j["at"] < 600),
+                    "live": dict(LIVE_PUB["info"]), "live_error": LIVE_PUB["error"], "view": dict(VIEW),
+                    "busy_since": STATUS["busy_since"], "busy_agent": STATUS.get("busy_agent"),
+                    "progress": LIVE.get("progress"), "agent_last": dict(AGENT_LAST), "started": STATUS["started"],
+                    "last_activity": STATUS["last_activity"]}
+    return {**more, "name": ARGS["name"], "pid": os.getpid(), "port": ARGS["port"], "worker": VERSION,
             "file": STATUS["file"], "gui": STATUS["gui"], "rss_mb": rss, "peak_mb": peak, "busy": STATUS["busy"],
             "busy_s": round(time.time() - STATUS["busy_since"], 1) if STATUS["busy_since"] else None,
             "busy_overdue_s": round(time.time() - STATUS["busy_deadline"], 1) if STATUS["busy"] and STATUS["busy_deadline"] else None,
@@ -2761,7 +3167,20 @@ def _client(conn):
                 resp = {"id": req.get("id"), "ok": False, "error": "PermissionError: wrong worker secret"}
             elif req.get("cmd") in NET_CMDS:
                 c = req["cmd"]
-                res = {"pong": True, "name": ARGS["name"]} if c == "ping" else (_status() if c == "status" else _check_token_net(req))
+                if c == "live_blob":  # one JSON line with the size, then the raw bytes
+                    data = _take_blob(str(req.get("blob") or ""))
+                    head = {"id": req.get("id"), "ok": data is not None, "bytes": len(data or b"")}
+                    f.write((json.dumps(head) + "\n").encode() + (data or b""))
+                    f.flush()
+                    continue
+                if c == "ping":
+                    res = {"pong": True, "name": ARGS["name"]}
+                elif c == "status":
+                    res = _status(app=bool(req.get("app")))
+                elif c == "live_watch":
+                    res = _live_watch(req)
+                else:
+                    res = _check_token_net(req)
                 resp = {"id": req.get("id"), "ok": True, "result": res}
             else:
                 tok = req.get("token")
@@ -2815,6 +3234,15 @@ def main():
             for idb in list(coll):
                 with contextlib.suppress(Exception):
                     coll.remove(idb)
+    else:
+        try:  # booted from an autosave: put back the painted images a .blend cannot hold
+            _load_images(bpy.data.filepath)
+        except Exception as e:
+            print(f"[hub-worker] unsaved images not restored: {e}", flush=True)
+    if bpy.app.background and ARGS["role"] != "render":
+        # Blender creates its undo stack only with a window, and sculpt operators crash without one
+        with contextlib.suppress(Exception):
+            bpy.ops.ed.undo_push(message="hub")
     _load_keys()
     _refresh_owners()
     print(f"[hub-worker] {ARGS['name']} ready on {ARGS['host']}:{ARGS['port']} (Blender {bpy.app.version_string}, "
@@ -2831,6 +3259,7 @@ def main():
     sock.close()
 
 
+RENDER_MAX_MB = 3000
 GUI_AUTOSAVE_S = 5.0  # window mode: the user may close it with the X at any time
 OVERLAY = os.environ.get("BLENDER_HUB_OVERLAY", "1").strip().lower() not in ("0", "false", "no", "off", "")
 
@@ -3072,14 +3501,23 @@ def _gui_quit():
 def _loop_once(block=True):
     global RUNNING
     try:
-        req, box, t_in = JOBS.get(timeout=0.25) if block else JOBS.get_nowait()
+        job = JOBS.get(timeout=0.25) if block else JOBS.get_nowait()
+        if job is None:  # wake-up from live_watch
+            _publish()
+            return
+        req, box, t_in = job
     except queue.Empty:
         now = time.time()
-        if ARGS["autosave"] > 0 and STATUS["dirty"] and now - (STATUS["last_autosave"] or STATUS["started"]) > ARGS["autosave"]:
+        _publish()
+        gap = max(ARGS["autosave"], 5.0 * STATUS.get("last_save_s", 0.0))  # heavy scene: save less often
+        if ARGS["autosave"] > 0 and STATUS["dirty"] and now - (STATUS["last_autosave"] or 0) > gap:
             _autosave()
         _gc_leases()
         with LOCK:
             nobody = not PARTS
+        if ARGS["role"] == "render" and _rss_mb()[0] > RENDER_MAX_MB:  # nothing queued: give the memory back
+            RUNNING = False
+            return
         if ARGS["idle"] > 0 and nobody and now - STATUS["last_activity"] > ARGS["idle"]:
             print(f"[hub-worker] {ARGS['name']} idle for {ARGS['idle']}s: saving and exiting", flush=True)
             _autosave()
@@ -3088,11 +3526,14 @@ def _loop_once(block=True):
     t0 = time.perf_counter()
     token = req.get("token")
     STATUS.update(busy=req.get("cmd"), busy_since=time.time(), busy_token=token, last_activity=time.time())
+    STATUS["just_changed"] = None
     try:
         result, extra, token = dispatch(req)
         resp = dict({"id": req.get("id"), "ok": True, "result": result}, **extra)
     except BaseException as e:  # nothing brings down the main loop
         resp = {"id": req.get("id"), "ok": False, "error": f"{type(e).__name__}: {e}"}
+    if ARGS["role"] != "render":
+        _remember(req, resp, time.perf_counter() - t0)
     _disarm()
     with contextlib.suppress(Exception):
         _refresh_owners()
@@ -3114,6 +3555,32 @@ def _loop_once(block=True):
     resp["wait_ms"] = round((t0 - t_in) * 1000, 2)
     box.put(resp)
     _redraw()  # window mode: viewers see the change immediately
+    LIVE_PUB["pending"] = True
+    _publish()
+    if ARGS["role"] == "render" and JOBS.empty():  # keep Blender warm, but not somebody's scene
+        with contextlib.suppress(Exception):
+            bpy.ops.wm.read_homefile(use_empty=True)
+
+
+def _remember(req, resp, secs):
+    cmd = str(req.get("cmd"))
+    if cmd in NOT_WORK:
+        return
+    res = resp.get("result")
+    err = resp.get("error") or (res.get("error") if isinstance(res, dict) else None)
+    if cmd == "render_begin":
+        cmd = str(req.get("what") or "turntable")
+    ch = STATUS.get("just_changed") or {}
+    ev = {"at": time.time(), "cmd": cmd, "agent": req.get("agent"), "note": _clean_text(req.get("note") or req.get("task")),
+          "s": round(secs, 2), "ok": not err}
+    for k in ("n_added", "n_removed", "n_changed"):
+        if ch.get(k):
+            ev[k[2:]] = ch[k]
+    if err:  # last line only: the reason, not the traceback
+        ev["error"] = _clean_text(str(err).strip().splitlines()[-1], 160)
+        STATUS["last_error"] = {"at": ev["at"], "text": ev["error"]}
+    with LOCK:
+        HISTORY.append(ev)
 
 
 main()

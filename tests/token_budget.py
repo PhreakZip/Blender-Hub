@@ -2,8 +2,8 @@
 
     python tests/token_budget.py [--json out.json]
 
-Runs hub.py as a real MCP stdio server against a throwaway state dir (ports 9971+), opens one
-windowed worker, and measures what an agent pays for each step. Text tokens are estimated as
+Runs hub.py as a real MCP stdio server against a throwaway state dir (ports 9971+), uses one
+background worker (the default), and measures what an agent pays for each step. Text tokens are estimated as
 characters / 3.6 (typical for JSON); image tokens as width * height / 750 (Claude's image rule).
 """
 import os
@@ -33,7 +33,7 @@ def png_size(b64):
 
 
 def main():
-    env = dict(os.environ, BLENDER_HUB_STATE=STATE, BLENDER_HUB_PORT_BASE="9971")
+    env = dict(os.environ, BLENDER_HUB_STATE=STATE, BLENDER_HUB_PORT_BASE="9971", BLENDER_HUB_APP="0")
     sys.path.insert(0, ROOT)
     os.environ.update(BLENDER_HUB_STATE=STATE, BLENDER_HUB_PORT_BASE="9971")
     import hub as hubmod

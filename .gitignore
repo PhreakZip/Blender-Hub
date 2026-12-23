@@ -12,3 +12,5 @@ tests/results/
 .claude/
 Thumbs.db
 *.bak-blender-hub-*
+app/BlenderHub.exe
+app/launcher.json

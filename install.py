@@ -16,8 +16,11 @@ Options:
     --name NAME      MCP server name (default: blender-hub)
     --module N=PATH  load a Python file into every hub_exec as `N`; repeat the flag for several
                      (install.ps1: -Module "K=a.py","L=b.py"), e.g. --module K=C:\kits\kit.py
-    --background     agents work in background Blenders by default (no windows); use on machines
-                     without a desktop/OpenGL (VMs, RDP, remote). Default: one live window per session
+    --windows        one full Blender window per session (~2.4 GB RAM + 1.2 GB VRAM each) instead of the
+                     default: background Blenders watched in the Blender Hub app
+    --background     the default since 0.15.0; still accepted
+    --app            only (re)build app\\BlenderHub.exe and its desktop shortcut
+    --no-app         do not build the app
     --yes            do not ask before writing a config file
 
 Every config file is backed up next to itself (<file>.bak-blender-hub-<timestamp>) before writing.
@@ -123,12 +126,12 @@ def check_blender(path):
 
 
 # ---------------------------------------------------------------- entry
-def server_entry(blender, background=False, modules=None):
+def server_entry(blender, windows=False, modules=None):
     env = {"BLENDER_EXE": blender}
     if modules:
         env["BLENDER_HUB_MODULES"] = ";".join(modules)
-    if background:
-        env["BLENDER_HUB_GUI_DEFAULT"] = "0"
+    if windows:
+        env["BLENDER_HUB_GUI_DEFAULT"] = "1"
     return {"command": mcp_python(), "args": [HUB], "env": env}
 
 
@@ -227,7 +230,7 @@ def do_claude_code(args, entry):
         cmd = ["claude", "mcp", "remove", "--scope", "user", args.name]
     else:
         cmd = ["claude", "mcp", "add", "--scope", "user", args.name]
-        for k, v in entry["env"].items():  # every env var (BLENDER_EXE, and BLENDER_HUB_GUI_DEFAULT with --background)
+        for k, v in entry["env"].items():  # every env var (BLENDER_EXE, and BLENDER_HUB_GUI_DEFAULT with --windows)
             cmd += ["-e", f"{k}={v}"]
         cmd += ["--", entry["command"], HUB]
     if not claude:
@@ -245,10 +248,65 @@ def do_claude_code(args, entry):
 
 
 # ---------------------------------------------------------------- smoke test
-def smoke_test(blender, background=False):
+def build_app(shortcut=True):
+    """app\\BlenderHub.exe: compiled here with the C# compiler that ships with Windows (.NET Framework 4), so no
+    binary is downloaded or stored in the repository. Without it, the shortcut starts the app with Python directly."""
+    app = os.path.join(HERE, "app")
+    exe = os.path.join(app, "BlenderHub.exe")
+    python = mcp_python()
+    w = os.path.join(os.path.dirname(python), "pythonw.exe")  # the app never needs a console, whatever the MCP entry uses
+    cfg_path = os.path.join(app, "launcher.json")
+    cfg = {}
+    if os.path.isfile(cfg_path):
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            cfg = {}
+    cfg["python"] = w if os.path.isfile(w) else python
+    if not cfg.get("state") and not os.environ.get("BLENDER_HUB_STATE"):
+        cfg["state"] = _state_guess()
+    with open(cfg_path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=1)
+    win = os.environ.get("WINDIR", r"C:\Windows")
+    csc = next((p for p in (os.path.join(win, "Microsoft.NET", d, "v4.0.30319", "csc.exe") for d in ("Framework64", "Framework"))
+                if os.path.isfile(p)), None)
+    target, args = exe, ""
+    if csc:
+        r = subprocess.run([csc, "/nologo", "/target:winexe", "/optimize+", f"/out:{exe}", f"/win32icon:{os.path.join(app, 'icon.ico')}",
+                            "/r:System.Windows.Forms.dll", "/r:System.Web.Extensions.dll", os.path.join(app, "launcher", "BlenderHub.cs")],
+                           capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW)
+        if r.returncode != 0 and not os.path.isfile(exe):
+            say(f"could not compile BlenderHub.exe ({(r.stdout or r.stderr).strip()[-300:]}): the shortcut will use Python", "warn")
+            csc = None
+    if not csc:
+        target, args = cfg["python"], f'"{os.path.join(app, "server.py")}" --open'
+    if shortcut:
+        ps = ("$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'Blender Hub.lnk'));"
+              "$s.TargetPath=$env:BH_T; $s.Arguments=$env:BH_A; $s.WorkingDirectory=$env:BH_D; $s.IconLocation=$env:BH_I; $s.Save()")
+        r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], capture_output=True, text=True,
+                           errors="replace", creationflags=NO_WINDOW,
+                           env=dict(os.environ, BH_T=target, BH_A=args, BH_D=app, BH_I=os.path.join(app, "icon.ico")))
+        if r.returncode != 0:
+            say(f"no desktop shortcut ({r.stderr.strip()[-200:]}); open {target} directly", "warn")
+    say(f"app ready: {target}" + (" (desktop shortcut 'Blender Hub')" if shortcut else ""), "ok")
+
+
+def _state_guess():
+    """Where the hub keeps its state. Claude Desktop from the Microsoft Store has its own private %LOCALAPPDATA%;
+    the hub corrects this by itself the first time an agent uses it."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    seen = [p for p in [os.path.join(local, "blender-hub"),
+                        *glob.glob(os.path.join(local, "Packages", "Claude_*", "LocalCache", "Local", "blender-hub"))]
+            if os.path.isfile(os.path.join(p, "registry.json"))]
+    best = max(seen, key=lambda p: os.path.getmtime(os.path.join(p, "registry.json"))) if seen else None
+    return os.path.dirname(os.path.realpath(os.path.join(best, "registry.json"))) if best else os.path.join(local, "blender-hub")
+
+
+def smoke_test(blender, windows=False):
     """Starts one background worker in a throwaway state dir, runs the main tools, stops it."""
     state = tempfile.mkdtemp(prefix="blender-hub-install-test-")
-    os.environ.update(BLENDER_EXE=blender, BLENDER_HUB_STATE=state, BLENDER_HUB_PORT_BASE="9961")
+    os.environ.update(BLENDER_EXE=blender, BLENDER_HUB_STATE=state, BLENDER_HUB_APP="0", BLENDER_HUB_PORT_BASE="9961")
     sys.path.insert(0, HERE)
     import importlib
     import hub as hubmod
@@ -269,7 +327,7 @@ def smoke_test(blender, background=False):
         assert tt.get("ok") and os.path.exists(tt["result"]["sheet"]), tt
         h.stop_worker(w, token=tok)
         say(f"smoke test passed in {time.time() - t0:.1f}s (worker start, exec, measure, turntable, stop)", "ok")
-        if not background:  # the MCP default opens a window: check that windows work on this machine
+        if windows:  # asked for windows: check that they work on this machine
             t1 = time.time()
             try:
                 h.start_worker("install-test-window", gui=True, wait=60)
@@ -281,9 +339,8 @@ def smoke_test(blender, background=False):
                 log = os.path.join(tempfile.gettempdir(), "blender-hub-install-window-test.log")
                 with __import__("contextlib").suppress(OSError):
                     shutil.copyfile(os.path.join(state, "install-test-window.log"), log)
-                say(f"a Blender WINDOW could not be opened here ({e!s:.200}). Agents open a window by default; "
-                    "re-run with --background (install.ps1 -Background) so they work without windows. "
-                    f"Window log: {log}", "warn")
+                say(f"a Blender WINDOW could not be opened here ({e!s:.200}). Re-run without --windows: agents then "
+                    f"work in the background and you watch them in the app. Window log: {log}", "warn")
         os.environ.pop("BLENDER_HUB_STATE", None)
         os.environ.pop("BLENDER_HUB_PORT_BASE", None)
     except Exception as e:
@@ -307,10 +364,16 @@ def main():
     ap.add_argument("--uninstall", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--background", action="store_true")
+    ap.add_argument("--windows", action="store_true")
+    ap.add_argument("--app", action="store_true")
+    ap.add_argument("--no-app", action="store_true")
     ap.add_argument("--module", action="append", default=[])
     args = ap.parse_args()
 
     check_platform()
+    if args.app:
+        build_app()
+        return
     if args.uninstall:  # removing must work even if Blender is gone
         entry = {"command": sys.executable, "args": [HUB], "env": {}}  # removal matches by name: no stdio probe
         blender = None
@@ -327,12 +390,12 @@ def main():
             if not os.path.isfile(path):
                 fail(f"--module file not found: {path}")
             mods.append(f"{name}={path}")
-        entry = server_entry(blender, args.background, mods)
+        entry = server_entry(blender, args.windows, mods)
     if args.check:
         say("check only: nothing was changed", "ok")
         return
     if args.test and not args.uninstall:  # test first: register only a hub that works
-        smoke_test(blender, args.background)
+        smoke_test(blender, args.windows)
     did = False
     if args.claude_desktop:
         do_claude_desktop(args, entry)
@@ -343,6 +406,8 @@ def main():
     if args.cursor:
         do_cursor(args, entry)
         did = True
+    if did and not args.uninstall and not args.no_app:
+        build_app()
     if args.print_entry or not (did or args.test or args.uninstall):
         print(json.dumps({"mcpServers": {args.name: entry}}, indent=2))
         if not did:

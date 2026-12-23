@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.15.0 — 2026-12-23
+Modeling without Blender's window, followed in one light app.
+- **Blender Hub app** (`app/`): a bench with a live 3D preview per job and a model view with texture, no texture, wireframe, rendered and emissive modes, parts list, activity and a Roblox-style camera (right button + WASD). Updates arrive right after each command and cost no tokens. `BlenderHub.exe` is compiled on your machine by the installer; no binary in the repository, no new dependency.
+- **Background is the new default** of `hub_acquire` / `hub_start_worker`. A job takes ~230 MB of RAM and no video memory instead of ~2.4 GB + ~1.2 GB VRAM. Windows: `gui=true`, `install.ps1 -Windows` or `BLENDER_HUB_GUI_DEFAULT=1`. Entries written by hand with `BLENDER_HUB_GUI_DEFAULT=1` keep their windows.
+- **Shared render worker:** background sheets and screenshots are rendered by one extra Blender from a temporary copy, pixel-identical, so memory grows once instead of once per job. It leaves after 3 min; if it dies, another one or the job's own Blender finishes the sheet.
+- `hub_screenshot` and `hub_view` work without a window.
+- Background Blender no longer crashes on sculpt operators that need the undo stack (`sculpt.mesh_filter`, `sculpt.symmetrize`).
+- Autosaves ~5 s after a change in the background too (20 kept), and they now include **images painted or generated in memory**, which a `.blend` alone does not store.
+- Background workers exit after 2 h idle (was 30 min).
+- Status replies, tool definitions and a typical session stay within the 0.14 token budget (~11,730 vs ~11,770).
+- Tests: `tests/test_app.py`; `tests/test_suite.py --part` runs independent parts side by side.
+
 ## 0.14.1 — 2026-12-10
 - Window cap raised from 4 to 10 (`BLENDER_HUB_MAX_WINDOWS`), so each agent/model can keep its own window while several work in parallel. ~700 MB of RAM per window; the 1.5 GB free-RAM guard still applies.
 

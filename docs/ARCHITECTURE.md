@@ -14,7 +14,9 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
                                                        |  TCP 127.0.0.1, one JSON line per request
                         +------------------------------+-------------------------------+
                         v                              v                               v
-          worker "w0" (blender -b, port 9881)  worker "w1" (shared scene)     worker "live" (window mode)
+          worker "w0" (blender -b, port 9881)  worker "w1" (shared scene)     "_render" (shared render worker)
+                        ^                              ^
+                        +---- live model (blobs) ------+---- app/server.py <--HTTP 127.0.0.1-- app window (Edge, WebGL2)
 ```
 - **`worker.py`** runs inside Blender. A network thread accepts connections and answers `ping` / `status` / `check_token` itself (never blocked by a long job). Everything that touches `bpy` goes through a queue served on Blender's main thread: a blocking loop in background mode, or a `bpy.app.timers` tick (≤ 30 ms of queue per tick) in window mode.
 - **`hub.py`** is both a library and an MCP stdio server. It holds no session state: identity is the lease token passed by the agent, so several conversations sharing one MCP process stay separate and a server restart locks nobody out. The worker registry lives in `%LOCALAPPDATA%\blender-hub\registry.json`, written atomically under an `msvcrt` lock.
@@ -36,13 +38,25 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
 
 ## Pool, lifecycle and archives
 - `hub_acquire` reuses a worker with no lease, no owned collections and the same `gui` mode, or starts a new one within the limit and the free-RAM floor.
-- Background workers exit after 30 min with no lease and no command, saving first. Autosaves rotate (5 kept; 20 in window mode).
+- Background workers exit after 2 h with no lease and no command, saving first. Autosaves run ~5 s after a change (at most a fifth of the time on slow saves) and rotate (20 kept). `<file>.blend.images/` next to one holds the pixels of images that only exist in memory.
 - When the pool is full, the idle worker unused for the longest is **recycled**. Windows are never recycled. Its autosaves and keys move to `autosave/<name>-<date>/` and a record goes to `recycled.json`. The same archiving happens whenever a worker name is reused after an idle exit or a crash.
 - Archiving is verified. It tries a rename with retries, then a copy whose `.blend` list is compared to the original. If neither works, the worker is not recycled and no worker starts under that name.
 - A returning agent with an old token gets `was RECYCLED at ... archived in ...`, and `hub_restore_archive` brings the work back with its keys.
 
+## Shared render worker
+- A Blender process never gives back the memory of its first GPU render (~2 GB after an EEVEE sheet), so background workers do not render: `render_begin` validates the request, saves a copy of the scene (plus unsaved images) into `jobs/<id>/`, the `_render` worker opens it and runs the same `_turntable_render`, and `render_commit` stores the result in the owner, which keeps the unchanged-sheet cache.
+- `_local_reason` lists what a file copy would not reproduce exactly (window workers, Cycles, several scenes or view layers, unbaked simulations, unkeyed edits on animated values, NLA, scripted drivers, tiled or movie images with unsaved pixels). Those render in the owner, as does everything when the render worker fails twice.
+- The render worker only accepts render jobs, with its own secret, is not listed in the pool, and exits after 180 s idle.
+
+## Live model and app
+- `live_export.py` turns the evaluated scene into a manifest (nodes, matrices, materials) plus content-addressed blobs: geometry (`g_…`) and images (`t_…`). Only new blobs travel, each one once; the app keeps them on disk. A command that changes nothing publishes nothing.
+- It runs on Blender's main thread after the command's reply was sent, or inside `refresh()`, and only while the app watches (a 35 s lease renewed by its long poll). An error there is recorded and shown in the app; it never reaches the agent's command.
+- Materials: the Principled inputs are followed back to an image, a constant, a vertex color or a simple tint/mix; anything else is averaged and marked `approx`.
+- `app/server.py` (standard library only) is one process per state folder: it polls the registry, relays blobs and keeps finished jobs. It exits ~30 s after its window closes. The page is static files with a strict CSP and no external requests.
+- A client installed from the Microsoft Store virtualises `%LOCALAPPDATA%` for its children, so the hub writes the real state path to `app/launcher.json` for `BlenderHub.exe`, which the user starts from outside.
+
 ## Window mode
-- Default for the MCP tools (`gui` omitted = window, configurable with `BLENDER_HUB_GUI_DEFAULT`): each session gets its own Blender window, so the user can watch and orbit while agents work. The Python API defaults to background. Windows never idle-exit and are never recycled, so they have their own cap (`BLENDER_HUB_MAX_WINDOWS`, 10); the mode is stored in `autosave/<name>/meta.json` so restart, kill and restore keep it.
+- Optional for the MCP tools (`gui=true`, or `BLENDER_HUB_GUI_DEFAULT=1`): each session gets its own Blender window. The Python API defaults to background. Windows never idle-exit and are never recycled, so they have their own cap (`BLENDER_HUB_MAX_WINDOWS`, 10); the mode is stored in `autosave/<name>/meta.json` so restart, kill and restore keep it.
 - The UI is protected in four ways:
   - the user's Edit/Sculpt mode is exited before agent commands;
   - an autosave runs ~5 s after any change, including manual edits, but not during playback or selection-only changes;

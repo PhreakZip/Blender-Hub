@@ -1,6 +1,6 @@
 """Blender Hub test suite: performance + one check per guarantee (identity, leases, ownership, recovery, window mode, MCP).
 
-    python tests/test_suite.py [--max-workers 10] [--jobs 20]
+    python tests/test_suite.py [--max-workers 10] [--jobs 20] [--part core|life|window|mcp]
 
 Uses its own registry and ports (temp folder, ports 9981+): never touches a real session
 worker nor the user's windowed Blender (9876). Writes results/suite-<timestamp>.json.
@@ -21,11 +21,15 @@ import base64
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
-os.environ["BLENDER_HUB_STATE"] = os.path.join(tempfile.gettempdir(), "blender-hub-bench-state")
-os.environ["BLENDER_HUB_PORT_BASE"] = "9981"
-os.environ["BLENDER_HUB_GUI_DEFAULT"] = "1"  # the suite checks the shipped default, whatever the dev's env says
+# --part: independent pieces with their own state and ports, so they can run at the same time
+PART = sys.argv[sys.argv.index("--part") + 1] if "--part" in sys.argv else "all"
+_OWN = "" if PART == "all" else "-" + PART
+os.environ["BLENDER_HUB_STATE"] = os.path.join(tempfile.gettempdir(), "blender-hub-bench-state" + _OWN)
+os.environ["BLENDER_HUB_PORT_BASE"] = str({"life": 10201, "window": 10421, "mcp": 10641}.get(PART, 9981))
+os.environ.pop("BLENDER_HUB_GUI_DEFAULT", None)  # the suite checks the shipped default, whatever the dev's env says
+os.environ["BLENDER_HUB_APP"] = "0"  # no app window during tests (tests/test_app.py covers it)
 # a module every worker loads into hub_exec (BLENDER_HUB_MODULES), plus a broken one that must not block exec
-_MODDIR = os.path.join(tempfile.gettempdir(), "blender-hub-suite-modules")
+_MODDIR = os.path.join(tempfile.gettempdir(), "blender-hub-suite-modules" + _OWN)
 os.makedirs(_MODDIR, exist_ok=True)
 MOD_OK = os.path.join(_MODDIR, "suite_kit.py")
 MOD_BAD = os.path.join(_MODDIR, "broken_mod.py")
@@ -44,7 +48,7 @@ ARGS = sys.argv[1:]
 MAXW = int(ARGS[ARGS.index("--max-workers") + 1]) if "--max-workers" in ARGS else 10
 JOBS = int(ARGS[ARGS.index("--jobs") + 1]) if "--jobs" in ARGS else 20
 OUT = os.path.join(HERE, "results")
-TMP = os.path.join(tempfile.gettempdir(), "blender-hub-bench")
+TMP = os.path.join(tempfile.gettempdir(), "blender-hub-bench" + _OWN)
 os.makedirs(OUT, exist_ok=True)
 os.makedirs(TMP, exist_ok=True)
 R = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "checks": {}, "errors": [], "perf": {}}
@@ -111,6 +115,12 @@ def main():
         os.remove(os.path.join(os.environ["BLENDER_HUB_STATE"], "recycled.json"))
     R["free_mb_before"] = free_mb()
 
+    for part in ([PART] if PART != "all" else ["core", "life", "window", "mcp"]):
+        {"core": part_core, "life": part_life, "window": part_window, "mcp": part_mcp}[part]()
+    return wrap_up()
+
+
+def part_core():
     # ================= performance: pool of MAXW exclusive leases in parallel
     leases, errs = {}, []
 
@@ -129,11 +139,14 @@ def main():
     tok = {v["worker"]: v["token"] for v in leases.values()}
     R["perf"]["rss_idle_mb"] = {w: H.status(w)["rss_mb"] for w in workers}
     R["free_mb_after_boot"] = free_mb()
+    shipped, hubmod.MAX_WORKERS = hubmod.MAX_WORKERS, MAXW
     try:
         Hub().acquire("exclusive", label="extra")
-        check("pool: worker limit respected", False, "started the 11th")
+        check("pool: worker limit respected", False, "started one more")
     except RuntimeError as e:
         check("pool: worker limit respected", "limit" in str(e), str(e))
+    finally:
+        hubmod.MAX_WORKERS = shipped
     try:
         H.start_worker("extra_direct", limit=MAXW)
         check("limit also applies to start_worker (MCP path)", False, "started")
@@ -996,6 +1009,9 @@ bpy.data.images.remove(img)
     res(H.call(W1, "release", token=b), "release b")
     check("stop: closes when there are no leases", H.stop_worker(W1).get("stopped"))
 
+
+
+def part_life():
     # ================= lifecycle: idleness, rotating autosave, restart
     hubmod.IDLE_S = "4"
     w = H.start_worker("idle1")
@@ -1071,6 +1087,9 @@ bpy.data.images.remove(img)
     H.call("rs1", "release", token=ra2)
     H.stop_worker("rs1")
 
+
+
+def part_window():
     # ================= window mode (live): timer-driven queue, live UI, same API
     gw = H.start_worker("window1", gui=True)
     tg = res(H.call("window1", "lease", mode="shared", label="gui"), "gui lease")["token"]
@@ -1204,6 +1223,9 @@ bpy.app.timers.register(_edit_like_user, first_interval=8.0)
     stop_s = time.perf_counter() - t0
     check("window: stop closes the window (process exits)", not hubmod._is_our_worker(gw))
     check("window: closing via the hub does not hang on 'save?' (< 8 s, no taskkill)", stop_s < 8, round(stop_s, 1))
+
+
+def part_mcp():
     # ================= refused bind returns exit code 3
     occ = socket.socket()
     occ.bind(("127.0.0.1", 0))
@@ -1255,8 +1277,8 @@ bpy.app.timers.register(_edit_like_user, first_interval=8.0)
     data = json.loads(acq["result"]["content"][0]["text"]) if acq and not acq["result"].get("isError") else {}
     check("mcp: hub_acquire returns worker and token", data.get("token") and data.get("worker"), acq)
     mw, mt = data.get("worker"), data.get("token")
-    # live window is the MCP default: hub_acquire without gui opens a windowed worker
-    check("mcp: hub_acquire without gui opens a window by default (live)", mw and H.status(mw).get("gui") is True,
+    # background is the MCP default (the app shows the models): hub_acquire without gui opens no window
+    check("mcp: hub_acquire without gui works in the background by default", mw and H.status(mw).get("gui") is False,
           H.status(mw).get("gui") if mw else None)
     send({"jsonrpc": "2.0", "id": 40, "method": "tools/call", "params": {"name": "hub_list_workers", "arguments": {}}})
     send({"jsonrpc": "2.0", "id": 41, "method": "tools/call", "params": {"name": "hub_list_workers", "arguments": {"verbose": True}}})
@@ -1266,12 +1288,12 @@ bpy.app.timers.register(_edit_like_user, first_interval=8.0)
     check("tokens: hub_list_workers is short by default (verbose=true has overlay/agents_info) and compact JSON",
           mw in short_txt and "overlay" not in short_txt and "overlay" in long_txt and '": ' not in short_txt
           and len(short_txt) * 3 < len(long_txt), (len(short_txt), len(long_txt)))
-    check("gui default: omitted -> window, gui=false -> background, env 0 turns the default off",
-          hubmod._gui_arg({}) is True and hubmod._gui_arg({"gui": False}) is False and hubmod._gui_arg({"gui": True}) is True
+    check("gui default: omitted -> background, gui=true -> window, env 1 makes windows the default",
+          hubmod._gui_arg({}) is False and hubmod._gui_arg({"gui": False}) is False and hubmod._gui_arg({"gui": True}) is True
           and hubmod._gui_arg({"gui": "false"}) is False and hubmod._gui_arg({"gui": "true"}) is True
           and subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hub; "
                               "print(hub._gui_arg({}))", ROOT], capture_output=True, text=True,
-                             env=dict(os.environ, BLENDER_HUB_GUI_DEFAULT="0")).stdout.strip() == "False")
+                             env=dict(os.environ, BLENDER_HUB_GUI_DEFAULT="1")).stdout.strip() == "True")
     send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "hub_exec", "arguments": {
         "worker": mw, "token": mt, "agent": "M", "code": "bpy.ops.mesh.primitive_monkey_add(); bpy.ops.object.shade_flat(); result = 'ç ã ok'"}}})
     e4 = wait(4)
@@ -1292,6 +1314,13 @@ bpy.app.timers.register(_edit_like_user, first_interval=8.0)
     txt50 = "".join(cc.get("text", "") for cc in c50)
     check("mcp: repeated unchanged turntable answers 'unchanged' with no image; no lease block while it is healthy",
           not any(cc.get("type") == "image" for cc in c50) and '"unchanged":true' in txt50 and '"lease"' not in txt50, txt50[:200])
+    # from here on a windowed worker (gui=true): what only a window has
+    send({"jsonrpc": "2.0", "id": 51, "method": "tools/call", "params": {"name": "hub_acquire", "arguments": {"mode": "exclusive", "label": "mcp-win", "gui": True}}})
+    dw = json.loads(wait(51)["result"]["content"][0]["text"])
+    bg_worker, bg_token, mw, mt = mw, mt, dw["worker"], dw["token"]
+    send({"jsonrpc": "2.0", "id": 52, "method": "tools/call", "params": {"name": "hub_exec", "arguments": {
+        "worker": mw, "token": mt, "agent": "M", "code": "bpy.ops.mesh.primitive_monkey_add(); bpy.ops.object.shade_flat(); result = 'ok'"}}})
+    e4 = wait(52)
     # viewport capture with another shading for this capture only (restored after), and scene facts as plain text
     try:
         mkey = json.loads(e4["result"]["content"][0]["text"]).get("agent_key")
@@ -1414,7 +1443,9 @@ result = 1""")
     p.stdin.close()
     p.wait(timeout=15)
 
-    # ================= wrap-up
+
+
+def wrap_up():
     logs = {}
     for n, w in H.workers().items():
         with contextlib.suppress(OSError), open(w["log"], encoding="utf-8", errors="replace") as f:
@@ -1429,7 +1460,7 @@ result = 1""")
     n_ok = sum(1 for cc in R["checks"].values() if cc["ok"])
     R["summary"] = f"{n_ok}/{len(R['checks'])} checks, {len(R['errors'])} errors" + (
         f", SKIPPED: {', '.join(R['skipped'])}" if R.get("skipped") else "")
-    path = os.path.join(OUT, f"suite-{time.strftime('%Y%m%d-%H%M%S')}.json")
+    path = os.path.join(OUT, f"suite-{PART}-{time.strftime('%Y%m%d-%H%M%S')}.json")
     with open(path, "w", encoding="utf-8") as f:
         json.dump(R, f, indent=1, ensure_ascii=False, default=str)
     print(json.dumps({"summary": R["summary"], "perf": {k: v for k, v in R["perf"].items() if k != "rss_idle_mb"},
