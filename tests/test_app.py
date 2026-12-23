@@ -1,13 +1,15 @@
-"""Checks of windowless modeling: shared render worker, unsaved images, live model export and the app's server.
+"""Checks of windowless modeling: shared render worker, unsaved images, live model export, the app's server and the
+motion test of rigs (hub_measure moves=[...]).
 
-    python tests/test_app.py render | robust | live | server      (independent parts: they can run at the same time)
+    python tests/test_app.py render | robust | safe | live | export | server | rig      (independent parts: they can run at the same time)
     python tests/test_app.py                             (all, one after the other)
 
-Own state folder and ports (temp folder, 9701+): never touches a real session. No browser needed.
+Own state folder and ports (temp folder, 9101-11573): never touches a real session. No browser needed.
 """
 import contextlib
 import http.client
 import json
+import math
 import os
 import shutil
 import struct
@@ -19,9 +21,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "live", "server"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -49,7 +51,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "live": part_live, "server": part_server}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -242,6 +244,249 @@ def part_robust(hub, H):
     check("sculpt operators work without a window", r == [["FINISHED"], ["FINISHED"]], r)
 
 
+# ================================================================ safe
+def part_safe(hub, H):
+    H.start_worker("s1")
+    t = lease(H, "s1")
+    d = os.path.join(STATE, "autosave", "s1")
+    run(H, "s1", t, FIXTURE, args={"dir": STATE})
+
+    def both(names, **kw):
+        kw = dict(dict(token=t, agent="A", objects=names, views=2, size=96, shading="rendered", force=True), **kw)
+        b = H._call("s1", "render_begin", what="turntable", **kw)
+        return b.get("result", {}).get("local"), H.call("s1", "turntable", **kw), H._call("s1", "turntable", **kw)
+
+    # images whose file is not what is in memory
+    run(H, "s1", t, """
+import numpy as np, os
+def file_img(name, path, rgb):
+    i = bpy.data.images.new(name, 32, 32); a = np.ones((32, 32, 4), np.float32); a[..., :3] = rgb; i.pixels.foreach_set(a.ravel())
+    i.filepath_raw = path; i.file_format = "PNG"; i.save(); return i
+def cube(name, x, im):
+    bpy.ops.mesh.primitive_cube_add(location=(x, -6, 0)); o = bpy.context.object; o.name = name; m = bpy.data.materials.new(name); m.use_nodes = True
+    n = m.node_tree.nodes.new("ShaderNodeTexImage"); n.image = im; m.node_tree.links.new(n.outputs[0], m.node_tree.nodes["Principled BSDF"].inputs[0]); o.data.materials.append(m)
+p = os.path.join(args["dir"], "same.png")
+cube("one", 0, file_img("i1", p, (1, 0, 0))); cube("two", 3, file_img("i2", p, (0, 1, 0)))
+g = os.path.join(args["dir"], "gone.png"); cube("gone", 6, file_img("i3", g, (0, 0, 1)))
+""", args={"dir": STATE})
+    os.remove(os.path.join(STATE, "gone.png"))
+    why, a, b = both(["one", "two", "gone"])
+    check("same path used twice, file deleted: shared = local, pixel by pixel", not why and a["ok"] and b["ok"] and same(a["result"]["sheet"], b["result"]["sheet"]), (why, a, b))
+    run(H, "s1", t, """
+import shutil, os
+i = bpy.data.images.load(os.path.join(args["dir"], "disk.png")); i.name = "late"; i.pixels[0]; bpy.data.materials["one"].node_tree.nodes["Image Texture"].image = i
+""", args={"dir": STATE})
+    shutil.copyfile(os.path.join(STATE, "same.png"), os.path.join(STATE, "disk.png"))
+    why, a, b = both(["one"])
+    check("file overwritten after it was loaded: shared = local", not why and a["ok"] and b["ok"] and same(a["result"]["sheet"], b["result"]["sheet"]), (why, a, b))
+
+    # handlers and linked data
+    def why(code, undo):
+        run(H, "s1", t, code, args={"dir": STATE})
+        r = both(["wall"])[0]
+        run(H, "s1", t, undo)
+        return r
+    got = {"handler": why("def h(sc, dg=None): bpy.data.objects['wall'].location.z = sc.frame_current\nh.keep = 1\nbpy.app.handlers.frame_change_post.append(h)", "bpy.app.handlers.frame_change_post.pop()"),
+           "library": why("""
+import os
+p = os.path.join(args["dir"], "lib.blend"); m = bpy.data.materials.new("lm"); bpy.data.libraries.write(p, {m}, fake_user=True); bpy.data.materials.remove(m)
+with bpy.data.libraries.load(p, link=True) as (a, b): b.materials = ["lm"]
+""", "bpy.data.libraries.remove(bpy.data.libraries[0])"),
+           "nothing": both(["wall"])[0]}
+    check("a script's handlers and linked libraries render in the owner; the hub's own handlers do not count", got["handler"] and got["library"] and not got["nothing"], got)
+
+    # screenshots: more than plain meshes
+    H.start_worker("s2")
+    t2 = lease(H, "s2")
+    run(H, "s2", t2, """
+src = bpy.data.collections.new("Src"); me = bpy.data.meshes.new("ico"); bm = bmesh.new(); bmesh.ops.create_icosphere(bm, subdivisions=2, radius=1); bm.to_mesh(me); bm.free()
+src.objects.link(bpy.data.objects.new("ico", me)); e = bpy.data.objects.new("inst", None); e.instance_type = "COLLECTION"; e.instance_collection = src; e.location = (50, 0, 0); link(e)
+""")
+    r = H.call("s2", "screenshot", token=t2, size=256)
+    r2 = H.call("s2", "screenshot", token=t2, size=256, shading="rendered")
+    n = run(H, "s2", t2, """
+result = []
+for p in args["files"]:
+    i = bpy.data.images.load(p); w, h = i.size; c = i.pixels[(h // 2 * w + w // 2) * 4:][:3]; k = i.pixels[:3]; result.append(sum(abs(a - b) for a, b in zip(c, k))); bpy.data.images.remove(i)
+""", args={"files": [r["result"]["path"], r2["result"]["path"]]}) if r["ok"] and r2["ok"] else (r, r2)
+    check("a scene made only of instances: the screenshot frames and shows them", r["ok"] and r2["ok"] and min(n) > 0.03, n)
+
+    # a sheet rendered elsewhere keeps the lease alive
+    t3 = H.call("s2", "lease", label="short", mode="shared", ttl=1)
+    if not t3["ok"]:
+        H.call("s2", "release", token=t2)
+        t3 = H.call("s2", "lease", label="short", mode="shared", ttl=1)
+    tok = t3["result"]["token"]
+    run(H, "s2", tok, "bpy.ops.mesh.primitive_cube_add()", agent="B")
+    b = H._call("s2", "render_begin", token=tok, agent="B", what="turntable", objects=["Cube"], views=1, size=64, force=True)
+    time.sleep(3.5)  # longer than the lease
+    live = H._call("s2", "check_token", token=tok)
+    check("a sheet being rendered elsewhere keeps its lease alive", b["ok"] and b["result"].get("job") and live["result"]["live"], (b, live))
+
+    # a full disk: no loop of partial autosaves, and the agent is told
+    time.sleep(6)
+    n0 = len([f for f in os.listdir(d) if f.endswith(".blend")])
+    run(H, "s1", t, """
+import numpy as np
+i = bpy.data.images.new("p", 64, 64); i.pixels[0] = .5; i.use_fake_user = True
+def bad(*a, **k): raise OSError(28, "No space left on device")
+np._save = np.save; np.save = bad
+""")
+    time.sleep(12)
+    n1 = len([f for f in os.listdir(d) if f.endswith(".blend")])
+    r = H.call("s1", "exec", token=t, agent="A", code="np_ = __import__('numpy'); np_.save = np_._save")
+    check("images cannot be written: one autosave, not one every quarter second; the agent reads why", n1 - n0 <= 2 and "No space left" in str(r.get("warning")), (n0, n1, r.get("warning")))
+    os.rename(d, d + "-away")
+    open(d, "w").close()
+    H.call("s2", "exec", token=tok, agent="B", code="pass")
+    s = None
+    run(H, "s1", t, "bpy.data.objects['wall'].location.x = 9")
+    c = hub.Conn(H.workers()["s1"]["port"], timeout=10)
+    for _ in range(80):
+        s = c.call({"cmd": "status", "app": True, "secret": H.workers()["s1"]["secret"]})["result"]["save_error"]
+        if s and "autosave failed" in s:
+            break
+        time.sleep(0.5)
+    c.close()
+    check("an autosave that cannot be written at all is reported", s and "autosave failed" in s, s)
+    os.remove(d)
+    os.rename(d + "-away", d)
+
+    # the shared worker's queue
+    class Busy:
+        sent, overdue = [], None
+
+        def __init__(self, port, timeout=0):
+            pass
+
+        def call(self, q):
+            Busy.sent.append(q["cmd"])
+            if q["cmd"] == "render_job":
+                time.sleep(3)
+                raise TimeoutError("late")
+            return {"ok": True, "result": {"busy_overdue_s": Busy.overdue}}
+
+        def close(self):
+            pass
+    keep = hub.Conn, hub._kill_render, hub.RENDER_POLL_S, hub.RENDER_WAIT_S
+    killed, out = [], []
+    hub.Conn, hub._kill_render, hub.RENDER_POLL_S = Busy, lambda rec: killed.append(1), 0.1
+    try:
+        for hub.RENDER_WAIT_S, Busy.overdue in ((0.5, None), (0.5, 100)):
+            Busy.sent.clear()
+            try:
+                hub._render_job({"port": 1, "secret": "x"}, {"id": "j"})
+            except TimeoutError:
+                out.append(("render_cancel" in Busy.sent, len(killed)))
+    finally:
+        hub.Conn, hub._kill_render, hub.RENDER_POLL_S, hub.RENDER_WAIT_S = keep
+    check("waiting in a queue cancels the job and kills nobody; a sheet past its own limit does", out[0] == (True, 0) and out[1][1] > 0, out)
+
+    # upgrading from 0.14: every session had a window without asking
+    m = os.path.join(STATE, "m")
+    os.makedirs(m)
+    json.dump({"gui": True}, open(os.path.join(m, "meta.json"), "w"))
+    a = hub._meta_gui(m, False)
+    json.dump({"gui": True, "v": 15}, open(os.path.join(m, "meta.json"), "w"))
+    check("a window remembered from 0.14 does not come back by itself", a is False and hub._meta_gui(m, False) is True, a)
+
+
+# ================================================================ export
+def part_export(hub, H):
+    H.start_worker("e1")
+    w = H.workers()["e1"]
+    t = lease(H, "e1")
+
+    def look(code=None):
+        if code:
+            run(H, "e1", t, code)
+        for _ in range(40):
+            r = ask(hub, w, cmd="live_watch", level="full", since=0, wait=5, fresh=True)
+            if r.get("manifest") or r.get("error"):
+                return r
+        return r
+    r = look("""
+bpy.ops.object.text_add(); bpy.context.object.name = "words"; bpy.context.object.data.body = "abc"
+c = bpy.data.curves.new("line", "CURVE"); c.dimensions = "3D"; s = c.splines.new("POLY"); s.points.add(2); s.points[1].co = (1, 0, 0, 1); s.points[2].co = (1, 1, 0, 1); link(bpy.data.objects.new("line", c))
+c2 = c.copy(); c2.bevel_depth = .1; link(bpy.data.objects.new("tube", c2))
+bpy.ops.object.metaball_add(location=(5, 0, 0)); bpy.context.object.name = "ball"
+bpy.ops.surface.primitive_nurbs_surface_sphere_add(location=(9, 0, 0)); bpy.context.object.name = "nurbs"
+src = bpy.data.collections.new("Src")
+for i, n in enumerate("ab"):
+    k = bpy.data.curves.new("t" + n, "FONT"); k.body = n * (i + 1); src.objects.link(bpy.data.objects.new("t" + n, k))
+for i in range(3):
+    e = bpy.data.objects.new("inst%d" % i, None); e.instance_type = "COLLECTION"; e.instance_collection = src; e.location = (0, 5 + i, 0); link(e)
+""")
+    m = r["manifest"] or {"nodes": []}
+    ids = [n["id"] for n in m["nodes"]]
+    want = {"words", "line", "tube", "ball", "nurbs"} | {f"inst{i}/t{n}" for i in range(3) for n in "ab"}
+    check("text, curves, surfaces and metaballs once each, inside instances too", sorted(ids) == sorted(want), sorted(ids))
+    g = {n["id"]: n["g"] for n in m["nodes"]}
+    check("each instance has its own object's geometry", g.get("inst0/ta") == g.get("inst2/ta") != g.get("inst0/tb"), g)
+    r = look("""
+for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+bpy.ops.mesh.primitive_cube_add(); a = bpy.context.object; a.name = "good"
+bpy.ops.mesh.primitive_cube_add(location=(3, 0, 0)); b = bpy.context.object; b.name = "bad"; b.data.vertices[0].co.x = float("nan")
+bpy.ops.mesh.primitive_cube_add(location=(6, 0, 0)); c = bpy.context.object; c.name = "worse"; m = c.matrix_world.copy(); m[0][3] = float("inf"); c.matrix_world = m
+""")
+    m = r["manifest"]
+    check("NaN and infinity: the rest is shown and the broken objects are named", m and "good" in [n["id"] for n in m["nodes"]] and "bad" in m["bad"]
+          and "NaN" not in json.dumps(m) and "Infinity" not in json.dumps(m), (r.get("error"), m and m["bad"]))
+    paint = "i = bpy.data.images['skin']; i.pixels.foreach_set([%s] * (16 * 16 * 4)); i.update()"
+    r = look("""
+for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+bpy.ops.mesh.primitive_cube_add(); o = bpy.context.object; m = bpy.data.materials.new("m"); m.use_nodes = True; i = bpy.data.images.new("skin", 16, 16)
+n = m.node_tree.nodes.new("ShaderNodeTexImage"); n.image = i; m.node_tree.links.new(n.outputs[0], m.node_tree.nodes["Principled BSDF"].inputs[0]); o.data.materials.append(m)
+""")
+    seen = None
+    run(H, "e1", t, paint % "0.2")
+    run(H, "e1", t, paint % "0.6")
+    run(H, "e1", t, paint % "0.8")
+    t0 = time.time()
+    while time.time() - t0 < 6 and seen != 204:
+        m = ask(hub, w, cmd="live_watch", level="full", since=0, wait=1)["manifest"]
+        tex = next(iter(m["mats"].values()))["base"]["a"]["tex"]
+        b = blob(hub, w, tex)
+        seen = b[12] if b else seen
+        time.sleep(0.2)
+    check("an image painted several times within a second ends up right", seen == 204, seen)
+    r = look("""
+for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+bpy.ops.mesh.primitive_plane_add(); o = bpy.context.object; me = o.data
+me.attributes.new("mask", "FLOAT", "POINT").data.foreach_set("value", [0, 1, 0, 1])
+u = me.uv_layers.new(name="second"); u.data.foreach_set("uv", [.25] * 8)
+def mat(attr=None, uv=None):
+    m = bpy.data.materials.new("x"); m.use_nodes = True; b = m.node_tree.nodes["Principled BSDF"].inputs[0]
+    if attr:
+        n = m.node_tree.nodes.new("ShaderNodeAttribute"); n.attribute_name = attr; m.node_tree.links.new(n.outputs["Color"], b)
+    if uv:
+        n = m.node_tree.nodes.new("ShaderNodeTexImage"); n.image = bpy.data.images["skin"]; q = m.node_tree.nodes.new("ShaderNodeUVMap"); q.uv_map = uv; m.node_tree.links.new(q.outputs[0], n.inputs[0]); m.node_tree.links.new(n.outputs[0], b)
+    return m
+me.materials.append(mat(attr="mask")); o2 = o.copy(); o2.data = me.copy(); o2.data.materials.clear(); o2.data.materials.append(mat(uv="second")); o2.name = "uv"; link(o2)
+""")
+    n = {x["id"]: x for x in r["manifest"]["nodes"]}
+
+    def verts(gid):
+        b = blob(hub, w, gid)
+        k = struct.unpack("<I", b[4:8])[0]
+        h = json.loads(b[8:8 + k])
+        return [b[8 + k + i * 32:8 + k + (i + 1) * 32] for i in range(h["nv"])]
+    a, u = verts(n["Plane"]["g"]), verts(n["uv"]["g"])
+    check("float attributes read as colour, a second UV map is used, nothing marked approximate", any(255 in v[28:31] for v in a) and any(max(v[28:31]) == 0 for v in a)
+          and all(any(struct.unpack("<f", v[i:i + 4])[0] == .25 for i in range(12, 28, 4)) for v in u) and not any(x.get("approx") for x in n.values()), (a, u, n))
+    run(H, "e1", t, "bpy.context.view_layer.objects.active = bpy.data.objects['uv']; bpy.ops.object.mode_set(mode='EDIT')")
+    time.sleep(1)
+    s = ask(hub, w, cmd="status", app=True)
+    check("the app knows the preview is paused by Edit Mode", s["live_paused"] is True, s["live_paused"])
+    r = look("""
+bpy.ops.object.mode_set(mode='OBJECT')
+for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+c = bpy.data.collections.new("off"); c.hide_render = True; bpy.context.scene.collection.children.link(c); me = bpy.data.meshes.new("t"); me.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)]); c.objects.link(bpy.data.objects.new("hid", me))
+""")
+    n = r["manifest"]["nodes"]
+    check("a collection that does not render is marked", len(n) == 1 and n[0].get("norender"), n)
+
+
 # ================================================================ live
 def ask(hub, w, **req):
     c = hub.Conn(w["port"], timeout=40)
@@ -298,7 +543,7 @@ for o in coll.all_objects:
             bad.append((name, h, nt, ne))
     check("geometry blobs match the evaluated meshes (booleans applied, mirrored scale kept)", not bad, bad)
     check("wire cutter, instance and text are there", by["cutter"].get("disp") == "wire" and by["cutter"].get("norender")
-          and any(i.startswith("ico#") for i in by) and "text" in by, list(by))
+          and "inst/ico" in by and "text" in by, list(by))
     mats = {v["name"]: v for v in m["mats"].values()}
     check("materials: painted, packed, disk, float and emissive", all(mats[k]["base"]["a"].get("tex") for k in ("m_painted", "m_packed", "m_disk", "m_hdr"))
           and mats["glow"]["emit"]["s"] == 3 and not any(v.get("approx") for v in mats.values()), mats)
@@ -364,8 +609,9 @@ for n in ("painted", "packed", "disk", "hdr"):
         run(H, "l2", t2, "bpy.data.objects['wall'].location.x += 1", agent_key=key)
         time.sleep(0.3)
     blends = {f for f in os.listdir(d) if f.endswith(".blend")}
-    side = {f[:-7] for f in os.listdir(d) if f.endswith(".images")}
-    check("sidecars exist only next to autosaves that still exist", side and side <= blends, (side, blends))
+    side = {f[:-len(".images.json")] for f in os.listdir(d) if f.endswith(".images.json")}
+    npy = [f for f in os.listdir(os.path.join(d, "images"))]
+    check("every autosave knows its images, and an image that did not change is stored once", side == blends and len(npy) == 2, (side, blends, npy))
 
 
 # ================================================================ server
@@ -402,7 +648,7 @@ def part_server(hub, H):
         check("only the page's own files and known blobs are served", odd == [404] * 8, odd)
         st, page, head = http_(port, "GET", "/")
         check("the page has a strict CSP and is not framed", st == 200 and "default-src 'self'" in head["Content-Security-Policy"] and head["X-Frame-Options"] == "DENY")
-        check("bad bodies are refused", http_(port, "POST", "/api/state", tok, [1])[0] == 400)
+        check("bad bodies are refused", [http_(port, "POST", "/api/state", tok, x)[0] for x in ([1], {"since": "x"}, {"wait": "x"})] == [400] * 3)
         dumps, jid, mseq = [], None, 0
         t0, rev = time.time(), 0
         while time.time() - t0 < 25 and not mseq:
@@ -428,6 +674,14 @@ def part_server(hub, H):
             time.sleep(0.5)
         s, raw, _ = http_(port, "GET", f"/api/sheet/{jid}", tok)
         check("the agent's latest sheet is served", s == 200 and raw[:4] == b"\x89PNG", (sheet, s))
+        was = raw
+        r = H.call("s1", "screenshot", token=t, size=300)
+        t0 = time.time()
+        while time.time() - t0 < 12 and raw == was:
+            json.loads(http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1])
+            raw = http_(port, "GET", f"/api/sheet/{jid}", tok)[1]
+            time.sleep(0.5)
+        check("then its latest screenshot", r["ok"] and raw == open(r["result"]["path"], "rb").read(), len(raw))
         secret = H.workers()["s1"]["secret"]
         blobz = b"".join(dumps)
         check("no secret, lease token, agent_key or folder in what the page receives",
@@ -446,14 +700,286 @@ def part_server(hub, H):
         p.kill()
         p.wait()
         p = subprocess.Popen([sys.executable, os.path.join(ROOT, "app", "server.py"), "--serve", "--state", STATE], stdout=subprocess.PIPE, text=True)
-        url = p.stdout.readline().strip()
-        port, tok = int(url.split(":")[2].split("/")[0]), url.split("#")[1]
+        url2 = p.stdout.readline().strip()
+        check("the next app server keeps the address: a window left open reconnects", url2 == url)
         a, b = http_(port, "GET", f"/api/manifest/{jid}", tok), http_(port, "GET", "/api/blob/" + ids[0], tok)
         check("finished jobs survive an app restart", a[0] == 200 and b[0] == 200, (a[0], b[0]))
         check("and can be removed", http_(port, "POST", "/api/forget", tok, {"job": jid})[0] == 200 and http_(port, "GET", f"/api/manifest/{jid}", tok)[0] == 404)
     finally:
         with contextlib.suppress(Exception):
             p.kill()
+
+RIG = """
+import math
+from mathutils import Matrix
+for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+for a in list(bpy.data.actions): bpy.data.actions.remove(a)
+def box(name, size, loc, g=None):
+    bpy.ops.mesh.primitive_cube_add(size=1, location=loc); o = bpy.context.object; o.name = name; o.scale = size
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    if g: o.vertex_groups.new(name=g).add(range(len(o.data.vertices)), 1, "REPLACE")
+    return o
+def rig(bones, roll=0.0, name="Rig"):
+    a = bpy.data.armatures.new(name); r = bpy.data.objects.new(name, a); link(r)
+    bpy.context.view_layer.objects.active = r; r.select_set(True); bpy.ops.object.mode_set(mode="EDIT")
+    for n, p, h in bones:
+        b = a.edit_bones.new(n); b.head = h; b.tail = (h[0], h[1] + .3, h[2] + .1); b.roll = roll
+        if p: b.parent = a.edit_bones[p]
+    bpy.ops.object.mode_set(mode="OBJECT"); return r
+def skin(r, *obs):
+    for o in obs: m = o.modifiers.new("a", "ARMATURE"); m.object = r; o.parent = r
+def key(r, bone, poses):
+    b = r.pose.bones[bone]; b.rotation_mode = "XYZ"; W = (r.matrix_world @ b.bone.matrix_local).to_3x3().normalized()
+    for f, a in poses:
+        b.matrix_basis = (W.inverted() @ Matrix.Rotation(math.radians(a), 3, "Y") @ W).to_4x4(); b.keyframe_insert("rotation_euler", frame=f)
+    return r.animation_data.action
+def arm(roll=0.0):
+    r = rig([("Base", None, (0, 0, 0)), ("Arm", "Base", (0, 0, 2))], roll)
+    skin(r, box("post", (.2, 2, 1), (1.5, 0, .5), "Base"), box("arm", (1.8, .2, .2), (1.2, 0, 2), "Arm"))
+    return r
+"""
+
+RIG_STATE = """
+import json
+out = []
+for o in bpy.data.objects:
+    if o.type == "ARMATURE":
+        out.append([o.name, o.data.pose_position, [[b.name] + [list(getattr(b, k)) for k in ("location", "rotation_quaternion", "rotation_euler", "rotation_axis_angle", "scale")] for b in o.pose.bones]])
+    ad = o.animation_data
+    out.append([o.name, list(o.location), list(o.rotation_euler), list(o.scale), None if ad is None else
+                [ad.action.name if ad.action else None, str(ad.action_slot.identifier) if ad.action and ad.action_slot else None, ad.use_nla, ad.action_influence, ad.action_blend_type, len(ad.nla_tracks)]])
+sc = bpy.context.scene
+result = json.dumps([out, sc.frame_current, sc.frame_subframe, len(bpy.data.meshes), len(bpy.data.objects), len(bpy.data.actions), len(bpy.data.images)])
+"""
+
+DEPTH = """
+import sys, math
+sys.path.insert(0, args["root"]); import rig_test as R; from mathutils import Matrix
+def tri(b):
+    bmesh.ops.triangulate(b, faces=b.faces[:]); v = np.array([x.co[:] for x in b.verts]); b.verts.index_update()
+    f = np.array([[q.index for q in p.verts] for p in b.faces], np.int64); b.free(); return v, f
+def cube(s, loc=(0, 0, 0), rot=None, sub=0):
+    b = bmesh.new(); bmesh.ops.create_cube(b, size=1)
+    if sub: bmesh.ops.subdivide_edges(b, edges=b.edges[:], cuts=sub, use_grid_fill=True)
+    v, f = tri(b); v = v * np.array(s)
+    return (v @ np.array(rot.to_3x3()).T if rot is not None else v) + np.array(loc), f
+def rod(r, h):
+    b = bmesh.new(); bmesh.ops.create_cone(b, cap_ends=True, radius1=r, radius2=r, depth=h, segments=8); return tri(b)
+def ball(x):
+    b = bmesh.new(); bmesh.ops.create_icosphere(b, subdivisions=4, radius=1); v, f = tri(b); return v + np.array([x, 0, 0]), f
+def join(*m):
+    n, vs, fs = 0, [], []
+    for v, f in m: vs.append(v); fs.append(f + n); n += len(v)
+    return np.concatenate(vs), np.concatenate(fs)
+def depth(A, B):
+    co = np.concatenate([A[0], B[0]]); w = np.unique(np.round(co / 1e-6).astype(np.int64), axis=0, return_inverse=True)[1].reshape(-1)
+    a, b = R.Part("a", {"a"}, True, A[1], "a"), R.Part("b", {"b"}, True, B[1] + len(A[0]), "b"); a.prepare(co, w); b.prepare(co, w)
+    got, _ = R.contact(a, b, a.home, b.home, np.eye(4), np.eye(4), .01); return max([R.depth_of(c) for c in got.values()] or [0])
+q = 1 / math.sqrt(2); z = 1 / math.sqrt(6); u = 1 / math.sqrt(3); plate = cube((4, 4, .05))
+result = {
+ "a corner .1 into a face": (depth(cube((1, 1, 1), (0, 0, math.sqrt(3) / 2 - .1), Matrix(((q, -q, 0), (z, z, -2 * z), (u, u, u)))), cube((4, 4, 1), (0, 0, -.5))), .09, .11),
+ "a beam lying .003 in a plate": (depth(cube((3, .3, .3), (0, 0, .172)), plate), .001, .006),
+ "the same beam past the plate's edge": (depth(cube((3, .3, .3), (2, 0, .172)), plate), .001, .006),
+ "the same beam, dense": (depth(cube((3, .3, .3), (0, 0, .172), sub=9), plate), .001, .006),
+ "a rod through a thin plate": (depth(rod(.05, 2), plate), .08, .11),
+ "a rod through a sheet .004 thick": (depth(rod(.05, 2), cube((4, 4, .004))), .08, .11),
+ "crossed beams": (depth(cube((3, .3, .3)), cube((3, .3, .3), rot=Matrix.Rotation(math.pi / 2, 4, "Z"))), .28, .31),
+ "a fork around a plate": (depth(join(cube((.2, 2, .2), (0, 0, .4)), cube((.2, 2, .2), (0, 0, -.4)), cube((.2, .2, 1), (0, 1.2, 0))), cube((3, 2, .3))), 0, 0),
+ "a small part inside a big one": (depth(cube((.2, .2, .2)), cube((1, 1, 1))), .3, .5),
+ "faces that only touch": (depth(cube((1, 1, 1)), cube((1, 1, 1), (0, 0, 1))), 0, 1e-6),
+ "two dense balls .1 deep": (depth(ball(0), ball(1.9)), .08, .11),
+ "a dense wall .1 deep": (depth(cube((1, 1, 1), (0, 0, .4), sub=20), cube((4, 4, 1), (0, 0, -.5), sub=30)), .08, .12),
+}
+"""
+
+
+def part_rig(hub, H):
+    H.start_worker("m1")
+    w, t = "m1", lease(H, "m1")
+
+    def go(moves, build=None, keep=True, **kw):
+        if build is not None:
+            run(H, w, t, RIG + build)
+        before = run(H, w, t, RIG_STATE)
+        r = H.rig_test(w, token=t, moves=moves, **kw)
+        if keep and run(H, w, t, RIG_STATE) != before:
+            check(f"{moves}: the scene comes back exactly", False)
+        return r["result"] if r["ok"] else {"error": r["error"]}
+
+    def pairs(r):
+        return [x.split(" ")[0] for x in r.get("cross", [])]
+    for k, (d, lo, hi) in run(H, w, t, DEPTH, args={"root": ROOT}).items():
+        check(f"depth: {k}", lo <= d <= hi, (d, lo, hi))
+
+    # the angle at which two parts meet, against the one worked out by hand
+    lo, hi = 0.0, 60.0
+    for _ in range(50):
+        a = math.radians((lo + hi) / 2)
+        lo, hi = ((lo + hi) / 2, hi) if 1.6 * math.tan(a) + .1 / math.cos(a) < 1 else (lo, (lo + hi) / 2)
+    for name, build in (("", "arm()"), (", bone rolled", "arm(1.1)"), (", rig turned and scaled", "r = arm(.4); r.rotation_euler = (0, 0, math.pi); r.scale = (2, 2, 2)")):
+        turned = "turned" in name
+        r = go(["Arm y-60..0" if turned else "Arm y0..60"], build)
+        end = float(r["clear"][0].split(" y")[1].split("..")[0 if turned else 1].split(" ")[0]) if r.get("clear") else 0
+        check(f"parts meet at the right angle{name}", pairs(r) == ["Base>Arm"] and not r["ok"] and lo - .5 <= abs(end) <= lo + 1, (lo, r))
+    r = go(["Arm y-30..0"], "arm()")
+    check("clean motion: a short yes", r["ok"] and len(json.dumps(r)) < 240 and r["clear"] == ["Arm y-30..0 all"], r)
+    r = go([])
+    check("[] repeats the last moves", r["ok"] and "the last moves" in r["tested"] and r["clear"] == ["Arm y-30..0 all"], r)
+    r = go("Arm y0..60", keep=False)
+    check("a bare string works too", pairs(r) == ["Base>Arm"], r)
+
+    # what already touches at rest
+    pin = """
+r = rig([("Base", None, (0, 0, 0)), ("Arm", "Base", (0, 0, 2))])
+skin(r, box("fork1", (.6, .2, 1.2), (0, .4, 1.8), "Base"), box("fork2", (.6, .2, 1.2), (0, -.4, 1.8), "Base"), box("stop", (.3, .3, 1.6), (-1, 0, 1.2), "Base"),
+     box("pin", (.2, 1.2, .2), (0, 0, 2), "Arm"), box("arm", (2.4, .4, .2), (1.2, 0, 2), "Arm"))
+"""
+    r = go(["Arm y-60..0"], pin)
+    check("a pin through its fork is a fit, not a fault", r["ok"] and r["rest"].startswith("2 fits"), r)
+    r = go(["Arm y180"])
+    check("the same two bones meeting elsewhere still count", pairs(r) == ["Base>Arm"], r)
+
+    drill = """
+r = rig([("Base", None, (0, 0, 0)), ("Drill", "Base", (0, 0, 1))])
+skin(r, box("rod", (.2, .2, 3), (0, 0, 1.6), "Drill"), box("tooth", (.6, .1, .1), (.3, 0, 1), "Drill"), box("post", (.1, .1, 1), (-.5, 0, 1), "Base"), box("floor", (3, 3, .1), (0, 0, .05), "Base"))
+"""
+    r = go(["Drill spin"], drill)
+    check("a full turn finds the post behind", pairs(r) in (["Base>Drill"], ["Drill>Base"]) and "spin 1" in r["cross"][0] and "about 0,0,1" in r["tested"], r)
+    r = go(["Drill spin(0,1,0)"])
+    check("the axis can be given", "about 0,1,0" in r["tested"], r)
+    r = go(["Drill spin"], 'r = rig([("Base", None, (0, 0, 0)), ("Drill", "Base", (0, 0, 1))]); skin(r, box("a", (1, 1.4, .6), (0, 0, 1.6), "Drill"))')
+    check("an axis that cannot be told is asked for", "spin(0,0,1)" in r.get("error", ""), r)
+
+    held = """
+r = arm(); c = r.pose.bones["Arm"].constraints.new("LIMIT_ROTATION"); c.use_limit_x = c.use_limit_y = c.use_limit_z = True; c.owner_space = "LOCAL"
+"""
+    r = go(["Arm y0..40"], held)
+    check("a constraint that holds the bone is told, not blamed on the mesh", r.get("held") == ["Arm: Limit Rotation"] and "idle" not in r, r)
+    ik = """
+r = rig([("Base", None, (0, 0, 0)), ("Up", "Base", (0, 0, 2)), ("Low", "Up", (1, 0, 2.4)), ("Goal", "Base", (2, 0, 2))])
+bpy.ops.object.mode_set(mode="EDIT"); r.data.edit_bones["Up"].tail = (1, 0, 2.4); r.data.edit_bones["Low"].tail = (2, 0, 2); bpy.ops.object.mode_set(mode="OBJECT")
+c = r.pose.bones["Low"].constraints.new("IK"); c.target = r; c.subtarget = "Goal"; c.chain_count = 2
+skin(r, box("floor", (4, 1, .1), (1, 0, .05), "Base"), box("up", (.8, .1, .1), (.5, 0, 2.2), "Up"), box("low", (.8, .1, .1), (1.6, 0, 2.2), "Low"), box("wall", (.1, 1, 1), (1.2, 0, 1), "Base"))
+"""
+    r = go(["Goal mz-1.2..0"], ik)
+    check("IK follows a target that slides", pairs(r) and pairs(r)[0].startswith("Base>") and "idle" not in r and "held" not in r, r)
+
+    # weights and skin
+    tube = """
+r = rig([("Base", None, (0, 0, 0)), ("Arm", "Base", (0, 0, 1))])
+bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=.3, depth=2, location=(0, 0, 1)); o = bpy.context.object; o.name = "tube"
+bpy.ops.object.transform_apply(location=True)
+g1, g2 = o.vertex_groups.new(name="Base"), o.vertex_groups.new(name="Arm")
+for v in o.data.vertices: (g1 if v.co.z < 1 else g2).add([v.index], 1, "REPLACE")
+g1.remove([0]); skin(r, o)
+"""
+    r = go(["Arm y0..80", "Arm y170"], tube)
+    check("a vertex without a bone and crushed skin are found", "1 vert no bone" in r.get("weights", "") and "skin" in r, r)
+    r = go(["Tail x0..30"], """
+r = arm(); r.select_set(True); bpy.context.view_layer.objects.active = r; bpy.ops.object.mode_set(mode="EDIT")
+b = r.data.edit_bones.new("Tail"); b.head = (0, 0, 3); b.tail = (0, 0, 3.3); bpy.ops.object.mode_set(mode="OBJECT")
+""")
+    check("a bone that moves nothing is told", r.get("idle") == "Tail moves no mesh" and not r["ok"], r)
+    r = go(["Arm y0..60"], 'arm(); bpy.data.objects["post"].hide_set(True)')
+    check("hidden meshes are left out, and named", "post (hidden)" in r.get("skipped", "") and "cross" not in r, r)
+    r = go(["Arm y0..60"], 'arm(); m = bpy.data.objects["arm"].modifiers.new("s", "SUBSURF"); m.levels = 2; m.subdivision_type = "SIMPLE"')
+    check("a subdivided mesh works", pairs(r) == ["Base>Arm"], r)
+    r = go(["Arm my0..3"], 'r = arm(); box_ = box("cap", (.4, .4, .4), (0, 0, 1.9), "Base"); skin(r, box_)')
+    check("shifting a part away on purpose is not a broken joint", "open" not in r, r)
+    r = go(["Arm y0..10"], 'r = arm(); skin(r, box("cap", (.6, .6, .6), (.4, 0, 1.75), "Base")); c = r.pose.bones["Arm"].constraints.new("COPY_LOCATION"); '
+           'e = bpy.data.objects.new("e", None); link(e); e.location = (0, 0, 4); c.target = e; c.influence = 0; d = c.driver_add("influence").driver; '
+           'v = d.variables.new(); v.type = "TRANSFORMS"; v.targets[0].id = r; v.targets[0].bone_target = "Arm"; v.targets[0].transform_type = "ROT_Y"; v.targets[0].transform_space = "LOCAL_SPACE"; d.expression = "min(1, abs(var) * 9)"')
+    check("a part that leaves its neighbour is told", "open" in r, r)
+
+    # actions, and the exact state afterwards
+    act = """
+r = arm(); key(r, "Arm", ((1, 0), (20, 60), (40, 0))).name = "Slam"; bpy.context.scene.frame_set(7)
+r.pose.bones["Arm"].location = (0, .2, 0); r.pose.bones["Base"].rotation_quaternion = (.9, .1, 0, 0); r.animation_data.action_influence = .5
+"""
+    r = go([], act + 'r.name = "Other"')
+    check("[] plays every action when nothing was asked before", "every action" in r.get("tested", "") and pairs(r) == ["Base>Arm"], r)
+    r = go(["Slam"], act)
+    check("an action by name, and which frame is worst", pairs(r) == ["Base>Arm"] and "Slam f" in r["cross"][0], r)
+    r = go(["Slam", "Arm z0..20"])
+    check("actions and moves in one test", "clear" in r and pairs(r) == ["Base>Arm"], r)
+    r = go(["Slam"], act + 'r.animation_data.action = None; tr = r.animation_data.nla_tracks.new(); tr.strips.new("s", 1, bpy.data.actions["Slam"]); bpy.context.scene.frame_set(9)')
+    check("a rig animated by NLA is tested and put back", pairs(r) == ["Base>Arm"], r)
+    r = go(["Arm y0..60", "Arm z0..90"], act, max_poses=4)
+    check("a cut test says what it did not see", "cut" in r and "Arm z0..90" in r["cut"] and not r["ok"], r)
+    run(H, w, t, """
+import rig_test
+rig_test._real = rig_test.Judge.look
+def boom(*a, **k): raise ZeroDivisionError("on purpose")
+rig_test.Judge.look = boom
+""")
+    r = go(["Arm y0..60"])
+    check("an error in the middle still puts everything back", "on purpose" in r.get("error", ""), r)
+    run(H, w, t, "import rig_test; rig_test.Judge.look = rig_test._real")
+
+    # no armature
+    r = go(["Pivot y0..90"], """
+root, p = bpy.data.objects.new("Root", None), bpy.data.objects.new("Pivot", None); link(root); link(p); p.location = (0, 0, 2); p.parent = root
+bpy.context.view_layer.update()
+for o, q in ((box("arm", (2, .3, .3), (1.2, 0, 2)), p), (box("wall", (.2, 2, 1), (1.9, 0, .5)), root)): o.parent = q; o.matrix_parent_inverse = q.matrix_world.inverted()
+""")
+    check("Empties move meshes too", pairs(r) == ["Pivot>wall"], r)
+    r = go(["door z0..90"], 'box("door", (1, .1, 2), (0, 0, 1)); box("wall", (.1, 1, 2), (0, .7, 1))')
+    check("a loose neighbour counts", pairs(r) == ["door>wall"], r)
+    r = go([], 'box("still", (1, 1, 1), (0, 0, 1))')
+    check("nothing that moves: it says how to ask", "Door z0..90" in r.get("error", ""), r)
+    r = go(["Arn x10"], "arm()")
+    check("a wrong name gets the closest", "closest: Arm" in r.get("error", ""), r)
+    r = go(["Arm"])
+    check("a bone without a channel gets an example", "Arm x-30..60" in r.get("error", ""), r)
+    r = go(["Arm y10"], 'arm(); r2 = rig([("Arm", None, (5, 0, 0))], name="Rig2")')
+    check("two rigs with that bone: ask which", "Rig/Arm" in r.get("error", "") or "Rig2/Arm" in r.get("error", ""), r)
+    r = go(["Rig/Arm y0..60"])
+    check("and take the answer", pairs(r) == ["Base>Arm"], r)
+
+    # the picture, live progress and the tool itself
+    r = go(["Arm y0..60"], "arm()", sheet=True)
+    png = open(r["sheet"], "rb").read() if r.get("sheet") else b""
+    check("sheet=true: one tile per bad moment, rendered elsewhere", png[:4] == b"\x89PNG" and struct.unpack(">2I", png[16:24]) == (256, 256)
+          and "motion" not in str(run(H, w, t, "result = [i.name for i in bpy.data.images] + [o.name for o in bpy.data.objects if o.name.startswith('hub_')]")),
+          (r, run(H, w, t, "result = [i.name for i in bpy.data.images]")))
+    old, hub.SHARED_RENDER = hub.SHARED_RENDER, False
+    r = go(["Arm y-30..0"], sheet=True)
+    hub.SHARED_RENDER = old
+    png = open(r["sheet"], "rb").read() if r.get("sheet") else b""
+    check("no render worker: drawn here, nothing left in the scene", r["ok"] and png[:4] == b"\x89PNG", r)
+    folder = os.path.join(STATE, "jobs")
+    check("no job folder stays behind", not os.path.isdir(folder) or not os.listdir(folder), os.path.isdir(folder) and os.listdir(folder))
+    data, shot = hub._tool_call(H, "hub_measure", {"worker": w, "token": t, "moves": ["Arm y0..60"], "sheet": True})
+    check("hub_measure returns the text and the image", shot is not None and "cross" in json.dumps(data), str(data)[:300])
+    for bad_args in ({}, {"a": "arm"}):
+        try:
+            hub._tool_call(H, "hub_measure", {"worker": w, "token": t, **bad_args})
+            err = "no error"
+        except Exception as e:
+            err = str(e)
+        check(f"hub_measure without what it needs says so {sorted(bad_args)}", "pass a and b, or moves" in err, err)
+    data, _ = hub._tool_call(H, "hub_measure", {"worker": w, "token": t, "a": "arm", "b": "post"})
+    check("a and b still measure a fit", "delta_a_to_b" in json.dumps(data), data)
+    run(H, w, t, RIG + "arm(); key(bpy.data.objects['Rig'], 'Arm', ((1, 0), (60, 60)))")
+    seen, stop, rec = set(), threading.Event(), H.workers()[w]
+
+    def look():
+        rev = 0
+        while not stop.is_set():
+            r = ask(hub, rec, cmd="live_watch", level="full", since=rev, wait=2, fresh=rev == 0)
+            m = r.get("manifest")
+            if m:
+                rev = r.get("rev", rev)
+                seen.add(json.dumps([n["m"] if n["id"] == "arm" else 0 for n in m["nodes"]] + [n.get("g") for n in m["nodes"]]))
+    th = threading.Thread(target=look)
+    th.start()
+    time.sleep(1.5)
+    t0 = time.time()
+    while len(seen) < 3 and time.time() - t0 < 30:  # one test of this small rig is over in 0.1 s
+        go(["Arm y-80..0", "Arm z0..90"], keep=False)
+    stop.set()
+    th.join(20)
+    check("the app sees the model move during the test", len(seen) >= 3, len(seen))
 
 
 if __name__ == "__main__":

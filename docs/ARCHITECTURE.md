@@ -38,25 +38,26 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
 
 ## Pool, lifecycle and archives
 - `hub_acquire` reuses a worker with no lease, no owned collections and the same `gui` mode, or starts a new one within the limit and the free-RAM floor.
-- Background workers exit after 2 h with no lease and no command, saving first. Autosaves run ~5 s after a change (at most a fifth of the time on slow saves) and rotate (20 kept). `<file>.blend.images/` next to one holds the pixels of images that only exist in memory.
+- Background workers exit after 2 h with no lease and no command, saving first. Autosaves run ~5 s after a change (at most a fifth of the time on slow saves) and rotate (20 kept). Pixels that only exist in memory (painted or generated images, or files deleted or overwritten after loading) are written first, each version once, to `images/<content hash>.npy`; `<file>.blend.images.json` lists what that autosave needs. A failed autosave is retried with a growing pause and reported to the agent as a `warning`.
 - When the pool is full, the idle worker unused for the longest is **recycled**. Windows are never recycled. Its autosaves and keys move to `autosave/<name>-<date>/` and a record goes to `recycled.json`. The same archiving happens whenever a worker name is reused after an idle exit or a crash.
 - Archiving is verified. It tries a rename with retries, then a copy whose `.blend` list is compared to the original. If neither works, the worker is not recycled and no worker starts under that name.
 - A returning agent with an old token gets `was RECYCLED at ... archived in ...`, and `hub_restore_archive` brings the work back with its keys.
 
 ## Shared render worker
 - A Blender process never gives back the memory of its first GPU render (~2 GB after an EEVEE sheet), so background workers do not render: `render_begin` validates the request, saves a copy of the scene (plus unsaved images) into `jobs/<id>/`, the `_render` worker opens it and runs the same `_turntable_render`, and `render_commit` stores the result in the owner, which keeps the unchanged-sheet cache.
-- `_local_reason` lists what a file copy would not reproduce exactly (window workers, Cycles, several scenes or view layers, unbaked simulations, unkeyed edits on animated values, NLA, scripted drivers, tiled or movie images with unsaved pixels). Those render in the owner, as does everything when the render worker fails twice.
-- The render worker only accepts render jobs, with its own secret, is not listed in the pool, and exits after 180 s idle.
+- `_local_reason` lists what a file copy would not reproduce exactly (window workers, Cycles, several scenes or view layers, unbaked simulations, unkeyed edits on animated values, NLA, scripted drivers, handlers registered by scripts, linked libraries, missing fonts, tiled or movie images with unsaved pixels). Those render in the owner, as does everything when the render worker fails twice.
+- The render worker only accepts render jobs, with its own secret, is not listed in the pool, and exits after 180 s idle. A sheet waiting in its queue never gets it killed; only a sheet past its own time limit does.
 
 ## Live model and app
 - `live_export.py` turns the evaluated scene into a manifest (nodes, matrices, materials) plus content-addressed blobs: geometry (`g_…`) and images (`t_…`). Only new blobs travel, each one once; the app keeps them on disk. A command that changes nothing publishes nothing.
 - It runs on Blender's main thread after the command's reply was sent, or inside `refresh()`, and only while the app watches (a 35 s lease renewed by its long poll). An error there is recorded and shown in the app; it never reaches the agent's command.
-- Materials: the Principled inputs are followed back to an image, a constant, a vertex color or a simple tint/mix; anything else is averaged and marked `approx`.
-- `app/server.py` (standard library only) is one process per state folder: it polls the registry, relays blobs and keeps finished jobs. It exits ~30 s after its window closes. The page is static files with a strict CSP and no external requests.
+- Every node has a unique id (instances include their instancer), invalid numbers are replaced and the object is named in the app, and images painted twice within a second are read again. Limits: 1 M triangles per mesh, 2 M for all different meshes, 8 M and 6,000 nodes with instances; what is left out is listed in the app.
+- Materials: the Principled inputs are followed back to an image, a constant, a vertex color or a simple tint/mix, with the UV map or attribute each slot names; anything else is averaged and marked `approx`.
+- `app/server.py` (standard library only) is one process per state folder: it polls the registry, relays blobs and keeps finished jobs. It exits within about 40 s after its window closes and keeps its address, so a window that outlived it reconnects. The page is static files with a strict CSP and no external requests.
 - A client installed from the Microsoft Store virtualises `%LOCALAPPDATA%` for its children, so the hub writes the real state path to `app/launcher.json` for `BlenderHub.exe`, which the user starts from outside.
 
 ## Window mode
-- Optional for the MCP tools (`gui=true`, or `BLENDER_HUB_GUI_DEFAULT=1`): each session gets its own Blender window. The Python API defaults to background. Windows never idle-exit and are never recycled, so they have their own cap (`BLENDER_HUB_MAX_WINDOWS`, 10); the mode is stored in `autosave/<name>/meta.json` so restart, kill and restore keep it.
+- Optional for the MCP tools (`gui=true`, or `BLENDER_HUB_GUI_DEFAULT=1`): each session gets its own Blender window. The Python API defaults to background. Windows never idle-exit and are never recycled, so they have their own cap (`BLENDER_HUB_MAX_WINDOWS`, 10); the mode is stored in `autosave/<name>/meta.json` so restart, kill and restore keep it (modes written before 0.15, when every session got a window, are ignored).
 - The UI is protected in four ways:
   - the user's Edit/Sculpt mode is exited before agent commands;
   - an autosave runs ~5 s after any change, including manual edits, but not during playback or selection-only changes;
@@ -72,6 +73,15 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
 - Samples are vertices plus points along every edge (spacing `tol`, default 0.02, widened before allocating for huge meshes), from both sides, against the other object's BVH.
 - Penetration candidates are confirmed by 3-direction ray parity on a random sample; open meshes report `manifold: false`.
 - `delta_a_to_b` (point on B − point on A) is `None` when the objects penetrate.
+
+### A rig in motion (`moves`)
+`rig_test.py`, loaded on first use, runs in the job's own Blender.
+- **Parts** are the faces each bone carries. Loose parts whose weights are all 1 are solids: their shape is built once, and a pose is judged once per *relative* placement of two solids, however many poses repeat it. Skin shared by two bones is a part `A~B`, tested against everything except A and B. Faces of one bone are never tested against each other.
+- **Depth** is the larger of (a) per flat face the contact lies on, the smaller of how far edges go in and how wide the mark is in that plane (so a beam lying 0.003 inside a plate is 0.003 deep, and a rod through a thin sheet as deep as the rod is wide), and (b) how far vertices are inside a closed piece. A piece entirely inside another counts.
+- **Fits:** what touches at rest is remembered per pair of loose parts, with its depth and its zone in both parts. It counts only when it gets deeper by more than twice the tolerance (0.3% of the model's size) or appears outside that zone. Neighbours in the skeleton may sink into each other near their joint (`joint`).
+- **Sampling:** 5 points per range (every key and mid-key of an action), more where the fastest vertex moves over 2% of the model per step, then bisection to 0.5° for the clear range. A spin turns only the spinning parts, in 24 steps. A collision narrower than the step can be missed. Limits: 400 poses, 60 s; what was cut is in `cut`, and `ok` is then false.
+- **State:** bone and object channels, action, slot, NLA and frame are saved, restored in a `finally` and compared; a difference is an error, never silent. NLA tweak mode is refused; playing an action is refused with unbaked simulations.
+- The picture is drawn by the shared render worker from the posed vertices alone.
 
 ## Known limits (by design)
 - Scene-wide settings (units, world, frame range) are shared without ownership.

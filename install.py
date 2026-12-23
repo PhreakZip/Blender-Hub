@@ -20,7 +20,7 @@ Options:
                      default: background Blenders watched in the Blender Hub app
     --background     the default since 0.15.0; still accepted
     --app            only (re)build app\\BlenderHub.exe and its desktop shortcut
-    --no-app         do not build the app
+    --no-app         do not build the app (with --uninstall: leave it, e.g. another client still uses the hub)
     --yes            do not ask before writing a config file
 
 Every config file is backed up next to itself (<file>.bak-blender-hub-<timestamp>) before writing.
@@ -153,7 +153,23 @@ def confirm(msg, yes):
     return input(f"{msg} [y/N] ").strip().lower() in ("y", "yes")
 
 
-def write_mcp_json(path, name, entry, yes, remove=False, key="mcpServers"):
+def keep_env(old, entry, args):
+    """Updating an entry keeps what the user added to its env (API keys, modules, limits); only what this run decides
+    changes: BLENDER_EXE, the modules when --module is given, the window mode when --windows/--background is given."""
+    old = old if isinstance(old, dict) else {}
+    env = dict(old, **entry["env"])
+    if args.background and not args.windows:
+        env.pop("BLENDER_HUB_GUI_DEFAULT", None)
+    kept = sorted(k for k in old if k in env and k not in entry["env"])
+    if kept:
+        say("kept from the previous entry: " + ", ".join(kept), "info")
+    if env.get("BLENDER_HUB_GUI_DEFAULT") == "1" and not args.windows:
+        say("BLENDER_HUB_GUI_DEFAULT=1 is still set: agents open a Blender window each. Use --background "
+            "(install.ps1 -Background) to work without windows and watch in the app", "warn")
+    return dict(entry, env=env)
+
+
+def write_mcp_json(path, name, entry, yes, remove=False, key="mcpServers", args=None):
     data = {}
     if os.path.exists(path):
         try:
@@ -182,6 +198,8 @@ def write_mcp_json(path, name, entry, yes, remove=False, key="mcpServers"):
         if not confirm(f"{action.capitalize()} '{name}' in {path}?", yes):
             fail("cancelled")
         backup(path)
+        if args is not None and isinstance(servers.get(name), dict):
+            entry = keep_env(servers[name].get("env"), entry, args)
         servers[name] = entry
     os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp-blender-hub"
@@ -213,19 +231,25 @@ def do_claude_desktop(args, entry):
             say(f"no Claude Desktop config found; creating {path}", "warn")
         else:
             fail("several Claude Desktop configs found; choose one with --config:\n  " + "\n  ".join(cfgs))
-    write_mcp_json(path, args.name, entry, args.yes, remove=args.uninstall)
+    write_mcp_json(path, args.name, entry, args.yes, remove=args.uninstall, args=args)
     say("quit Claude Desktop completely (tray icon -> Quit) and open it again so it "
         + ("drops" if args.uninstall else "loads") + " the server", "info")
 
 
 def do_cursor(args, entry):
     path = os.path.join(os.path.expanduser("~"), ".cursor", "mcp.json")
-    write_mcp_json(path, args.name, entry, args.yes, remove=args.uninstall)
+    write_mcp_json(path, args.name, entry, args.yes, remove=args.uninstall, args=args)
     say("restart Cursor (or reload the window) and enable the server in Settings -> MCP", "info")
 
 
 def do_claude_code(args, entry):
     claude = shutil.which("claude")
+    if not args.uninstall:
+        try:
+            with open(os.path.join(os.path.expanduser("~"), ".claude.json"), encoding="utf-8") as f:
+                entry = keep_env(json.load(f).get("mcpServers", {}).get(args.name, {}).get("env"), entry, args)
+        except (OSError, ValueError, AttributeError):
+            pass
     if args.uninstall:
         cmd = ["claude", "mcp", "remove", "--scope", "user", args.name]
     else:
@@ -264,8 +288,7 @@ def build_app(shortcut=True):
         except (OSError, ValueError):
             cfg = {}
     cfg["python"] = w if os.path.isfile(w) else python
-    if not cfg.get("state") and not os.environ.get("BLENDER_HUB_STATE"):
-        cfg["state"] = _state_guess()
+    cfg["state"] = os.environ.get("BLENDER_HUB_STATE") or _state_guess(cfg.get("state"))
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
     win = os.environ.get("WINDIR", r"C:\Windows")
@@ -288,15 +311,32 @@ def build_app(shortcut=True):
                            errors="replace", creationflags=NO_WINDOW,
                            env=dict(os.environ, BH_T=target, BH_A=args, BH_D=app, BH_I=os.path.join(app, "icon.ico")))
         if r.returncode != 0:
+            shortcut = False
             say(f"no desktop shortcut ({r.stderr.strip()[-200:]}); open {target} directly", "warn")
     say(f"app ready: {target}" + (" (desktop shortcut 'Blender Hub')" if shortcut else ""), "ok")
 
 
-def _state_guess():
+def remove_app():
+    """--uninstall: the desktop shortcut (only if it points to this folder) and the files built here. Work is kept."""
+    app = os.path.join(HERE, "app")
+    ps = ("$p=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Blender Hub.lnk'; if(Test-Path $p){"
+          "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); if($s.WorkingDirectory -eq $env:BH_D){Remove-Item $p; 'gone'}}")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], capture_output=True, text=True,
+                       errors="replace", creationflags=NO_WINDOW, env=dict(os.environ, BH_D=app))
+    for f in ("BlenderHub.exe", "launcher.json"):
+        try:
+            os.remove(os.path.join(app, f))
+        except OSError:
+            pass
+    say(("desktop shortcut and app removed" if "gone" in (r.stdout or "") else "app files removed")
+        + "; autosaves and archives stay in the blender-hub state folder", "ok")
+
+
+def _state_guess(known=None):
     """Where the hub keeps its state. Claude Desktop from the Microsoft Store has its own private %LOCALAPPDATA%;
     the hub corrects this by itself the first time an agent uses it."""
     local = os.environ.get("LOCALAPPDATA", "")
-    seen = [p for p in [os.path.join(local, "blender-hub"),
+    seen = [p for p in [known or "", os.path.join(local, "blender-hub"),
                         *glob.glob(os.path.join(local, "Packages", "Claude_*", "LocalCache", "Local", "blender-hub"))]
             if os.path.isfile(os.path.join(p, "registry.json"))]
     best = max(seen, key=lambda p: os.path.getmtime(os.path.join(p, "registry.json"))) if seen else None
@@ -341,8 +381,14 @@ def smoke_test(blender, windows=False):
                     shutil.copyfile(os.path.join(state, "install-test-window.log"), log)
                 say(f"a Blender WINDOW could not be opened here ({e!s:.200}). Re-run without --windows: agents then "
                     f"work in the background and you watch them in the app. Window log: {log}", "warn")
-        os.environ.pop("BLENDER_HUB_STATE", None)
-        os.environ.pop("BLENDER_HUB_PORT_BASE", None)
+        h.kill_all_unsafe()  # the throwaway folder's own processes: the shared render worker too
+        for _ in range(50):
+            shutil.rmtree(state, ignore_errors=True)
+            if not os.path.isdir(state):
+                break
+            time.sleep(0.1)
+        for k in ("BLENDER_HUB_STATE", "BLENDER_HUB_PORT_BASE", "BLENDER_HUB_APP"):
+            os.environ.pop(k, None)
     except Exception as e:
         with __import__("contextlib").suppress(Exception):
             h.kill_all_unsafe()
@@ -406,7 +452,9 @@ def main():
     if args.cursor:
         do_cursor(args, entry)
         did = True
-    if did and not args.uninstall and not args.no_app:
+    if did and args.uninstall and not args.no_app:
+        remove_app()
+    elif did and not args.no_app:
         build_app()
     if args.print_entry or not (did or args.test or args.uninstall):
         print(json.dumps({"mcpServers": {args.name: entry}}, indent=2))

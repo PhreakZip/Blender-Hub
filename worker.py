@@ -58,7 +58,7 @@ except Exception:
 VERSION = "0.15.0"
 LEASE_TTL_DEFAULT = 900.0
 LEASE_TTL_MAX = 3600.0
-NET_CMDS = {"ping", "status", "check_token", "live_watch", "live_blob"}   # answered outside the queue, without bpy
+NET_CMDS = {"ping", "status", "check_token", "live_watch", "live_blob", "render_cancel"}   # answered outside the queue, without bpy
 NO_TOKEN_CMDS = {"lease", "render_job"}
 MESH_TYPES = {"MESH", "CURVE", "FONT", "SURFACE", "META"}
 BASE = "base"
@@ -104,6 +104,8 @@ AGENT_INFO = {}                # agent -> {"task", "step", "step_at", "last_chan
 MODULES = {}                   # name -> {"path", "mtime", "ns" (dict) or None, "error"}
 HISTORY = collections.deque(maxlen=80)   # what each command did (the app's activity list)
 RENDER_JOBS = {}               # id -> turntable/screenshot being rendered by the shared render worker
+RENDER_JOB_S = 2400            # a picture that has not come back by then is forgotten
+CANCELED = set()               # render worker: jobs whose owner stopped waiting
 VIEW = {}                      # background workers: where hub_view points (hub_screenshot and the app use it)
 RUNNING = True
 MAIN_TID = threading.get_ident()
@@ -145,7 +147,8 @@ def _now():
 def _gc_leases():
     with LOCK:
         t = _now()
-        for tok in [k for k, p in PARTS.items() if p["expires"] <= t and PENDING.get(k, 0) == 0]:
+        away = {j["token"] for j in RENDER_JOBS.values() if t - j["at"] < RENDER_JOB_S}  # its picture is being rendered elsewhere
+        for tok in [k for k, p in PARTS.items() if p["expires"] <= t and PENDING.get(k, 0) == 0 and k not in away]:
             EXPIRED[tok] = t
             PARTS.pop(tok)
             STATUS["ended"] = {"why": "expired", "at": time.time()}
@@ -170,7 +173,7 @@ def _renew(tok):
     with LOCK:
         p = PARTS.get(tok)
         if p:
-            p["expires"] = max(_now() + p["ttl"], p.pop("min_expires", 0))
+            p["expires"] = _now() + p["ttl"]
 
 
 def _check_token(req):
@@ -619,6 +622,25 @@ def _bbox(obs):
     return lo, hi
 
 
+DRAWN_TYPES = {"CURVES", "POINTCLOUD", "VOLUME", "GPENCIL", "GREASEPENCIL"}  # visible, but not a mesh the hub can measure
+
+
+def _scene_bounds(obs):
+    """Everything drawn: the objects plus what they instance (collections, Geometry Nodes, particles)."""
+    pts = []
+    with contextlib.suppress(Exception):
+        for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+            ob = inst.object
+            if not inst.show_self or ob.type not in MESH_TYPES | DRAWN_TYPES or ob.display_type in ("WIRE", "BOUNDS"):
+                continue
+            m = inst.matrix_world.copy()
+            pts += [m @ mathutils.Vector(c) for c in ob.bound_box]
+    pts = [v for v in pts if all(math.isfinite(x) for x in v)]
+    if not pts:
+        return _bbox(obs) if obs else (mathutils.Vector((-1, -1, -1)), mathutils.Vector((1, 1, 1)))
+    return (mathutils.Vector([min(v[i] for v in pts) for i in range(3)]), mathutils.Vector([max(v[i] for v in pts) for i in range(3)]))
+
+
 def _set_workbench(render):
     """bl_rna lists only some engines (in 5.3, only EEVEE): try it and parse the error."""
     try:
@@ -1032,21 +1054,22 @@ def _photo_prepare(req):
     if want not in ("solid", "material", "rendered", "wireframe"):
         raise ValueError("shading must be solid, material, rendered or wireframe")
     bpy.context.view_layer.update()
-    obs = [o for o in bpy.context.scene.objects if o.type in MESH_TYPES and o.visible_get()
-           and o.display_type not in ("WIRE", "BOUNDS")]
-    if not obs:
+    shown = [o for o in bpy.context.scene.objects if o.visible_get() and o.display_type not in ("WIRE", "BOUNDS")]
+    obs = [o for o in shown if o.type in MESH_TYPES]
+    also = [o for o in shown if o.type in DRAWN_TYPES or o.type == "EMPTY" and o.instance_type != "NONE"]
+    if not obs and not also:
         raise ValueError("nothing visible in the scene yet")
+    lo, hi = _scene_bounds(obs)
     if VIEW.get("center") and any(n in bpy.data.objects for n in VIEW.get("names", ())):
         center, radius = list(VIEW["center"]), VIEW["radius"]
     else:
-        lo, hi = _bbox(obs)
         center, radius = list((lo + hi) / 2), max((hi - lo).length / 2, 1e-3)
     shading = {"material": "rendered"}.get(want, want)
     return {"what": "screenshot", "names": [o.name for o in obs], "n": 1, "size": size, "shading": shading,
             "timeline": None, "scene_cam": False, "warning": None, "key": None, "fp": None,
             "req": {"_agent": "view", "sheet": False, "isolate": want != "rendered",
-                    "color": VIEW.get("color") or "MATERIAL", "tag": f"screen{int(time.time() * 1000)}",
-                    "fixed_view": {"center": center, "radius": radius, "az": -60.0, "el": 20.0,
+                    "color": VIEW.get("color") or "MATERIAL", "tag": f"screen{int(time.time() * 1000)}", "also": [o.name for o in also],
+                    "fixed_view": {"lo": list(lo), "hi": list(hi), "center": center, "radius": radius, "az": -60.0, "el": 20.0,
                                    "w": size, "h": max(16, round(size * 9 / 16))}}}
 
 
@@ -1537,6 +1560,14 @@ def _local_reason(p):
         return "object in edit mode"
     if _unbaked_sims():
         return "unbaked simulation"
+    if _foreign_handlers():
+        return "Python handlers"
+    if len(bpy.data.libraries):  # edits made in memory on linked data are not in any file
+        return "linked library data"
+    for f in bpy.data.fonts:
+        if f.filepath and not f.filepath.startswith("<") and f.packed_file is None \
+                and not os.path.exists(bpy.path.abspath(f.filepath, library=f.library)):
+            return "a font file is gone"
     if p["timeline"] and _animated_values():
         pass  # frame_set drives everything: the file is enough
     elif any(getattr(d, "animation_data", None) for cn in _ANIM_COLLS for d in getattr(bpy.data, cn, []) or []):
@@ -1571,6 +1602,20 @@ def _local_reason(p):
     return None
 
 
+HANDLER_LISTS = ("frame_change_pre", "frame_change_post", "depsgraph_update_pre", "depsgraph_update_post", "render_init",
+                 "render_pre", "render_post", "render_write", "render_complete")
+BOOT_HANDLERS = set()  # what Blender itself had registered when this worker started
+
+
+def _handlers():
+    return [h for n in HANDLER_LISTS for h in getattr(bpy.app.handlers, n, [])]
+
+
+def _foreign_handlers():
+    """Handlers registered by an agent's script: they drive the scene and no file stores them."""
+    return [h for h in _handlers() if id(h) not in BOOT_HANDLERS and getattr(h, "__globals__", None) is not globals()]
+
+
 def _edit_mode():
     """Any object of the view layer outside Object Mode. The list holds None for an object removed since the last
     update (every turntable removes its rig), hence the test."""
@@ -1594,7 +1639,7 @@ def cmd_render_begin(req):
     STATUS["saving"] = True
     try:
         bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True, compress=False, relative_remap=True)
-        _save_images(blend)
+        images = _save_images(blend, os.path.join(ARGS["state"], "autosave", ARGS["name"], "images"))
     except Exception as e:
         shutil.rmtree(folder, ignore_errors=True)
         return {"local": f"could not write the copy: {e}"}
@@ -1605,9 +1650,9 @@ def cmd_render_begin(req):
            "size": p["size"], "shading": p["shading"], "timeline": p["timeline"], "scene_cam": p["scene_cam"],
            "frame": bpy.context.scene.frame_current, "subframe": bpy.context.scene.frame_subframe}
     with LOCK:
-        for old in [k for k, v in RENDER_JOBS.items() if time.time() - v["at"] > 900]:
+        for old in [k for k, v in RENDER_JOBS.items() if time.time() - v["at"] > RENDER_JOB_S]:
             RENDER_JOBS.pop(old)
-        RENDER_JOBS[jid] = {"p": p, "at": time.time(), "token": req["token"], "folder": folder}
+        RENDER_JOBS[jid] = {"p": p, "at": time.time(), "token": req["token"], "folder": folder, "images": images}
     return {"job": job}
 
 
@@ -1618,8 +1663,13 @@ def cmd_render_commit(req):
         if not j or j["token"] != req["token"]:
             raise ValueError("unknown render job")
         RENDER_JOBS.pop(str(req["job"]))
-    shutil.rmtree(j["folder"], ignore_errors=True)
     p, result = j["p"], req.get("result")
+    if p["what"] == "rig_sheet":
+        try:
+            return result or _rig_sheet(p["job"])
+        finally:
+            shutil.rmtree(j["folder"], ignore_errors=True)
+    shutil.rmtree(j["folder"], ignore_errors=True)
     if p["what"] == "screenshot":
         return _photo_done(p, result)
     if result is None:
@@ -1636,9 +1686,16 @@ def cmd_render_job(req):
     if ARGS["role"] != "render":
         raise PermissionError("not a render worker")
     job = req["job"]
+    if job["id"] in CANCELED:
+        raise RuntimeError("canceled")
     TT_CACHE.clear()
+    if job.get("rig"):
+        bpy.ops.wm.read_homefile(use_empty=True, use_factory_startup=True)
+        return _rig_sheet(job)
     bpy.ops.wm.open_mainfile(filepath=job["blend"], load_ui=False)
-    _load_images(job["blend"])
+    lost = _load_images(job["blend"])
+    if lost:
+        raise RuntimeError("; ".join(lost))
     sc = bpy.context.scene
     if sc.frame_current != job["frame"] or abs(sc.frame_subframe - job["subframe"]) > 1e-6:
         raise RuntimeError("the copy opened on another frame")
@@ -1649,64 +1706,196 @@ def cmd_render_job(req):
     return _turntable_render(job["params"], obs, job["n"], job["size"], job["shading"], job["timeline"], job["scene_cam"])
 
 
-# ---------------------------------------------------------------- unsaved images
-def _unsaved_images():
-    """Images painted or generated in memory: a .blend does NOT store their pixels unless they are packed."""
-    return [i for i in bpy.data.images if i.is_dirty and i.source in ("GENERATED", "FILE") and i.users
-            and i.type not in ("RENDER_RESULT", "COMPOSITING") and i.size[0] > 0 and i.size[1] > 0]
+# ---------------------------------------------------------------- a rig in motion (rig_test.py)
+_RIG_MOD = None
 
 
-def _save_images(blend):
-    """Writes the pixels of unsaved images next to the .blend (<file>.images/), exactly as they are in memory."""
+def _rig_mod():
+    global _RIG_MOD
+    if _RIG_MOD is None:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        try:
+            import rig_test
+        finally:
+            sys.path.pop(0)
+        _RIG_MOD = rig_test
+    return _RIG_MOD
+
+
+def cmd_rig_test(req):
+    """Moves the model through `moves` and says what breaks; the scene comes back exactly as it was."""
     if np is None:
-        return 0
-    imgs = _unsaved_images()
-    folder = blend + ".images"
+        raise RuntimeError("this Blender has no numpy")
+    mod = _rig_mod()
+    hooks = {"animated": _animated_values, "restore": _restore_animated, "hash": _object_hash, "sims": _unbaked_sims,
+             "fcurves": _fcurves, "refresh": _refresh_now, "progress": lambda s: LIVE.update(progress=f"testing motion: {s}")}
+    kw = {k: req[k] for k in ("max_poses", "max_s") if req.get(k)}
+    try:
+        out, cases = mod.run(req.get("moves") or [], hooks, sheet=bool(req.get("sheet")), **kw)
+    finally:
+        LIVE["progress"] = None
+    if cases:  # the picture needs only the posed meshes: the render worker draws them without a copy of the scene
+        jid = secrets.token_hex(8)
+        folder = os.path.join(ARGS["state"], "jobs", jid)
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "cases.npz")
+        mod.save_cases(cases, path)
+        job = {"id": jid, "rig": path, "out": os.path.join(ARGS["state"], "renders", ARGS["name"], f"motion{int(time.time() * 1000)}_sheet.png")}
+        with LOCK:
+            RENDER_JOBS[jid] = {"p": {"what": "rig_sheet", "job": job}, "at": time.time(), "token": req["token"], "folder": folder}
+        out["job"] = job
+    return out
+
+
+def _rig_sheet(job):
+    """One tile per bad moment: the two parts in orange and blue, the rest of the model in grey."""
+    os.makedirs(os.path.dirname(job["out"]), exist_ok=True)
+    shots, cleanup = _rig_mod().show_cases(job["rig"])
+    files = []
+    try:
+        for i, (obs, view) in enumerate(shots):
+            r = _turntable_render({"_agent": "motion", "tag": f"{job['id']}_{i}", "out_dir": os.path.dirname(job["rig"]), "color": "OBJECT",
+                                   "sheet": False, "fixed_view": dict(view, w=256, h=256)}, obs, 1, 256)
+            files.append(r["frames"][0])
+        _join_tiles(files, min(len(files), 3), 256, 256, job["out"])
+    finally:
+        cleanup()
+    return {"sheet": job["out"]}
+
+
+# ---------------------------------------------------------------- unsaved images
+IMG_SEEN = {}      # image -> (path, mtime, size) of its file when its pixels were known to match it
+IMG_DIRTY = set()
+
+
+def _img_stamp(im):
+    path = bpy.path.abspath(im.filepath, library=im.library)
+    try:
+        st = os.stat(path)
+        return (os.path.normcase(os.path.abspath(path)), st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (os.path.normcase(os.path.abspath(path)), None, None)
+
+
+def _note_images():
+    """After every command: remember which file each loaded image came from (or was just saved to)."""
+    alive = set()
+    for im in bpy.data.images:
+        if im.source != "FILE" or not im.filepath or im.packed_file is not None:
+            continue
+        k = im.name_full
+        alive.add(k)
+        if im.is_dirty:
+            IMG_DIRTY.add(k)
+        elif not im.has_data:
+            IMG_SEEN.pop(k, None)
+        else:
+            st = _img_stamp(im)
+            if k not in IMG_SEEN or IMG_SEEN[k][0] != st[0] or k in IMG_DIRTY:
+                IMG_SEEN[k] = st
+                IMG_DIRTY.discard(k)
+    for k in [k for k in IMG_SEEN if k not in alive]:
+        IMG_SEEN.pop(k)
+    IMG_DIRTY.intersection_update(alive)
+
+
+def _memory_images():
+    """Images whose pixels only this process has: a .blend stores neither painted or generated pixels (unless packed)
+    nor an image whose file was deleted, overwritten or reused for another image after it was loaded."""
+    files, out = {}, []
+    for im in bpy.data.images:
+        if im.source == "FILE" and im.filepath and im.packed_file is None:
+            k = _img_stamp(im)[0]
+            files[k] = files.get(k, 0) + 1
+    for im in bpy.data.images:
+        if not im.users or im.type in ("RENDER_RESULT", "COMPOSITING") or im.source not in ("GENERATED", "FILE"):
+            continue
+        if not im.is_dirty:
+            if im.source != "FILE" or not im.filepath or im.packed_file is not None or not im.has_data:
+                continue
+            st = _img_stamp(im)
+            if st[1] is not None and files[st[0]] == 1 and IMG_SEEN.get(im.name_full, st) == st:
+                continue
+        if im.size[0] > 0 and im.size[1] > 0:
+            out.append(im)
+    return out
+
+
+def _images_index(blend):
+    return blend + ".images.json"
+
+
+def _save_images(blend, store=None):
+    """Writes the pixels only this process has, exactly as they are in memory. Each version is stored once, named by its
+    content, in <folder>/images; <file>.images.json says which ones the .blend needs. Call it BEFORE saving the
+    .blend: a .blend on disk then always has its images. Returns the file names used."""
+    imgs = _memory_images() if np is not None else []
     if not imgs:
-        return 0
+        return set()
+    folder = store or os.path.join(os.path.dirname(blend), "images")
     os.makedirs(folder, exist_ok=True)
     index = []
-    for k, im in enumerate(imgs):
+    for im in imgs:
         w, h = im.size
         px = np.empty(w * h * im.channels, dtype=np.float32)
         im.pixels.foreach_get(px)
         if not im.is_float:
             px = np.rint(px * 255.0).clip(0, 255).astype(np.uint8)
-        np.save(os.path.join(folder, f"{k}.npy"), px)
+        name = hashlib.blake2b(px.tobytes(), digest_size=16, person=b"f32" if im.is_float else b"u8").hexdigest() + ".npy"
+        path = os.path.join(folder, name)
+        if not os.path.exists(path):
+            try:
+                with open(path + ".tmp", "wb") as f:
+                    np.save(f, px)
+                os.replace(path + ".tmp", path)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.remove(path + ".tmp")
+                raise
         index.append({"name": im.name, "lib": im.library.filepath if im.library else None, "w": w, "h": h,
-                      "float": bool(im.is_float), "channels": im.channels, "file": f"{k}.npy"})
-    with open(os.path.join(folder, "index.json"), "w", encoding="utf-8") as f:
-        json.dump(index, f)
-    return len(index)
+                      "float": bool(im.is_float), "channels": im.channels, "file": name})
+    with open(_images_index(blend) + ".tmp", "w", encoding="utf-8") as f:
+        json.dump({"store": os.path.abspath(store) if store else "images", "images": index}, f)
+    os.replace(_images_index(blend) + ".tmp", _images_index(blend))
+    return {e["file"] for e in index}
 
 
 def _load_images(blend):
-    """Puts back what _save_images wrote (no-op without a <file>.images folder)."""
-    folder = blend + ".images"
+    """Puts back what _save_images wrote. Returns what could not be restored (nothing without an index)."""
     try:
-        with open(os.path.join(folder, "index.json"), encoding="utf-8") as f:
-            index = json.load(f)
-    except (OSError, ValueError):
-        return 0
-    n = 0
-    for e in index:
-        im = next((i for i in bpy.data.images if i.name == e["name"]
-                   and (i.library.filepath if i.library else None) == e["lib"]), None)
-        if im is None:
-            continue
-        px = np.load(os.path.join(folder, e["file"]), allow_pickle=False)
-        if not e["float"]:
-            px = px.astype(np.float32) / 255.0
-        if tuple(im.size) != (e["w"], e["h"]) or im.channels != e["channels"] or bool(im.is_float) != e["float"]:
-            im.source = "GENERATED"  # its file is missing: only the pixels in memory existed
-            im.generated_width, im.generated_height = e["w"], e["h"]
-            im.use_generated_float = e["float"]
-        if len(im.pixels) != px.size:
-            raise RuntimeError(f"unsaved image {e['name']} could not be restored")
-        im.pixels.foreach_set(px)
-        im.update()
-        n += 1
-    return n
+        with open(_images_index(blend), encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        return [f"painted images not restored: {e}"]
+    folder = os.path.join(os.path.dirname(blend), data["store"])  # an absolute store wins
+    lost = []
+    for e in data["images"]:
+        try:
+            im = next((i for i in bpy.data.images if i.name == e["name"]
+                       and (i.library.filepath if i.library else None) == e["lib"]), None)
+            if im is None:
+                raise RuntimeError("not in the file")
+            px = np.load(os.path.join(folder, e["file"]), allow_pickle=False)
+            if not e["float"]:
+                px = px.astype(np.float32) / 255.0
+            if tuple(im.size) != (e["w"], e["h"]) or im.channels != e["channels"] or bool(im.is_float) != e["float"]:
+                im.source = "GENERATED"  # its file is missing or is another image now: only these pixels are right
+                im.generated_width, im.generated_height = e["w"], e["h"]
+                im.use_generated_float = e["float"]
+            if len(im.pixels) != px.size:
+                raise RuntimeError("another size")
+            im.pixels.foreach_set(px)
+            im.update()
+        except Exception as ex:
+            lost.append(f"image {e.get('name')!r} not restored ({ex})")
+    return lost
+
+
+def _tell(text):
+    """Said once to the agent, as `warning` in its next answer."""
+    STATUS["tell"] = " | ".join(x for x in (STATUS.get("tell"), text) if x)[:600]
 
 
 def _timeline_frames(v):
@@ -1862,6 +2051,31 @@ def _restore_animated(vals):
             bpy.context.view_layer.update()
 
 
+def _join_tiles(files, cols, tile_w, tile_h, path):
+    """Pictures of one size -> one contact sheet, first one top left."""
+    rows = math.ceil(len(files) / cols)
+    grid = np.zeros((rows * tile_h, cols * tile_w, 4), dtype=np.float32)
+    for i, p in enumerate(files):
+        img = bpy.data.images.load(p, check_existing=False)
+        img.colorspace_settings.is_data = True
+        px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
+        img.pixels.foreach_get(px)
+        px = px.reshape(img.size[1], img.size[0], 4)
+        rr, cc = divmod(i, cols)
+        y0 = (rows - 1 - rr) * tile_h
+        ph, pw = min(tile_h, px.shape[0]), min(tile_w, px.shape[1])
+        grid[y0:y0 + ph, cc * tile_w:cc * tile_w + pw] = px[:ph, :pw]
+        bpy.data.images.remove(img)
+    img = bpy.data.images.new("hub_sheet", cols * tile_w, rows * tile_h, alpha=True)
+    img.colorspace_settings.is_data = True
+    img.pixels.foreach_set(grid.ravel())
+    img.filepath_raw = path
+    img.file_format = "PNG"
+    img.save()
+    bpy.data.images.remove(img)
+    return path
+
+
 def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_cam=False):
     out_dir = req.get("out_dir") or os.path.join(ARGS["state"], "renders", ARGS["name"])
     os.makedirs(out_dir, exist_ok=True)
@@ -1920,13 +2134,19 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
         for obj, attr, v in neutral:
             with contextlib.suppress(Exception):
                 setattr(obj, attr, v)
+        also = [o for o in (bpy.data.objects.get(n_) for n_ in req.get("also") or ()) if o is not None]
         if isolate:
-            keep = {o.name for o in obs}
+            keep = {o.name for o in obs} | {o.name for o in also}
+            todo = [o.instance_collection for o in also if o.instance_collection]
+            while todo:  # hiding the source of an instance would hide the instance
+                inside = [o for o in todo.pop().all_objects if o.name not in keep]
+                keep |= {o.name for o in inside}
+                todo += [o.instance_collection for o in inside if o.instance_collection]
             for o in sc.objects:
                 if o.name not in keep and not o.hide_render:
                     saved.append((o, "hide_render", False))
                     o.hide_render = True
-        for o in obs:  # hidden target (object, collection or view layer exclusion): show it during the turntable
+        for o in obs + also:  # hidden target (object, collection or view layer exclusion): show it during the turntable
             if o.hide_render:
                 saved.append((o, "hide_render", True))
                 o.hide_render = False
@@ -2034,7 +2254,7 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                     lo = a_ if lo is None else mathutils.Vector(map(min, lo, a_))
                     hi = b_ if hi is None else mathutils.Vector(map(max, hi, b_))
             else:
-                lo, hi = _bbox(obs)
+                lo, hi = (mathutils.Vector(fixed["lo"]), mathutils.Vector(fixed["hi"])) if fixed else _bbox(obs)
             center = (lo + hi) / 2
             radius = max((hi - lo).length / 2, 1e-3)
             cam_data.lens_unit = "FOV"
@@ -2085,28 +2305,7 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             LIVE["rendering"] = False  # render.render returned: safe to draw
             _live_refresh(force=True)  # (_live_safe skips it while a viewport renders on its own)
         if np is not None and req.get("sheet", True):
-            cols = min(int(req.get("cols", 4)), n)
-            rows = math.ceil(n / cols)
-            grid = np.zeros((rows * tile_h, cols * tile_w, 4), dtype=np.float32)
-            for i, p in enumerate(frames):
-                img = bpy.data.images.load(p, check_existing=False)
-                img.colorspace_settings.is_data = True
-                px = np.empty(img.size[0] * img.size[1] * 4, dtype=np.float32)
-                img.pixels.foreach_get(px)
-                px = px.reshape(img.size[1], img.size[0], 4)
-                rr, cc = divmod(i, cols)
-                y0 = (rows - 1 - rr) * tile_h
-                ph, pw = min(tile_h, px.shape[0]), min(tile_w, px.shape[1])
-                grid[y0:y0 + ph, cc * tile_w:cc * tile_w + pw] = px[:ph, :pw]
-                bpy.data.images.remove(img)
-            sheet_img = bpy.data.images.new(f"hub_sheet_{tag}", cols * tile_w, rows * tile_h, alpha=True)
-            sheet_img.colorspace_settings.is_data = True
-            sheet_img.pixels.foreach_set(grid.ravel())
-            sheet = os.path.join(out_dir, f"{tag}_sheet.png")
-            sheet_img.filepath_raw = sheet
-            sheet_img.file_format = "PNG"
-            sheet_img.save()
-            bpy.data.images.remove(sheet_img)
+            sheet = _join_tiles(frames, min(int(req.get("cols", 4)), n), tile_w, tile_h, os.path.join(out_dir, f"{tag}_sheet.png"))
     finally:
         if cam is not None:
             with contextlib.suppress(Exception):
@@ -2917,7 +3116,7 @@ def dispatch(req):
     with LOCK:
         exclusive = PARTS.get(token, {}).get("mode") == "exclusive"
     touches = cmd in TOUCHES_SCENE and not (cmd == "assets" and str(req.get("action") or "search") != "import")
-    if touches or cmd in {"measure", "turntable", "export_collection", "save", "view", "render_begin"}:
+    if touches or cmd in {"measure", "turntable", "export_collection", "save", "view", "render_begin", "rig_test"}:
         warn = _ensure_object_mode()
         if warn:
             extra["warning"] = (extra.get("warning", "") + " | " if extra.get("warning") else "") + warn
@@ -2951,10 +3150,6 @@ def dispatch(req):
     if cmd == "lease":
         token = result["token"]
         STATUS["ended"] = None
-    if cmd == "render_begin" and result.get("job"):  # the picture is rendered elsewhere: the lease must outlive it
-        with LOCK:
-            if token in PARTS:
-                PARTS[token]["min_expires"] = _now() + 600
     return result, extra, token
 
 
@@ -2964,7 +3159,7 @@ def dispatch(req):
 LIVE_CV = threading.Condition()
 LIVE_PUB = {"until": 0.0, "gap": 0.25, "pending": False, "seq": 0, "epoch": f"{os.getpid()}-{int(time.time())}",
             "manifest": None, "blobs": {}, "known": set(), "last": 0.0, "cost": 0.0, "skipped": 0, "info": {}, "error": None,
-            "fresh": False}
+            "fresh": False, "paused": False, "old_ids": set()}
 _LIVE_MOD = None
 
 
@@ -2979,6 +3174,8 @@ def _live_watch(req):
         same = req.get("epoch") == P["epoch"]
         if req.get("fresh"):
             P["fresh"] = True
+        for bid in req.get("have") or ():  # the app had these on disk already
+            P["blobs"].pop(str(bid), None)
         if idle or req.get("fresh") or P["manifest"] is None:
             P["pending"] = True
             JOBS.put(None)  # wakes the main thread without counting as work
@@ -3002,6 +3199,10 @@ def _publish(mid=False):
     P = LIVE_PUB
     now = time.time()
     if P["until"] < now:
+        if P["blobs"]:  # nobody came for them: they are built again if somebody looks
+            with LIVE_CV:
+                P["known"] -= P["blobs"].keys()
+                P["blobs"].clear()
         return
     if mid:
         if LIVE["in"] or now - P["last"] < max(0.25, 10 * P["cost"]):
@@ -3011,7 +3212,8 @@ def _publish(mid=False):
     if LIVE["rendering"] or LIVE["loading"] or np is None:
         return
     with contextlib.suppress(Exception):
-        if _edit_mode():
+        P["paused"] = _edit_mode()
+        if P["paused"]:
             return
     t0 = time.perf_counter()
     was_in, LIVE["in"] = LIVE["in"], True  # the exec watchdog must not fire inside this
@@ -3035,16 +3237,21 @@ def _publish(mid=False):
             P["skipped"] += 1
             return
         P["skipped"] = 0
-        manifest, blobs = out
+        manifest, blobs, stale = out  # stale: a painted image was read a moment ago, look again soon
         manifest["view"] = dict(VIEW)
         if not fresh and not blobs and P["error"] is None \
                 and {**manifest, "at": 0} == {**P["manifest"], "at": 0}:
-            P["pending"] = False  # the command only looked: nothing new to show
+            P["pending"] = stale  # the command only looked: nothing new to show
             return
+        ids = _LIVE_MOD.blob_ids(manifest)
         with LIVE_CV:
             P["blobs"].update(blobs)
             P["known"].update(blobs)
-            P["manifest"], P["error"], P["pending"] = manifest, None, False
+            for bid in [b for b in P["blobs"] if b not in ids and b not in P["old_ids"]]:  # two versions behind
+                P["blobs"].pop(bid)
+                P["known"].discard(bid)
+            P["old_ids"] = ids
+            P["manifest"], P["error"], P["pending"] = manifest, None, stale
             P["info"] = {"tris": manifest["tris"], "objects": len(manifest["nodes"]), "ms": round((time.perf_counter() - t0) * 1000)}
             P["seq"] += 1
             LIVE_CV.notify_all()
@@ -3072,29 +3279,61 @@ def _agent_of(ob):
 def _autosave(force=False):
     if not STATUS["dirty"] and not force:
         return
+    d = os.path.join(ARGS["state"], "autosave", ARGS["name"])
+    path = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}.blend")
+    t_save, error = time.perf_counter(), None
+    STATUS["saving"] = True
     try:
-        d = os.path.join(ARGS["state"], "autosave", ARGS["name"])
         os.makedirs(d, exist_ok=True)
-        path = os.path.join(d, time.strftime("%Y%m%d-%H%M%S") + f"-{int(time.time() * 1000) % 1000:03d}.blend")
-        t_save = time.perf_counter()
-        STATUS["saving"] = True
         try:
-            bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
-            _save_images(path)
-        finally:
-            STATUS["saving"] = False
-        STATUS["last_save_s"] = time.perf_counter() - t_save
-        old = sorted(glob.glob(os.path.join(d, "*.blend")))[:-ARGS["keep"]]  # rotate: keep the last N
-        for f in old:
+            _save_images(path)  # first: see its docstring
+        except Exception as e:
+            error = f"painted images are not in the autosave ({type(e).__name__}: {e})"
+        bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
+        STATUS.update(dirty=False, autosave_path=path)
+    except Exception as e:
+        error = f"autosave failed ({type(e).__name__}: {str(e).strip()[:200]})"
+        for f in (path, path + "@", _images_index(path)):
             with contextlib.suppress(OSError):
                 os.remove(f)
-            shutil.rmtree(f + ".images", ignore_errors=True)
-        STATUS.update(dirty=False, last_autosave=time.time(), autosave_path=path)
-    except Exception as e:
-        print(f"[hub-worker] autosave failed: {e}", flush=True)
+    finally:
+        STATUS.update(saving=False, last_autosave=time.time(), last_save_s=time.perf_counter() - t_save)
+    if error:  # a full disk: try again later and later, never in a loop
+        STATUS["save_wait"] = min(max(30.0, 2 * STATUS.get("save_wait", 0.0)), 600.0)
+        print(f"[hub-worker] {error}", flush=True)
+        if STATUS.get("save_error") is None:
+            _tell(error + ": save your work with hub_save and free some disk space")
+    else:
+        STATUS["save_wait"] = 0.0
+    STATUS["save_error"] = error
+    with contextlib.suppress(Exception):
+        _rotate(d)
 
 
-# ---------------------------------------------------------------- network
+def _rotate(d):
+    """Keeps the last N autosaves and only the image versions they (or a picture being rendered) need."""
+    files = sorted(glob.glob(os.path.join(d, "*.blend")))
+    for f in files[:-ARGS["keep"]]:
+        with contextlib.suppress(OSError):
+            os.remove(f)
+    used = set().union(*(j.get("images") or set() for j in RENDER_JOBS.values())) if RENDER_JOBS else set()
+    for f in glob.glob(os.path.join(d, "*.images.json")):
+        if not os.path.exists(f[:-len(".images.json")]):
+            with contextlib.suppress(OSError):
+                os.remove(f)
+            continue
+        try:
+            with open(f, encoding="utf-8") as fh:
+                used |= {e["file"] for e in json.load(fh)["images"]}
+        except (OSError, ValueError, KeyError):
+            return  # cannot tell what it needs: delete no image
+    for f in glob.glob(os.path.join(d, "images", "*.npy")):
+        if os.path.basename(f) not in used:
+            with contextlib.suppress(OSError):
+                os.remove(f)
+
+
+
 def _modules_view():
     with LOCK:
         items = list(MODULES.items())
@@ -3114,8 +3353,9 @@ def _status(app=False):
     if app:  # only the Blender Hub app asks for this: hub_list_workers stays as short as it was
         with LOCK:
             more = {"ended": STATUS["ended"], "history": list(HISTORY), "last_error": STATUS["last_error"],
-                    "rendering": sum(1 for j in RENDER_JOBS.values() if time.time() - j["at"] < 600),
-                    "live": dict(LIVE_PUB["info"]), "live_error": LIVE_PUB["error"], "view": dict(VIEW),
+                    "rendering": sum(1 for j in RENDER_JOBS.values() if time.time() - j["at"] < RENDER_JOB_S),
+                    "live": dict(LIVE_PUB["info"]), "live_error": LIVE_PUB["error"], "live_paused": LIVE_PUB["paused"],
+                    "picture": STATUS.get("picture"), "save_error": STATUS.get("save_error"), "view": dict(VIEW),
                     "busy_since": STATUS["busy_since"], "busy_agent": STATUS.get("busy_agent"),
                     "progress": LIVE.get("progress"), "agent_last": dict(AGENT_LAST), "started": STATUS["started"],
                     "last_activity": STATUS["last_activity"]}
@@ -3177,6 +3417,9 @@ def _client(conn):
                     res = {"pong": True, "name": ARGS["name"]}
                 elif c == "status":
                     res = _status(app=bool(req.get("app")))
+                elif c == "render_cancel":
+                    CANCELED.add(str(req.get("job")))
+                    res = {}
                 elif c == "live_watch":
                     res = _live_watch(req)
                 else:
@@ -3236,9 +3479,12 @@ def main():
                     coll.remove(idb)
     else:
         try:  # booted from an autosave: put back the painted images a .blend cannot hold
-            _load_images(bpy.data.filepath)
+            for x in _load_images(bpy.data.filepath):
+                _tell(x)
+                print(f"[hub-worker] {x}", flush=True)
         except Exception as e:
             print(f"[hub-worker] unsaved images not restored: {e}", flush=True)
+    BOOT_HANDLERS.update(id(h) for h in _handlers())
     if bpy.app.background and ARGS["role"] != "render":
         # Blender creates its undo stack only with a window, and sculpt operators crash without one
         with contextlib.suppress(Exception):
@@ -3472,7 +3718,7 @@ def _gui_start(sock):
             _disarm()
         except Exception:
             traceback.print_exc()
-        gap = max(GUI_AUTOSAVE_S, 5.0 * STATUS.get("last_save_s", 0.0))  # heavy scene: save less often
+        gap = max(GUI_AUTOSAVE_S, 5.0 * STATUS.get("last_save_s", 0.0), STATUS.get("save_wait", 0.0))  # heavy scene: save less often
         if ARGS["autosave"] > 0 and STATUS["dirty"] and time.time() - (STATUS["last_autosave"] or 0) > gap:
             with contextlib.suppress(Exception):
                 _autosave()
@@ -3509,7 +3755,7 @@ def _loop_once(block=True):
     except queue.Empty:
         now = time.time()
         _publish()
-        gap = max(ARGS["autosave"], 5.0 * STATUS.get("last_save_s", 0.0))  # heavy scene: save less often
+        gap = max(ARGS["autosave"], 5.0 * STATUS.get("last_save_s", 0.0), STATUS.get("save_wait", 0.0))  # heavy scene: save less often
         if ARGS["autosave"] > 0 and STATUS["dirty"] and now - (STATUS["last_autosave"] or 0) > gap:
             _autosave()
         _gc_leases()
@@ -3537,6 +3783,11 @@ def _loop_once(block=True):
     _disarm()
     with contextlib.suppress(Exception):
         _refresh_owners()
+    if ARGS["role"] != "render":
+        with contextlib.suppress(Exception):
+            _note_images()
+    if token and resp["ok"] and STATUS.get("tell") and req.get("cmd") in ("exec", "turntable", "render_commit", "save"):
+        resp["warning"] = " | ".join(x for x in (resp.get("warning"), STATUS.pop("tell")) if x)
     STATUS.update(busy=None, busy_since=None, busy_token=None, busy_deadline=None, busy_agent=None, commands=STATUS["commands"] + 1,
                   file=bpy.data.filepath or None, objects=len(bpy.data.objects), last_activity=time.time())
     with LOCK:
@@ -3564,9 +3815,13 @@ def _loop_once(block=True):
 
 def _remember(req, resp, secs):
     cmd = str(req.get("cmd"))
+    res = resp.get("result")
+    if cmd in ("turntable", "render_commit", "screenshot") and isinstance(res, dict) and not res.get("unchanged"):
+        f = res.get("sheet") or res.get("path") or (res.get("frames") or [None])[0]
+        if f:
+            STATUS["picture"] = {"at": round(time.time(), 2), "file": f}
     if cmd in NOT_WORK:
         return
-    res = resp.get("result")
     err = resp.get("error") or (res.get("error") if isinstance(res, dict) else None)
     if cmd == "render_begin":
         cmd = str(req.get("what") or "turntable")

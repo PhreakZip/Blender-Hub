@@ -1,6 +1,6 @@
 """Live model export for the Blender Hub app. Imported by worker.py the first time the app watches a worker.
 
-export(known, agent_of, stop) -> (manifest, blobs) on Blender's main thread, between commands.
+export(known, agent_of, stop) -> (manifest, blobs, stale) on Blender's main thread, between commands.
 
 - The manifest lists what is visible (evaluated: modifiers, Geometry Nodes, instances) with its transform, materials
   and the id of its geometry. Geometry and images are content-addressed blobs: only ids the app does not have yet
@@ -14,6 +14,7 @@ Image blob "BHI1": magic, u32 width, u32 height, RGBA8 rows from the bottom up. 
 """
 import hashlib
 import json
+import math
 import os
 import struct
 import time
@@ -22,12 +23,15 @@ import bpy
 import numpy as np
 
 MESH_TYPES = {"MESH", "CURVE", "FONT", "SURFACE", "META"}
-MAX_TRIS_OBJECT = 1_000_000
-MAX_TRIS_TOTAL = 2_000_000
+MAX_TRIS_OBJECT = 1_000_000   # one mesh
+MAX_TRIS_TOTAL = 2_000_000    # all different meshes together (memory)
+MAX_TRIS_DRAWN = 8_000_000    # with every instance counted (drawing speed)
+MAX_NODES = 6000
 MAX_IMAGE = 2048
 VERT = np.dtype([("p", "<f4", 3), ("n", "<i2", 4), ("uv", "<f4", 2), ("c", "u1", 4)])
 _IMG = {}       # image key -> (stamp, id): avoids hashing the same pixels on every publish
 _IMG_AT = {}    # image name -> time of the last read of unsaved pixels
+_STALE = [False]  # this pass reused pixels read less than a second ago: another pass must follow
 
 
 def _id(prefix, *parts):
@@ -44,9 +48,58 @@ def _get(coll, attr, n, dtype):
     return a
 
 
+def _f(v, nd=5):
+    """A finite rounded float: one NaN would make the whole manifest unreadable."""
+    v = float(v)
+    return round(v, nd) if math.isfinite(v) else 0.0
+
+
+def blob_ids(manifest):
+    out, todo = {n["g"] for n in manifest["nodes"] if n.get("g")}, list(manifest["mats"].values())
+    while todo:
+        for v in todo.pop().values():
+            if isinstance(v, dict):
+                if isinstance(v.get("tex"), str):
+                    out.add(v["tex"])
+                todo.append(v)
+    return out
+
+
 # ---------------------------------------------------------------- geometry
-def _geometry(me, uv_name, color_name, known):
-    """(blob id, header, blob or None if the app already has it)"""
+def _corner_colors(me, name, vi, loop_poly):
+    """(corners x 4 uint8 sRGB, exact?) of a colour attribute, or of any other attribute a material reads as a colour."""
+    attr = me.attributes.get(name) if name else me.color_attributes.active_color
+    if attr is None:  # Blender reads a missing attribute as black
+        return np.tile(np.array([0, 0, 0, 255], np.uint8), (len(vi), 1)), True
+    n, t = len(attr.data), attr.data_type
+    if t in ("FLOAT_COLOR", "BYTE_COLOR"):
+        col = _get(attr.data, "color_srgb", n * 4, np.float32).reshape(-1, 4)
+    elif t in ("FLOAT", "INT", "BOOLEAN", "INT8", "FLOAT_VECTOR", "FLOAT2"):
+        k = {"FLOAT_VECTOR": 3, "FLOAT2": 2}.get(t, 1)
+        raw = _get(attr.data, "vector" if k > 1 else "value", n * k,
+                   np.float32 if t.startswith("FLOAT") else bool if t == "BOOLEAN" else np.int32).astype(np.float32).reshape(-1, k)
+        lin = np.zeros((n, 3), np.float32)
+        lin[:, :k] = raw
+        if k == 1:
+            lin[:] = raw
+        lin = np.nan_to_num(lin).clip(0, 1)
+        col = np.ones((n, 4), np.float32)
+        col[:, :3] = np.where(lin <= 0.0031308, lin * 12.92, 1.055 * np.power(lin, 1 / 2.4) - 0.055)
+    else:
+        return np.full((len(vi), 4), 255, np.uint8), False
+    col = np.rint(np.nan_to_num(col) * 255).clip(0, 255).astype(np.uint8)
+    if attr.domain == "POINT":
+        return col[vi], True
+    if attr.domain == "FACE":
+        return col[loop_poly], True
+    if attr.domain == "CORNER":
+        return col, True
+    return np.full((len(vi), 4), 255, np.uint8), False
+
+
+def _geometry(me, uv_names, color_names, known):
+    """(blob id, blob or None if the app already has it, what is only approximate). uv_names / color_names: what the
+    material of each slot reads (None: nothing named, the render UV map / the active colour)."""
     me.calc_loop_triangles()
     nv, nl, nt, ne = len(me.vertices), len(me.loops), len(me.loop_triangles), len(me.edges)
     co = _get(me.vertices, "co", nv * 3, np.float32)
@@ -55,27 +108,54 @@ def _geometry(me, uv_name, color_name, known):
     mat = _get(me.loop_triangles, "material_index", nt, np.int32)
     edge = _get(me.edges, "vertices", ne * 2, np.int32)
     no = _get(me.corner_normals, "vector", nl * 3, np.float32) if nl else np.empty(0, np.float32)
-    uv = None
-    layer = me.uv_layers.get(uv_name) if uv_name else None
-    if layer is None:
-        layer = next((x for x in me.uv_layers if x.active_render), None)
-    if layer is not None and nl:
-        uv = _get(layer.uv, "vector", nl * 2, np.float32)
+    approx = set()
+    finite = np.isfinite(co)
+    if not finite.all():
+        approx.add("invalid coordinates")
+        co = np.nan_to_num(co, nan=0.0, posinf=0.0, neginf=0.0)
+    no = np.nan_to_num(no)
+    loop_poly = loop_slot = None
+    if nl and (len(set(uv_names)) > 1 or any(c is not None for c in color_names)):
+        np_ = len(me.polygons)
+        loop_poly = np.repeat(np.arange(np_), _get(me.polygons, "loop_total", np_, np.int32))
+        loop_slot = _get(me.polygons, "material_index", np_, np.int32)[loop_poly]
+        loop_slot = loop_slot.clip(0, max(len(uv_names) - 1, 0))
+    uv, layers = None, {}
+    base = next((x for x in me.uv_layers if x.active_render), None)
+    for name in set(uv_names) or {None}:
+        layer = me.uv_layers.get(name) if name else base
+        if name and layer is None:
+            approx.add("UV Map")
+        layers[name] = _get((layer or base).uv, "vector", nl * 2, np.float32).reshape(-1, 2) if (layer or base) is not None and nl else None
+    if len(layers) == 1:
+        uv = next(iter(layers.values()))
+    elif any(a is not None for a in layers.values()):  # each slot reads its own UV map
+        uv = np.zeros((nl, 2), np.float32)
+        for i, name in enumerate(uv_names):
+            if layers[name] is not None:
+                at = loop_slot == i
+                uv[at] = layers[name][at]
+    if uv is not None:
+        uv = np.nan_to_num(uv)
     col = None
-    attr = me.color_attributes.get(color_name) if color_name else None
-    if attr is None:
-        attr = me.color_attributes.active_color
-    if attr is not None and attr.domain in ("POINT", "CORNER") and len(attr.data):
-        col = _get(attr.data, "color_srgb", len(attr.data) * 4, np.float32)
-        col = np.rint(col * 255).clip(0, 255).astype(np.uint8).reshape(-1, 4)
-        if attr.domain == "POINT":
-            col = col[vi]
+    if nl and me.color_attributes.active_color is not None:
+        col = _corner_colors(me, None, vi, None if loop_poly is None else loop_poly) if me.color_attributes.active_color.domain != "FACE" else None
+        col = col[0] if col else None
+    for i, name in enumerate(color_names):
+        if name is not None and nl:
+            got, exact = _corner_colors(me, name, vi, loop_poly)
+            if not exact:
+                approx.add("Attribute")
+            if col is None:
+                col = np.full((nl, 4), 255, np.uint8)
+            at = loop_slot == i
+            col = np.where(at[:, None], got, col).astype(np.uint8)
     parts = [struct.pack("<4I", nv, nl, nt, ne), co, vi, tri, mat, edge, no]
     parts += [b"uv", uv] if uv is not None else [b"-"]
     parts += [b"col", col] if col is not None else [b"-"]
     gid = _id("g_", *[p if isinstance(p, bytes) else np.ascontiguousarray(p).tobytes() for p in parts])
     if gid in known:
-        return gid, None
+        return gid, None, approx
     # loose vertices of edges (no face corner) are appended after the corners
     corner = np.full(nv, -1, dtype=np.int64)
     corner[vi] = np.arange(nl)
@@ -102,12 +182,13 @@ def _geometry(me, uv_name, color_name, known):
         for a, b in zip([0, *cut], [*cut, nt]):
             groups.append([int(mat[a]), int(a) * 3, int(b - a) * 3])
     edges = corner[edge].astype("<u4") if ne else np.empty(0, "<u4")
-    lo, hi = (co.min(0), co.max(0)) if nv else (np.zeros(3), np.zeros(3))
+    good = co[finite.reshape(-1, 3).all(1)]
+    lo, hi = (good.min(0), good.max(0)) if len(good) else (np.zeros(3), np.zeros(3))
     head = {"nv": len(v), "nt": nt, "ne": ne, "groups": groups, "bbox": [lo.tolist(), hi.tolist()],
             "uv": uv is not None, "col": bool(col is not None and len(col) and (col != 255).any())}
     js = json.dumps(head, separators=(",", ":")).encode()
     js += b" " * (-len(js) % 4)
-    return gid, b"BHG1" + struct.pack("<I", len(js)) + js + v.tobytes() + tri.tobytes() + edges.tobytes()
+    return gid, b"BHG1" + struct.pack("<I", len(js)) + js + v.tobytes() + tri.tobytes() + edges.tobytes(), approx
 
 
 # ---------------------------------------------------------------- images
@@ -151,6 +232,7 @@ def _image(im, known, blobs):
     hit = _IMG.get(key)
     now = time.time()
     if hit and hit[0] == (w, h) and now - _IMG_AT.get(key, 0) < 1.0 and (hit[1] in known or hit[1] in blobs):
+        _STALE[0] = True
         return hit[1]
     ch = im.channels
     px = np.empty(w * h * ch, dtype=np.float32)
@@ -163,7 +245,7 @@ def _image(im, known, blobs):
         px = np.concatenate([np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * np.power(rgb, 1 / 2.4) - 0.055), px[..., 3:]], axis=2)
     out = np.full((*px.shape[:2], 4), 255, dtype=np.uint8)
     n = min(px.shape[2], 4)
-    out[..., :n] = np.rint(px[..., :n].clip(0, 1) * 255)
+    out[..., :n] = np.rint(np.nan_to_num(px[..., :n]).clip(0, 1) * 255)
     if ch < 3:
         out[..., 1] = out[..., 2] = out[..., 0]
     data = b"BHI1" + struct.pack("<2I", out.shape[1], out.shape[0]) + out.tobytes()
@@ -203,9 +285,9 @@ class _Mat:
     @staticmethod
     def const(v):
         if hasattr(v, "__len__"):
-            c = [round(float(x), 5) for x in v]
+            c = [_f(x) for x in v]
             return {"c": (c + [1.0] * 4)[:4]}
-        f = round(float(v), 5)
+        f = _f(v)
         return {"c": [f, f, f, 1.0]}
 
     def mapping(self, nd, out):
@@ -228,7 +310,7 @@ class _Mat:
                 lo, ro, sc = (list(n.inputs[k].default_value) for k in ("Location", "Rotation", "Scale"))
                 if abs(ro[0]) + abs(ro[1]) > 1e-5:
                     self.miss(n)
-                out["xf"] = [round(float(x), 6) for x in (lo[0], lo[1], ro[2], sc[0], sc[1])]
+                out["xf"] = [_f(x, 6) for x in (lo[0], lo[1], ro[2], sc[0], sc[1])]
                 src = self.source(n.inputs["Vector"])
                 continue
             self.miss(n)
@@ -264,9 +346,11 @@ class _Mat:
             name = nd.layer_name if t == "ShaderNodeVertexColor" else nd.attribute_name
             if t == "ShaderNodeAttribute" and nd.attribute_type != "GEOMETRY":
                 self.miss(nd)
+            if t == "ShaderNodeAttribute" and not name:
+                return self.const(0.0)
             if self.vc not in (None, name):
                 self.miss(nd)
-            self.vc = self.vc or name
+            self.vc = name if self.vc is None else self.vc
             return {"vc": name, **({"ch": "a"} if out.name == "Alpha" else {})}
         if t in ("ShaderNodeRGB", "ShaderNodeValue"):
             return self.const(out.default_value)
@@ -324,7 +408,7 @@ class _Mat:
             out["alpha"] = self.leaf(nd.inputs["Alpha"])
             if nd.inputs["Emission Strength"].is_linked:
                 self.miss(self.source(nd.inputs["Emission Strength"])[0])
-            st = float(nd.inputs["Emission Strength"].default_value)
+            st = _f(nd.inputs["Emission Strength"].default_value, 4)
             em = self.color(nd.inputs["Emission Color"])
             if st > 0 and not (len(em) == 1 and em["a"].get("c", [1])[:3] == [0.0, 0.0, 0.0]):
                 out["emit"] = dict(em, s=round(st, 4))
@@ -334,7 +418,7 @@ class _Mat:
                 if n.bl_idname == "ShaderNodeNormalMap" and n.space == "TANGENT":
                     r = self.leaf(n.inputs["Color"])
                     if r.get("tex"):
-                        out["normal"] = dict(r, s=round(float(n.inputs["Strength"].default_value), 4))
+                        out["normal"] = dict(r, s=_f(n.inputs["Strength"].default_value, 4))
                 else:
                     self.miss(n)
             for k in ("Transmission Weight", "Subsurface Weight", "Coat Weight", "Sheen Weight"):
@@ -345,7 +429,7 @@ class _Mat:
             st = nd.inputs["Strength"]
             if st.is_linked:
                 self.miss(self.source(st)[0])
-            out["emit"] = dict(self.color(nd.inputs["Color"]), s=round(float(st.default_value), 4))
+            out["emit"] = dict(self.color(nd.inputs["Color"]), s=_f(st.default_value, 4))
             out.setdefault("base", {"a": {"c": [0, 0, 0, 1]}})
             out["glow"] = True
         elif t in ("ShaderNodeBsdfDiffuse", "ShaderNodeBsdfAnisotropic", "ShaderNodeBsdfGlossy"):
@@ -394,7 +478,7 @@ class _Mat:
         if a and a.get("c", [0])[0] >= 0.999:
             out.pop("alpha")
         out["name"] = m.name
-        out["view"] = [round(float(x), 5) for x in m.diffuse_color]
+        out["view"] = [_f(x, 5) for x in m.diffuse_color]
         if m.use_backface_culling:
             out["cull"] = True
         if out.get("alpha"):
@@ -405,12 +489,27 @@ class _Mat:
 
 
 # ---------------------------------------------------------------- the whole scene
+def _rendered_objects():
+    """Objects in at least one collection that renders."""
+    out, todo = set(), [bpy.context.scene.collection]
+    while todo:
+        c = todo.pop()
+        if not c.hide_render:
+            out.update(o.as_pointer() for o in c.objects)
+            todo += list(c.children)
+    return out
+
+
 def export(known, agent_of, stop):
     """None when `stop()` asked to give way to a waiting command (nothing was published)."""
-    blobs, mats, geo, nodes = {}, {}, {}, []
-    total, partial = 0, False
+    blobs, mats, geo, nodes, used = {}, {}, {}, [], {}
+    unique = drawn = total = 0
+    omitted, bad = [], set()
+    _STALE[0] = False
     dg = bpy.context.evaluated_depsgraph_get()
+    rendered = _rendered_objects()
     mat_id = {}
+    came, waiting = set(), {}  # text, curves, surfaces and metaballs: Blender lists them AND, normally, the mesh they become
 
     def material(m):
         o = m.original
@@ -424,58 +523,103 @@ def export(known, agent_of, stop):
             mat_id[k] = (mid, r.uv, r.vc)
         return mat_id[k]
 
+    def shape(gk, me, uvs, vcs):
+        """(geometry id or None, triangles, approx)"""
+        nonlocal unique
+        hit = geo.get(gk)
+        if hit is None:
+            me.calc_loop_triangles()
+            n = len(me.loop_triangles)
+            if not n and not len(me.edges):
+                hit = (None, 0, ())
+            elif n > MAX_TRIS_OBJECT or unique + n > MAX_TRIS_TOTAL:
+                hit = (None, n, ())
+            else:
+                gid, blob, approx = _geometry(me, uvs, vcs, known if not blobs else known | blobs.keys())
+                if blob is not None:
+                    blobs[gid] = blob
+                unique += n
+                hit = (gid, n, tuple(sorted(approx)))
+            geo[gk] = hit
+        return hit
+
+    def add(node, hit):
+        nonlocal drawn, total
+        gid, n, approx = hit
+        if gid is None and not n:
+            return
+        total += n
+        if gid is not None and (drawn + n > MAX_TRIS_DRAWN or len(nodes) >= MAX_NODES):
+            gid = None
+        if gid is None:
+            if len(omitted) < 5:
+                omitted.append(node["name"])
+            else:
+                omitted[4] = "..."
+            if len(nodes) >= MAX_NODES:
+                return
+        else:
+            drawn += n
+        k = used.get(node["id"], 0) + 1  # ids are unique: the page compares versions by them
+        used[node["id"]] = k
+        if k > 1:
+            node["id"] += f"~{k}"
+        if approx:
+            node["approx"] = list(approx)
+            if "invalid coordinates" in approx:
+                bad.add(node["name"])
+        node["g"], node["tris"] = gid, n
+        nodes.append(node)
+
     for inst in dg.object_instances:
         if stop():
             return None
         ob = inst.object
         if ob.type not in MESH_TYPES or not inst.show_self:
             continue
-        name = ob.original.name
-        if inst.is_instance:
-            name = f"{name}#{'.'.join(str(x) for x in inst.persistent_id if x != 0x7fffffff)}"
+        orig = ob.original
+        pid = tuple(x for x in inst.persistent_id if x != 0x7fffffff) if inst.is_instance else ()
+        made = ob.type == "MESH" and orig.type in MESH_TYPES and orig.type != "MESH"  # the mesh of a text, curve...
+        if made:
+            pid = pid[1:]
+        by = inst.parent.original if inst.is_instance and inst.parent else None
+        if made and by == orig:
+            by = None
+        world = [v for col in inst.matrix_world.transposed() for v in col]  # column-major, ready for WebGL
+        if not all(map(math.isfinite, world)):
+            bad.add(orig.name)
+            continue
         slots = [material(s.material) if s.material else None for s in ob.material_slots]
-        uv = next((s[1] for s in slots if s and s[1]), None)
-        vc = next((s[2] for s in slots if s and s[2]), None)
-        world = [round(v, 6) for col in inst.matrix_world.transposed() for v in col]  # column-major, ready for WebGL
-        node = {"id": name, "name": ob.original.name, "m": world, "mats": [s[0] if s else None for s in slots],
-                "color": [round(v, 4) for v in ob.color]}
-        parent = inst.parent.original if inst.is_instance and inst.parent else ob.original
+        uvs = tuple(s[1] if s else None for s in slots)
+        vcs = tuple(s[2] if s else None for s in slots)
+        node = {"id": f"{by.name_full}/{orig.name_full}" if by else orig.name_full, "name": orig.name,
+                "m": [round(v, 6) for v in world], "mats": [s[0] if s else None for s in slots], "color": [_f(v, 4) for v in ob.color]}
+        if by:
+            node["by"] = by.name
+        parent = by or orig
         node["agent"] = agent_of(parent)
         if ob.display_type in ("WIRE", "BOUNDS"):
             node["disp"] = "wire"
-        if parent.hide_render:
+        if parent.hide_render or orig.hide_render or parent.as_pointer() not in rendered:
             node["norender"] = True
-        gk = (ob.data.as_pointer() if ob.type == "MESH" else ob.as_pointer(), uv, vc)
-        hit = geo.get(gk)
-        if hit is None:
-            tmp = None
-            try:
-                if ob.type == "MESH":
-                    me = ob.data
-                else:
-                    tmp = me = ob.to_mesh()
-                if me is None:
-                    continue
-                me.calc_loop_triangles()
-                n = len(me.loop_triangles)
-                if n > MAX_TRIS_OBJECT or total + n > MAX_TRIS_TOTAL:
-                    partial = True
-                    hit = (None, n)
-                elif not n and not len(me.edges):
-                    hit = (None, 0)
-                else:
-                    gid, blob = _geometry(me, uv, vc, known if not blobs else known | blobs.keys())
-                    if blob is not None:
-                        blobs[gid] = blob
-                    hit = (gid, n)
-            finally:
-                if tmp is not None:
-                    ob.to_mesh_clear()
-            geo[gk] = hit
-        if hit[0] is None and not hit[1]:
-            continue
-        total += hit[1]
-        node["g"], node["tris"] = hit
-        nodes.append(node)
-    return {"nodes": nodes, "mats": mats, "tris": total, "partial": partial, "at": time.time(),
-            "frame": bpy.context.scene.frame_current}, blobs
+        key = (orig.as_pointer(), by.as_pointer() if by else 0, pid)
+        if ob.type == "MESH":
+            if made:
+                came.add(key)
+            add(node, shape((ob.data.as_pointer(), uvs, vcs), ob.data, uvs, vcs))
+        else:
+            waiting[key] = (node, orig, uvs, vcs)
+    for key, (node, orig, uvs, vcs) in waiting.items():
+        if key in came:
+            continue  # else no mesh came: a curve without bevel, only edges
+        if stop():
+            return None
+        ob = orig.evaluated_get(dg)
+        try:
+            me = ob.to_mesh()
+            if me is not None:
+                add(node, shape((orig.as_pointer(), uvs, vcs), me, uvs, vcs))
+        finally:
+            ob.to_mesh_clear()
+    return {"nodes": nodes, "mats": mats, "tris": total, "partial": bool(omitted), "omitted": omitted, "bad": sorted(bad)[:5],
+            "at": time.time(), "frame": bpy.context.scene.frame_current}, blobs, _STALE[0]

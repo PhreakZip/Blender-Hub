@@ -35,7 +35,7 @@ static class Program
         }
         catch (Exception e)
         {
-            MessageBox.Show("Blender Hub could not open.\n\n" + e.Message + "\n\nRun install.ps1 again to repair it.", "Blender Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            MessageBox.Show("Blender Hub could not open.\n\n" + e.Message + "\n\nTo repair it, run this in the Blender Hub folder:\npowershell -ExecutionPolicy Bypass -File install.ps1 -App", "Blender Hub", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }

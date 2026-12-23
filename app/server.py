@@ -84,7 +84,7 @@ def state_dir():
 STATE = state_dir()
 CACHE = os.path.join(STATE, "app-cache")
 APP_FILE = os.path.join(STATE, "app.json")        # {port, token, pid} of the running server
-PREFS = os.path.join(STATE, "app-prefs.json")     # {closed_at}
+PREFS = os.path.join(STATE, "app-prefs.json")     # {closed_at, port, token}: a window left open finds the next server
 
 
 # ---------------------------------------------------------------- workers
@@ -140,7 +140,7 @@ def _public(name, st):
             "ram": int(round((st.get("rss_mb") or 0) / 20.0) * 20), "ended": st.get("ended"),
             "last_at": round(max([*last.values(), 0]) or st.get("last_activity") or 0, 1),
             "history": (st.get("history") or [])[-60:], "view": st.get("view") or {}, "live_error": st.get("live_error"),
-            "live": st.get("live") or {}, "old": "history" not in st}
+            "live": st.get("live") or {}, "live_paused": bool(st.get("live_paused")), "old": "history" not in st}
 
 
 class Bench:
@@ -154,6 +154,8 @@ class Bench:
         self.want = {}      # jid -> (level, until)
         self.watchers = {}  # jid -> thread
         self.links = {}
+        self.marks = {}     # jid -> (epoch, seq) of the last model received
+        self.pruned_at = time.time()
         self.client_at = 0.0
         self.visible_until = 0.0
         self.had_client = False
@@ -171,7 +173,6 @@ class Bench:
         for p in files[KEEP_FINISHED:]:
             with contextlib.suppress(OSError):
                 os.remove(p)
-        used = set()
         for p in files[:KEEP_FINISHED]:
             d = _load(p, None)
             jid = os.path.basename(p)[:-5].replace("~", "@")
@@ -179,15 +180,21 @@ class Bench:
                 continue
             self.jobs[jid] = {"pub": d["pub"], "manifest": d.get("manifest"), "mseq": 1 if d.get("manifest") else 0,
                               "state": "closed", "sheet": d.get("sheet"), "end": d.get("end"), "born": d.get("born")}
-            used |= self._refs(d.get("manifest"))
-        blobs = []
+        self._prune()
+
+    def _prune(self):
+        """Disk: versions no model on the bench shows any more go when they are old or the cache is over its size."""
+        self.pruned_at = time.time()
+        used, blobs = set(), []
+        for j in list(self.jobs.values()):
+            used |= self._refs(j.get("manifest"))
         for p in glob.glob(os.path.join(CACHE, "blobs", "*", "*")):
             with contextlib.suppress(OSError):
                 blobs.append((os.path.getatime(p), os.path.getsize(p), p))
         total = sum(b[1] for b in blobs)
         for at, size, p in sorted(blobs):  # oldest first, never what a kept job shows
-            stale = time.time() - at > 3 * 86400
-            if os.path.basename(p) in used or not (stale or total > CACHE_MB * 2 ** 20):
+            age = time.time() - at
+            if os.path.basename(p) in used or age < 60 or not (age > 3 * 86400 or total > CACHE_MB * 2 ** 20):
                 continue
             with contextlib.suppress(OSError):
                 os.remove(p)
@@ -254,8 +261,11 @@ class Bench:
             if state == "on":
                 j["misses"] = 0
                 j["pub_full"] = pub
-                sheet_ev = next((e["at"] for e in reversed(pub["history"]) if e["cmd"] in ("turntable", "screenshot")), None)
-                if sheet_ev != j.get("sheet_ev") or j.get("sheet") is None and pub["old"]:
+                pic = st.get("picture")
+                if pic and str(pic.get("file", "")).lower().endswith(".png") and pic != j["sheet"]:
+                    j["sheet"], changed = {"at": pic["at"], "file": pic["file"]}, True
+                sheet_ev = None if "picture" in st else next((e["at"] for e in reversed(pub["history"]) if e["cmd"] in ("turntable", "screenshot")), None)
+                if "picture" not in st and (sheet_ev != j.get("sheet_ev") or j.get("sheet") is None):
                     j["sheet_ev"] = sheet_ev
                     j["look_until"] = time.time() + 900  # the picture arrives a little after the event
                 if j.get("look_until", 0) > time.time() and (pub["rendering"] or time.time() - (sheet_ev or 0) < 30):
@@ -309,7 +319,8 @@ class Bench:
 
     def _watch(self, jid):
         w = self.reg.get(jid)
-        epoch, since, fresh, link = None, 0, True, None
+        epoch, since = self.marks.get(jid) or (None, 0)
+        fresh, link, lost, have = epoch is None, None, 0, []
         try:
             while w:
                 level = self._wanted(jid)
@@ -317,26 +328,32 @@ class Bench:
                     return
                 if link is None:
                     link = Link(w["port"], w["secret"], 60)
-                r = link.ask(cmd="live_watch", level=level, epoch=epoch, since=since, wait=8, fresh=fresh)
-                fresh = False
+                r = link.ask(cmd="live_watch", level=level, epoch=epoch, since=since, wait=8, fresh=fresh, have=have)
+                fresh, have = False, []
                 m = r.get("manifest")
                 if not m:
                     continue
                 epoch, since = r["epoch"], r["seq"]
-                lost = False
+                whole = True
                 for bid in self._refs(m):
-                    if not BLOB_RE.fullmatch(bid) or os.path.exists(_blob_path(bid)):
+                    if not BLOB_RE.fullmatch(bid):
+                        continue
+                    if os.path.exists(_blob_path(bid)):
+                        have.append(bid)  # the worker need not keep it for us
                         continue
                     data = link.ask(cmd="live_blob", blob=bid)
                     if data is None:
-                        lost = True
+                        whole = False
                         break
                     os.makedirs(os.path.dirname(_blob_path(bid)), exist_ok=True)
                     _store(_blob_path(bid), data)
-                if lost:  # another reader took it, or a newer publish replaced it: ask for everything again
-                    fresh = True
-                    time.sleep(0.3)
+                if not whole:  # a newer model replaced it meanwhile: take that one; twice in a row: ask for everything again
+                    lost += 1
+                    since, fresh = 0, lost > 1
+                    time.sleep(0.2)
                     continue
+                lost = 0
+                self.marks[jid] = (epoch, since)
                 j = self.jobs[jid]
                 j["manifest"], j["mseq"] = m, j["mseq"] + 1
                 self._save(jid)
@@ -359,9 +376,15 @@ class Bench:
         return out
 
     def loop(self, stop):
-        t0 = time.time()
+        t0 = last = time.time()
         while True:
             now = time.time()
+            if now - last > 10:  # the PC slept: the page gets its time to answer again
+                self.client_at, t0 = self.client_at + (now - last), t0 + (now - last)
+            last = now
+            if now - self.pruned_at > 180:
+                with contextlib.suppress(Exception):
+                    self._prune()
             if self.had_client and now - self.client_at > 40 or not self.had_client and now - t0 > 120:
                 stop()
                 return
@@ -379,6 +402,7 @@ class Handler(BaseHTTPRequestHandler):
     server_version = "BlenderHub"
     sys_version = ""
     bench = token = port = None
+    boot = secrets.token_hex(4)  # the page notices when another server took over
 
     def log_message(self, *a):
         pass
@@ -463,13 +487,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError
             req = json.loads(self.rfile.read(n) or b"{}")
             assert isinstance(req, dict)
-        except (ValueError, AssertionError):
+            since, wait = int(req.get("since") or 0), float(req.get("wait") or 0)
+        except (ValueError, TypeError, OverflowError, AssertionError):
             self.close_connection = True
             return self._send(400, {"error": "bad request"})
         b = self.bench
         if self.path == "/api/state":
             now = time.time()
-            first = not b.had_client or now - b.client_at > 30
+            first = not b.had_client or b.bye_at or now - b.client_at > 30  # after a bye: it was a reload
+            b.bye_at = 0.0
             b.client_at, b.had_client = now, True
             if first:
                 with contextlib.suppress(OSError):
@@ -481,13 +507,12 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 b.visible_until = 0
                 b.set_want({})
-            since = int(req.get("since") or 0)
             with b.cv:
-                b.cv.wait_for(lambda: b.rev > since, timeout=min(max(float(req.get("wait") or 0), 0), 20))
+                b.cv.wait_for(lambda: b.rev != since, timeout=min(max(wait, 0), 20))
                 rev = b.rev
-            if b.bye_at < now:  # not the last request of a page that was closed meanwhile
+            if not b.bye_at:  # not the last request of a page that was closed meanwhile
                 b.client_at = time.time()
-            return self._send(200, {"rev": rev, "now": time.time(), "version": VERSION, "jobs": b.view() if rev > since else None})
+            return self._send(200, {"rev": rev, "now": time.time(), "version": VERSION, "boot": self.boot, "jobs": b.view() if rev != since else None})
         if self.path == "/api/forget":  # remove a finished card from the bench (the .blend and autosaves stay)
             jid = str(req.get("job"))
             j = b.jobs.get(jid) if JOB_RE.fullmatch(jid) else None
@@ -603,11 +628,22 @@ def open_window(port, token, quiet):
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def _show(bench, quiet):
+    if _app_windows():  # a window that lost its server: it reconnects within seconds
+        for _ in range(80):
+            if bench.had_client:
+                if not quiet:
+                    _focus_window()
+                return
+            time.sleep(0.1)
+    open_window(Handler.port, Handler.token, quiet)
+
+
 def serve(window, quiet=False):
     bench = Bench()
     base = int(os.environ.get("BLENDER_HUB_PORT_BASE", "9881")) + 221
-    srv = None
-    for port in range(base, base + 12):
+    prefs, srv = _load(PREFS, {}), None
+    for port in sorted(range(base, base + 12), key=lambda p: p != prefs.get("port")):
         try:
             srv = Server(("127.0.0.1", port), Handler)
             break
@@ -616,6 +652,9 @@ def serve(window, quiet=False):
     if srv is None:
         raise RuntimeError("no free port for the app")
     Handler.bench, Handler.port, Handler.token = bench, srv.server_address[1], secrets.token_urlsafe(24)
+    if Handler.port == prefs.get("port") and len(str(prefs.get("token") or "")) >= 32:
+        Handler.token = prefs["token"]  # same address and key: a window that outlived its server works again
+    _store(PREFS, dict(prefs, port=Handler.port, token=Handler.token))
     _store(APP_FILE, {"port": Handler.port, "token": Handler.token, "pid": os.getpid()})
     if "--serve" in sys.argv:
         bench.had_client, bench.client_at = True, time.time() + 600  # tests: stay up without a page for a while
@@ -623,7 +662,7 @@ def serve(window, quiet=False):
             print(f"http://127.0.0.1:{Handler.port}/#{Handler.token}", flush=True)
     threading.Thread(target=bench.loop, args=(lambda: threading.Thread(target=srv.shutdown, daemon=True).start(),), daemon=True).start()
     if window:
-        open_window(Handler.port, Handler.token, quiet)
+        threading.Thread(target=_show, args=(bench, quiet), daemon=True).start()
     try:
         srv.serve_forever(poll_interval=0.5)
     finally:

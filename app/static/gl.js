@@ -40,6 +40,7 @@ export const V = {
 
 // One material = these inputs. Each is a constant, an image or the colour attribute (live_export.py: _Mat).
 const LEAVES = ['BA', 'BB', 'BF', 'EA', 'EB', 'EF', 'ME', 'RO', 'AL', 'NO'];
+const SHADOW = LEAVES.length, SCRATCH = LEAVES.length + 1; // texture units after the material's own
 const OPS = { mix: 0, multiply: 1, add: 2, screen: 3, overlay: 4, subtract: 5, lighten: 6, darken: 7 };
 
 const leafSrc = n => `
@@ -119,7 +120,7 @@ void main(){
       float met=clamp(leafME().r,0.,1.), rgh=clamp(leafRO().r,0.,1.);
       if((uFlags&16)!=0){ // tangent-space normal map, tangents from the screen derivatives
         vec3 nm=leafNO().rgb*2.-1.; nm.xy*=uNs; vec3 dx=dFdx(vP), dy=dFdy(vP); vec2 ux=dFdx(vUv), uy=dFdy(vUv); float dt=ux.x*uy.y-ux.y*uy.x;
-        if(abs(dt)>1e-12){ vec3 T=normalize((dx*uy.y-dy*ux.y)*sign(dt)); T=normalize(T-n*dot(n,T)); vec3 B=cross(n,T); if(back) B=-B; n=normalize(T*nm.x+B*nm.y+n*max(nm.z,.001)); }
+        if(abs(dt)>1e-12){ vec3 T=normalize((dx*uy.y-dy*ux.y)*sign(dt)), Bt=(dy*ux.x-dx*uy.x)*sign(dt); T=normalize(T-n*dot(n,T)); vec3 B=cross(n,T); if(dot(B,Bt)<0.) B=-B; n=normalize(T*nm.x+B*nm.y+n*max(nm.z,.001)); }
       }
       vec3 f0=mix(vec3(.04),base,met); vec3 L1=vec3(.4393,-.6275,.6428), L2=vec3(-.5198,.7424,.4226), W=vec3(.25,.26,.28);
       // the same light as the hub's rendered sheets: key sun 4, fill sun 1, grey world, Standard view transform
@@ -158,24 +159,31 @@ export class Renderer {
     this.u = {};
     for (let i = 0, n = gl.getProgramParameter(p, gl.ACTIVE_UNIFORMS); i < n; i++) { const a = gl.getActiveUniform(p, i); this.u[a.name] = gl.getUniformLocation(p, a.name); }
     gl.useProgram(p);
-    LEAVES.forEach((n, i) => gl.uniform1i(this.u['t' + n], i)); gl.uniform1i(this.u.tSh, LEAVES.length);
+    LEAVES.forEach((n, i) => gl.uniform1i(this.u['t' + n], i)); gl.uniform1i(this.u.tSh, SHADOW);
     this.white = this.solid([255, 255, 255, 255]);
     this.missing = this.checker();
-    this.shSize = 2048; this.shTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, this.shTex);
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, this.shSize, this.shSize);
-    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    // every sampler needs a texture of its own kind bound, used or not: otherwise WebGL drops the draw call
+    LEAVES.forEach((_, i) => { gl.activeTexture(gl.TEXTURE0 + i); gl.bindTexture(gl.TEXTURE_2D, this.white.t); });
+    this.shNone = this.depth(1); this.shSize = 2048; this.shTex = this.depth(this.shSize);
     this.shFb = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, this.shFb);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.shTex, 0); gl.drawBuffers([gl.NONE]); gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     this.aniso = gl.getExtension('EXT_texture_filter_anisotropic');
     this.shadowOf = null;
   }
 
-  solid(rgba) { const gl = this.gl, t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(rgba)); return { t }; }
+  depth(size) {
+    const gl = this.gl, t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + SHADOW); gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, size, size);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.LINEAR], [gl.TEXTURE_MAG_FILTER, gl.LINEAR], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE], [gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE], [gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    return t;
+  }
+
+  solid(rgba) { const gl = this.gl, t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + SCRATCH); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(rgba)); return { t }; }
 
   checker() { // an image Blender could not find either: loud on purpose
     const gl = this.gl, t = gl.createTexture(), d = new Uint8Array(8 * 8 * 4);
     for (let i = 0; i < 64; i++) d.set(((i & 7) >> 2 ^ i >> 5) & 1 ? [255, 0, 200, 255] : [40, 0, 32, 255], i * 4);
-    gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 8, 8, 0, gl.RGBA, gl.UNSIGNED_BYTE, d);
+    gl.activeTexture(gl.TEXTURE0 + SCRATCH); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 8, 8, 0, gl.RGBA, gl.UNSIGNED_BYTE, d);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     return { t };
   }
@@ -227,7 +235,7 @@ export class Renderer {
     } else {
       src = await createImageBitmap(new Blob([buf]), { imageOrientation: 'flipY', premultiplyAlpha: 'none', colorSpaceConversion: 'none' }); w = src.width; h = src.height;
     }
-    const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+    const t = gl.createTexture(); gl.activeTexture(gl.TEXTURE0 + SCRATCH); gl.bindTexture(gl.TEXTURE_2D, t);
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
     gl.texStorage2D(gl.TEXTURE_2D, Math.floor(Math.log2(Math.max(w, h))) + 1, lin ? gl.RGBA8 : gl.SRGB8_ALPHA8, w, h);
     if (src instanceof Uint8Array) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, src);
@@ -237,17 +245,18 @@ export class Renderer {
     return { t, w, h, bytes: w * h * 5.4, used: performance.now() };
   }
 
-  // Frees what no visible model uses any more (the browser cache still has it).
-  sweep(limit = 700e6) {
-    const gl = this.gl; let total = 0; const all = [];
+  // Frees what no model on the bench refers to (old versions) and, when it is a lot, what was not drawn lately
+  // (the browser cache still has it). `keep`: ids of every current model.
+  sweep(keep, limit = 400e6) {
+    const gl = this.gl, id = k => k[0] === 't' ? k.slice(0, -1) : k; let total = 0; const all = [], t0 = performance.now();
     for (const [k, g] of this.geo) if (g) { total += g.bytes; all.push([g.used, k, this.geo, g]); }
     for (const [k, t] of this.tex) if (t) { total += t.bytes; all.push([t.used, k, this.tex, t]); }
-    const old = performance.now() - 20000;
     for (const [used, k, map, x] of all.sort((a, b) => a[0] - b[0])) {
-      if (used > old || (total < limit && used > old - 280000)) continue;
+      if (keep.has(id(k)) ? total < limit || used > t0 - 20000 : used > t0 - 1500) continue;
       map.delete(k); total -= x.bytes;
       if (x.t) gl.deleteTexture(x.t); else { x.bufs.forEach(b => gl.deleteBuffer(b)); gl.deleteVertexArray(x.vao); gl.deleteVertexArray(x.evao); }
     }
+    return total;
   }
 
   setLeaf(n, i, L, dflt) {
@@ -308,7 +317,7 @@ export class Renderer {
     const bb = opt.bounds, R = bb ? Math.max(V.len(V.sub(bb[1], bb[0])) / 2, 1e-4) : 1, C = bb ? [0, 1, 2].map(i => (bb[0][i] + bb[1][i]) / 2) : [0, 0, 0];
     const L = [.4393, -.6275, .6428], sh = M4.mul(M4.ortho(R, R, 0, 4 * R), M4.look(V.add(C, L, 2 * R), [-L[0], -L[1], -L[2]]));
     if (mode === 3) this.shadows(items, model, sh, [model.key, ready, items.length, C, R].join());
-    gl.activeTexture(gl.TEXTURE0 + LEAVES.length); gl.bindTexture(gl.TEXTURE_2D, this.shTex);
+    gl.activeTexture(gl.TEXTURE0 + SHADOW); gl.bindTexture(gl.TEXTURE_2D, this.shTex);
     gl.viewport(0, 0, w, h); const bg = opt.bg; gl.clearColor(bg[0], bg[1], bg[2], 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     const VP = M4.mul(M4.persp(view.fov, w / h, view.near, view.far), M4.look(view.eye, view.dir));
     gl.uniformMatrix4fv(u.uVP, false, VP); gl.uniformMatrix4fv(u.uSh, false, sh); gl.uniform3fv(u.uEye, view.eye); gl.uniform3fv(u.uFwd, view.dir); gl.uniform1f(u.uShade, 1); gl.uniform1f(u.uTexel, 1 / this.shSize); gl.uniform1f(u.uPull, 0);
@@ -365,7 +374,7 @@ export class Renderer {
     if (this.shadowOf === key) return;
     this.shadowOf = key;
     const gl = this.gl, u = this.u;
-    gl.activeTexture(gl.TEXTURE0 + LEAVES.length); gl.bindTexture(gl.TEXTURE_2D, null);
+    gl.activeTexture(gl.TEXTURE0 + SHADOW); gl.bindTexture(gl.TEXTURE_2D, this.shNone); // not the one being written
     gl.bindFramebuffer(gl.FRAMEBUFFER, this.shFb); gl.viewport(0, 0, this.shSize, this.shSize); gl.clear(gl.DEPTH_BUFFER_BIT);
     gl.uniformMatrix4fv(u.uVP, false, sh); gl.uniform1i(u.uMode, 8); gl.uniform1f(u.uPull, 0); gl.disable(gl.CULL_FACE); gl.enable(gl.POLYGON_OFFSET_FILL); gl.polygonOffset(1.5, 2);
     for (const { n, g } of items) {

@@ -9,8 +9,8 @@ const put = (node, text) => { if (node.textContent !== text) node.textContent = 
 // ---- connection (the token arrives in the address and leaves it at once)
 if (location.hash.length > 1) { sessionStorage.setItem('key', location.hash.slice(1)); history.replaceState(null, '', location.pathname); }
 const auth = { Authorization: 'Bearer ' + (sessionStorage.getItem('key') || '') };
-const api = async (path, body) => {
-  const r = await fetch('/api/' + path, body === undefined ? { headers: auth } : { method: 'POST', headers: auth, body: JSON.stringify(body) });
+const api = async (path, body, signal) => {
+  const r = await fetch('/api/' + path, body === undefined ? { headers: auth, signal } : { method: 'POST', headers: auth, body: JSON.stringify(body), signal });
   if (!r.ok) throw new Error(path + ' ' + r.status);
   return r;
 };
@@ -37,6 +37,7 @@ function state(j) {
   if (j.state === 'closed') return ['closed', t('s_closed')];
   if (j.busy && j.overdue) return ['stuck', t('s_stuck')];
   if (j.rendering || j.busy === 'turntable' || j.busy === 'render_commit') return ['busy', t('s_photo')];
+  if (j.busy === 'rig_test') return ['busy', [t('s_motion'), (j.progress || '').split(': ').slice(1).join(': ')].filter(Boolean).join(' · ')];
   if (j.busy) return ['busy', t('s_busy') + ' ' + dur(now() - j.busy_since)];
   if (!j.labels.length) return j.ended ? (j.ended.why === 'released' ? ['done', t('s_released')] : ['closed', t('s_expired')]) : ['closed', t('s_free')];
   const quiet = now() - j.last_at;
@@ -79,7 +80,7 @@ function card(j) {
   if (c.st.className !== 'state ' + cls) c.st.className = 'state ' + cls;
   put(c.st, txt); put(c.b, title(j)); c.b.title = (a && a.task) || '';
   put(c.p, [a && t('by', { a: a.name }), j.agents.length > 1 && t('agents', { n: j.agents.length }), j.gui && t('window')].filter(Boolean).join('  ·  ') || j.worker);
-  put(c.s, step(j) || (j.history.length ? what(j.history[j.history.length - 1]) : '\u00a0')); c.s.title = step(j);
+  put(c.s, j.live_error ? t('liveError') : step(j) || (j.history.length ? what(j.history[j.history.length - 1]) : '\u00a0')); c.s.title = step(j);
   const fs = facts(j); if (c.f.childElementCount !== fs.length) c.f.replaceChildren(...fs.map(() => el('span'))); fs.forEach((x, i) => put(c.f.children[i], x));
   const hk = j.history.length + '/' + (j.history.at(-1)?.at ?? 0);
   if (c.hk !== hk) { c.hk = hk; c.r.replaceChildren(...j.history.slice(-44).map(e => { const n = (e.added || 0) + (e.changed || 0) + (e.removed || 0), i = el('i', { className: !e.ok ? 'bad' : e.cmd === 'turntable' || e.cmd === 'screenshot' ? 'pic' : '', title: what(e) + (e.note ? ': ' + e.note : '') }); i.style.height = Math.min(20, 3 + 4 * Math.log2(1 + n)) + 'px'; return i; })); }
@@ -101,7 +102,18 @@ function drawThumbs() {
     const ok = R.draw(m, { eye: f.eye, dir: f.dir, fov, near: Math.max(f.d - rad * 1.3, rad * .02), far: f.d + rad * 1.3 }, { mode: 0, w: 480, h: 360, bg: BG[0], bounds: b });
     c.cv.getContext('2d').drawImage(R.canvas, 0, 0); if (ok) c.drawn = m.key;
   }
-  R.sweep();
+  tidy();
+}
+// video memory: old versions of what changed are freed a moment after the new one is on screen
+let tidyTimer = 0;
+function tidy() {
+  if (tidyTimer) return;
+  tidyTimer = setTimeout(() => {
+    tidyTimer = 0; const keep = new Set(), walk = o => { for (const v of Object.values(o)) if (v && typeof v === 'object') { if (typeof v.tex === 'string') keep.add(v.tex); walk(v); } };
+    if (S.rev) for (const id of models.keys()) if (!jobOf(id)) models.delete(id);
+    for (const m of models.values()) { for (const n of m.nodes) if (n.g) keep.add(n.g); walk(m.mats); }
+    R.sweep(keep);
+  }, 2000);
 }
 
 // ---- model screen
@@ -115,10 +127,11 @@ function drawModel() {
   const m = models.get(S.open); if (!m || document.hidden) return;
   const [w, h] = size(), b = bounds(visible(m), R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo);
   if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole)) { cam.frame(b, false, false); m.framed = m.key; } }
-  const t0 = performance.now(), D = m.diff, k = D ? Math.max(0, 1 - (t0 - D.at) / 2600) : 0;
+  const t0 = performance.now(), j = jobOf(S.open), rig = j && (j.busy || j.history.at(-1)?.cmd) === 'rig_test', D = m.diff, k = D && !rig ? Math.max(0, 1 - (t0 - D.at) / 2600) : 0;  // a motion test moves everything: no highlight
   const tint = k > 0 && S.mode !== 4 ? id => D.add.has(id) ? [.16, .62, .31, .62 * k] : D.mod.has(id) ? [.89, .54, .08, .55 * k] : null : null, sel = S.sel, lit = id => id === sel && S.mode !== 4 ? [.95, .66, .16, .3] : tint ? tint(id) : null;
   m.whole = R.draw(m, cam.view(), { mode: S.mode, unlit: S.unlit, through: S.through, hidden: S.hidden, only: S.only, tint: lit, selected: sel, w, h, bg: BG[S.mode], bounds: b });
   if (k > 0) redraw();
+  if (m.whole) tidy();
   hint();
 }
 
@@ -147,10 +160,13 @@ function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel
 function hint() {
   const m = models.get(S.open), j = jobOf(S.open);
   put($('#hint'), !m ? (j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t('noemit') : '');
-  if (!m) return;
-  const used = new Set(m.nodes.flatMap(n => n.mats)), bad = Object.entries(m.mats).filter(([k, x]) => used.has(k) && x.approx), why = [...new Set(bad.flatMap(([, x]) => x.approx))].slice(0, 4).join(', ');
+  if (!m) { put($('#note'), ''); $('#note').dataset.k = ''; return; }
+  const used = new Set(m.nodes.flatMap(n => n.mats)), bad = Object.entries(m.mats).filter(([k, x]) => used.has(k) && x.approx), list = [...new Set(bad.flatMap(([, x]) => x.approx))].slice(0, 4);
+  let why = list.join(', ');
   const lost = Object.values(m.mats).flatMap(x => [x.base, x.emit]).flatMap(x => x ? [x.a, x.b] : []).find(x => x && 'tex' in x && !x.tex);
-  const txt = lost && (S.mode === 0 || S.mode >= 3) ? [t('missing', { x: lost.name })] : m.partial ? [t('partial')] : bad.length ? [t(bad.length > 1 ? 'approxN' : 'approx', { n: bad.length }), t('approxWhy', { why })] : S.mode === 3 ? ['', t('preview')] : [];
+  const bent = [...new Set(m.nodes.flatMap(n => n.approx || []))].filter(x => x !== 'invalid coordinates');
+  if (bent.length) { bad.push(...m.nodes.filter(n => n.approx)); why = [why, ...bent].filter(Boolean).join(', '); }
+  const txt = j?.live_error ? [t('liveError'), t('liveErrorWhy', { x: j.live_error })] : j?.live_paused ? [t('paused'), t('pausedWhy')] : m.bad?.length ? [t('nan', { x: m.bad.join(', ') })] : lost && (S.mode === 0 || S.mode >= 3) ? [t('missing', { x: lost.name })] : m.partial ? [t('partial', { x: (m.omitted || []).join(', ') })] : bad.length ? [t(bad.length > 1 ? 'approxN' : 'approx', { n: bad.length }), t('approxWhy', { why })] : S.mode === 3 ? ['', t('preview')] : [];
   const key = txt.join('|'); if ($('#note').dataset.k !== key) { $('#note').dataset.k = key; $('#note').replaceChildren(...(txt[0] ? [el('b', { textContent: txt[0] }), '. '] : []), txt[1] || ''); }
 }
 
@@ -171,7 +187,7 @@ function side(j) {
     if (S.follow) { goTo(v.names); S.seenFocus[j.id] = v.seq; f.hidden = true; }
   } else f.hidden = true;
 }
-function goTo(names) { const m = models.get(S.open); if (m) { cam.touched = true; cam.frame(bounds(m.nodes.filter(n => names.includes(n.name)), R.geo)); } }
+function goTo(names) { const m = models.get(S.open); if (m) { cam.touched = true; cam.frame(bounds(m.nodes.filter(n => names.includes(n.name) || names.includes(n.by)), R.geo)); } }
 
 async function photo(j) {
   const key = j.id + '/' + j.sheet + getLang(); if (key === photoKey) return; photoKey = key;
@@ -196,7 +212,7 @@ function parts(m) {
     one.onclick = e => { e.stopPropagation(); S.only = new Set([n.id]); S.hidden.clear(); upd(); };
     li.onclick = () => { S.sel = S.sel === n.id ? null : n.id; upd(); }; li.ondblclick = () => { S.sel = n.id; frame(); upd(); };
     li.append(el('span', { textContent: n.id, title: n.id }), eye, one, el('em', { textContent: num(n.tris) })); return li;
-  }));
+  }), ...(list.length > 600 ? [el('li', { className: 'more', textContent: t('more', { n: num(list.length - 600) }) })] : []));
   const s = ul.querySelector('.sel'); if (s) s.scrollIntoView({ block: 'nearest' });
 }
 const upd = () => { partsKey = null; render(); redraw(); };
@@ -219,7 +235,7 @@ function render() {
 }
 
 // ---- models: manifest in, difference out
-const loading = new Set();
+const loading = new Set(), misses = new Map();
 async function sync() {
   const ids = S.open ? [S.open] : S.jobs.filter(j => !empty(j)).map(j => j.id);
   for (const id of ids) {
@@ -227,7 +243,7 @@ async function sync() {
     loading.add(id);
     api('manifest/' + id).then(r => r.json()).then(d => {
       const old = models.get(id), sig = n => n.g + n.m.join() + n.mats.map(k => k || '-').join() + (n.disp || '');
-      const next = { mseq: d.mseq, nodes: d.nodes, mats: d.mats, tris: d.tris, count: d.nodes.length, partial: d.partial, sigs: new Map(d.nodes.map(n => [n.id, sig(n)])), framed: old?.framed, whole: old?.whole, diff: old?.diff };
+      const next = { mseq: d.mseq, nodes: d.nodes, mats: d.mats, tris: d.tris, count: d.nodes.length, partial: d.partial, omitted: d.omitted, bad: d.bad, sigs: new Map(d.nodes.map(n => [n.id, sig(n)])), framed: old?.framed, whole: old?.whole, diff: old?.diff };
       next.key = [...next.sigs].map(x => x.join('=')).join('|'); if (next.key.length > 200) next.key = hash(next.key);
       if (old && old.key === next.key) { old.mseq = next.mseq; return; }
       if (old) {
@@ -235,19 +251,20 @@ async function sync() {
         if (add.size + mod.size) { next.diff = { at: performance.now(), add, mod }; if (S.follow && id === S.open) setTimeout(() => { cam.touched = true; cam.frame(bounds(next.nodes.filter(n => add.has(n.id) || mod.has(n.id)), R.geo)); }, 260); }
       }
       models.set(id, next); render(); thumbs(); redraw();
-    }).catch(() => {}).finally(() => { loading.delete(id); if (jobOf(id)?.mseq !== models.get(id)?.mseq) setTimeout(sync, 400); });
+    }).then(() => misses.delete(id), () => misses.set(id, (misses.get(id) || 0) + 1)).finally(() => { loading.delete(id); const j = jobOf(id); if (j && j.mseq > (models.get(id)?.mseq ?? 0)) setTimeout(sync, Math.min(400 * 3 ** (misses.get(id) || 0), 15000)); });
   }
 }
 const hash = s => { let a = 0xdeadbeef, b = 0x41c6ce57; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); } return (a >>> 0).toString(36) + (b >>> 0).toString(36); };
 
 // ---- one long poll: it also tells the server which models are on screen, so nothing else is extracted
-let gen = 0, fails = 0, gone = false;
+let gen = 0, fails = 0, gone = false, boot = null, line_ = null; // line_: the one open long poll (browsers allow 6 connections)
 function watch() { const w = {}; if (S.open) w[S.open] = 'full'; else for (const j of S.jobs) if (j.state === 'on' && !j.old) w[j.id] = 'thumb'; return w; }
 async function poll(my) {
   while (my === gen && !gone) {
     try {
-      const vis = !document.hidden, r = await (await api('state', { since: S.rev, visible: vis, watch: vis ? watch() : {}, wait: S.rev ? 15 : 0 })).json();
+      const vis = !document.hidden, r = await (await api('state', { since: S.rev, visible: vis, watch: vis ? watch() : {}, wait: S.rev ? 15 : 0 }, line_.signal)).json();
       if (my !== gen) return;
+      if (boot !== r.boot) { if (boot) for (const m of models.values()) m.mseq = -1; boot = r.boot; } // another app server took over
       S.skew = r.now - Date.now() / 1000; fails = 0; $('#offline').hidden = true;
       if (r.jobs) { const before = S.jobs.map(j => j.id + j.state).join(); S.rev = r.rev; S.jobs = r.jobs; render(); sync(); if (before !== S.jobs.map(j => j.id + j.state).join()) { poke(); return; } }
       else S.rev = r.rev;
@@ -258,7 +275,7 @@ async function poll(my) {
     }
   }
 }
-const poke = () => { gen++; poll(gen); };
+const poke = () => { gen++; line_?.abort(); line_ = new AbortController(); poll(gen); };
 
 setInterval(() => { if (!document.hidden) render(); }, 1000);
 document.addEventListener('visibilitychange', () => { poke(); if (!document.hidden) { render(); thumbs(); redraw(); } });

@@ -20,6 +20,7 @@ import glob
 import shutil
 import socket
 import secrets
+import tempfile
 import subprocess
 import threading
 import contextlib
@@ -73,6 +74,12 @@ def _read_meta(folder):
             return json.load(f)
     except (OSError, ValueError):
         return {}
+
+
+def _meta_gui(folder, default):
+    """The mode a worker had. Before 0.15 every session got a window without asking for one: that says nothing."""
+    m = _read_meta(folder)
+    return m.get("gui", default) if (m.get("v") or 0) >= 15 else default
 
 
 def _write_meta(name, **data):
@@ -190,6 +197,11 @@ def _blends(d):
     return sorted(os.path.basename(p) for p in glob.glob(os.path.join(d, "*.blend")))
 
 
+def _pictures(d):
+    """Images only the worker had in memory, saved with the autosaves (worker.py: _save_images)."""
+    return sorted(os.path.relpath(p, d) for p in glob.glob(os.path.join(d, "*.images.json")) + glob.glob(os.path.join(d, "images", "*.npy")))
+
+
 def _archive_worker_files(name, arch):
     """Move autosave/<name> and keys/<name>.json into `arch` WITHOUT losing anything.
 
@@ -209,7 +221,10 @@ def _archive_worker_files(name, arch):
             if _blends(arch) != want:
                 shutil.rmtree(arch, ignore_errors=True)
                 raise OSError(f"autosave copy of {name} incomplete")
-            for f in want:  # source: delete what we can; the replacement must not rotate over the old work
+            if _pictures(arch) != _pictures(src):
+                shutil.rmtree(arch, ignore_errors=True)
+                raise OSError(f"autosave copy of {name} incomplete (painted images)")
+            for f in want + _pictures(src):  # source: delete what we can; the replacement must not rotate over the old work
                 with contextlib.suppress(OSError):
                     os.remove(os.path.join(src, f))
     os.makedirs(arch, exist_ok=True)
@@ -361,6 +376,49 @@ def _render_alive(rec):
         return False
 
 
+RENDER_POLL_S = 10
+RENDER_WAIT_S = 2300  # queue + render; the worker keeps the lease alive for 2400 s
+
+
+def _render_job(rec, job):
+    """Runs a job in the render worker. It may first wait behind other sessions' sheets: only a sheet that is past its
+    own time limit gets the worker killed, never one that is merely waiting."""
+    box = {}
+    c = Conn(rec["port"], timeout=RENDER_WAIT_S + 60)
+
+    def go():
+        try:
+            box["r"] = c.call({"cmd": "render_job", "secret": rec["secret"], "job": job})
+        except Exception as e:
+            box["e"] = e
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    t0 = time.time()
+    try:
+        while True:
+            th.join(RENDER_POLL_S)
+            if not th.is_alive():
+                break
+            with contextlib.suppress(OSError, ValueError, KeyError):
+                q = Conn(rec["port"], timeout=5)
+                try:
+                    st = q.call({"cmd": "status", "secret": rec["secret"]})["result"]
+                    if (st.get("busy_overdue_s") or -1) > 30:
+                        _kill_render(rec)
+                    elif time.time() - t0 > RENDER_WAIT_S:
+                        q.call({"cmd": "render_cancel", "secret": rec["secret"], "job": job["id"]})
+                finally:
+                    q.close()
+            if time.time() - t0 > RENDER_WAIT_S:
+                raise TimeoutError("the render worker is too busy")
+    finally:
+        if not th.is_alive():
+            c.close()
+    if "e" in box:
+        raise box["e"] if isinstance(box["e"], (OSError, ValueError)) else ConnectionError(str(box["e"]))
+    return box["r"]
+
+
 def _kill_render(rec):
     if rec and _is_our_worker(rec):
         subprocess.run(["taskkill", "/PID", str(rec["pid"]), "/F"], capture_output=True, creationflags=NO_WINDOW)
@@ -415,7 +473,9 @@ def _tell_launcher():
     path = os.path.join(HERE, "app", "launcher.json")
     cur = _read_json(path, {})
     real = os.path.dirname(os.path.realpath(REGISTRY))  # a file: a folder alone may resolve to the public path
-    if os.path.isfile(REGISTRY) and cur.get("state") != real:
+    if os.path.normcase(real).startswith(os.path.normcase(os.path.realpath(tempfile.gettempdir()))):
+        return  # tests and the installer's smoke test: not the user's hub
+    if os.path.isfile(REGISTRY) and os.path.isfile(APP_SERVER) and cur.get("state") != real:
         w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
         _write_json(path, {"python": w if os.path.isfile(w) else sys.executable, **cur, "state": real})
 
@@ -427,9 +487,6 @@ def open_app():
         return
 
     def go():
-        if not os.environ.get("BLENDER_HUB_STATE"):
-            with contextlib.suppress(Exception):
-                _tell_launcher()
         with contextlib.suppress(Exception):
             w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
             cmd = [w if os.path.isfile(w) else sys.executable, APP_SERVER, "--auto", "--state", STATE_DIR]
@@ -583,7 +640,7 @@ class Hub:
                     r = c.call({"cmd": "ping", "secret": secret})
                     c.close()
                     if r.get("ok") and r["result"].get("name") == name:
-                        _write_meta(name, gui=bool(gui))
+                        _write_meta(name, gui=bool(gui), v=15)
                         old = self._conns.pop(name, None)  # connection to the previous (dead) process
                         if old:
                             old.close()
@@ -666,7 +723,7 @@ class Hub:
         if gui is None:
             gui = (w or {}).get("gui")
         if gui is None:
-            gui = _read_meta(os.path.join(STATE_DIR, "autosave", name)).get("gui", default_gui)
+            gui = _meta_gui(os.path.join(STATE_DIR, "autosave", name), default_gui)
         if gui and not _from_kill:
             self.check_window_cap()
         return dict(self.start_worker(name, blend=auto, limit=MAX_WORKERS, check_ram=True, keep_keys=bool(auto),
@@ -883,7 +940,7 @@ class Hub:
                                "(keeps the newer autosave and keys)")
         # restore over a name already in use: start_worker archives what was there and only then copies the keys
         if gui is None:  # the mode the archived worker had, else the default
-            gui = _read_meta(archive).get("gui", default_gui)
+            gui = _meta_gui(archive, default_gui)
         if gui:
             self.check_window_cap()
         w = self.start_worker(name, blend=files[-1], limit=MAX_WORKERS, check_ram=True, keep_keys=False,
@@ -918,6 +975,34 @@ class Hub:
             return self._call_picture(name, cmd, params)
         return self._call(name, cmd, **params)
 
+    @staticmethod
+    def _shared(job):
+        """The shared render worker's answer to a job; None: it could not, so the owner renders it."""
+        for _ in range(2):
+            try:
+                r = _render_job(ensure_render(), job)
+                return r["result"] if r.get("ok") else None  # an error answer would repeat itself
+            except TimeoutError:
+                return None
+            except (OSError, ConnectionError, ValueError, RuntimeError):  # it crashed or was leaving: once more
+                continue
+        return None
+
+    def rig_test(self, name, **params):
+        """hub_measure with moves: the test runs in the owner, its picture in the shared render worker."""
+        r = self._call(name, "rig_test", **params)
+        if "unknown command" in (r.get("error") or ""):
+            r["error"] = "this Blender was started by an older hub without the motion test: save, hub_stop_worker, hub_restart_worker"
+        job = r["result"].pop("job", None) if r.get("ok") else None
+        if job:
+            shared = SHARED_RENDER and not self._w(name).get("gui")
+            p = self._call(name, "render_commit", token=params.get("token"), job=job["id"], result=self._shared(job) if shared else None)
+            if p.get("ok"):
+                r["result"]["sheet"] = p["result"]["sheet"]
+            else:
+                r["result"]["sheet_error"] = str(p.get("error"))[:200]
+        return r
+
     def _call_picture(self, name, cmd, params):
         """A background worker's picture, rendered by the shared render worker (same code, same pixels).
         Whatever goes wrong over there, the owner renders it itself: a picture always comes back."""
@@ -933,25 +1018,7 @@ class Hub:
         if "local" in got:
             last = self._call(name, cmd, **params)
         else:
-            job, answer = got["job"], None
-            for _ in range(2):
-                rec = None
-                try:
-                    rec = ensure_render()
-                    c = Conn(rec["port"], timeout=600)
-                    try:
-                        r = c.call({"cmd": "render_job", "secret": rec["secret"], "job": job})
-                    finally:
-                        c.close()
-                    if r.get("ok"):
-                        answer = r["result"]
-                    break  # an error answer would repeat itself: straight to the local render
-                except TimeoutError:
-                    _kill_render(rec)
-                    break
-                except (OSError, ConnectionError, ValueError, RuntimeError):  # it crashed or was leaving: once more
-                    continue
-            last = self._call(name, "render_commit", token=params.get("token"), job=job["id"], result=answer)
+            last = self._call(name, "render_commit", token=params.get("token"), job=got["job"]["id"], result=self._shared(got["job"]))
         out = dict(last)
         for k in ("agent_key", "warning"):  # given only once, with the first answer
             if first.get(k) and not out.get(k):
@@ -995,42 +1062,46 @@ TOKEN = S
 KEY = S
 NOTE = S
 TOOLS = [
-    ("hub_acquire", "Lease a free Blender worker (boots one if needed). The user watches in the Blender Hub app; gui=true opens a Blender window instead. Returns worker + token (keep both). mode: exclusive (default) | shared. When done: hub_release.",
+    ("hub_acquire", "Lease a free Blender worker (boots one if needed). The user watches in the Blender Hub app; gui=true opens a Blender window instead. Returns worker + token. mode: exclusive (default) | shared.",
      {"mode": {"type": "string", "enum": ["exclusive", "shared"]},
       "label": {"type": "string", "description": "what you are doing (shown live)"},
       "blend": S, "ttl": {"type": "number"}, "gui": {"type": "boolean"}}, ["label"]),
-    ("hub_lease", "Join a specific worker; returns a token. mode exclusive (default) | shared (to work next to others).",
+    ("hub_lease", "Join a specific worker; returns a token. mode: exclusive (default) | shared (next to others).",
      {"worker": S, "mode": {"type": "string", "enum": ["exclusive", "shared"]},
-      "label": {"type": "string", "description": "what you are doing (shown live)"}, "ttl": {"type": "number"}}, ["worker", "label"]),
+      "label": S, "ttl": {"type": "number"}}, ["worker", "label"]),
     ("hub_renew", "Renew your lease (every command already renews it).", {"worker": S, "token": TOKEN}, ["worker", "token"]),
     ("hub_release", "Release your lease.", {"worker": S, "token": TOKEN}, ["worker", "token"]),
-    ("hub_list_workers", "Short status of every worker (leases, agents and what they do, busy, RAM). verbose=true for everything.",
+    ("hub_list_workers", "Status of every worker (leases, agents and what they do, busy, RAM); verbose=true: everything.",
      {"verbose": {"type": "boolean"}}, []),
     ("hub_start_worker", "Boot a worker with a name/.blend (hub_acquire does it for you).",
      {"name": S, "blend": S, "gui": {"type": "boolean"}}, ["name"]),
     ("hub_view", "Point the user's view (and hub_screenshot) at a collection/objects. Optional shading (VERTEX, MATERIAL).",
      {"worker": S, "token": TOKEN, "collection": S, "objects": {"type": "array", "items": S}, "shading": S}, ["worker", "token"]),
-    ("hub_screenshot", "One picture of the scene as the user sees it, longest side `size` px (default 1024). full=true: a whole Blender window; shading: solid/material/rendered/wireframe; image: Render Result, an image name or file. Prefer hub_turntable.",
+    ("hub_screenshot", "The scene as the user sees it, longest side `size` px (default 1024). full=true: a whole Blender window; shading: solid/material/rendered/wireframe; image: Render Result, an image name or file. Prefer hub_turntable.",
      {"worker": S, "token": TOKEN, "size": {"type": "integer"}, "full": {"type": "boolean"}, "shading": S, "image": S}, ["worker", "token"]),
     ("hub_stop_worker", "Stop a worker (refused while another session holds a lease).", {"name": S, "token": TOKEN}, ["name"]),
-    ("hub_restart_worker", "Boot a dead/closed worker again from its newest autosave (keeps its window mode unless gui is given).",
+    ("hub_restart_worker", "Boot a dead/closed worker from its newest autosave (same mode unless gui is given).",
      {"name": S, "gui": {"type": "boolean"}}, ["name"]),
-    ("hub_agent_key", "New agent_key for an agent your token is still using (the old key stops working). No such token: an exclusive lease reissues it.",
+    ("hub_agent_key", "New agent_key for an agent your token still uses (the old one stops working). No such token: an exclusive lease reissues it.",
      {"worker": S, "token": TOKEN, "agent": S}, ["worker", "token", "agent"]),
     ("hub_list_archives", "Work archived when a worker was recycled or its name reused.", {"name": S}, []),
-    ("hub_restore_archive", "Boot a new worker from an archive (newest autosave + keys); then hub_lease(mode=\"shared\", label=...) and pass your agent_key.",
+    ("hub_restore_archive", "Boot a new worker from an archive (newest autosave + keys); then hub_lease (shared) and pass your agent_key.",
      {"archive": S, "name": S, "gui": {"type": "boolean"}}, ["archive"]),
-    ("hub_kill_worker", "Kill a hung worker and boot it from autosave (only the sole lease holder, or when its job is past its own timeout + grace).",
+    ("hub_kill_worker", "Kill a hung worker and boot it from autosave (sole lease holder, or its job is past timeout + grace).",
      {"name": S, "token": TOKEN}, ["name"]),
-    ("hub_exec", "Run bpy Python as `agent`: `code`, or `script` (path to a saved .py; edit the file between runs instead of re-sending code) with optional `args` (dict, available as `args`). Objects created go to Agent_<agent> (link(ob) for bpy.data.objects.new); set `result` to return data; refresh() shows the work mid-script; modules from BLENDER_HUB_MODULES (e.g. K) are preloaded. timeout s (default 120). The first call that names a new agent returns agent_key: keep it.",
+    ("hub_exec", "Run bpy Python as `agent`: `code`, or `script` (path of a .py: edit the file instead of re-sending code) with optional `args` (dict). New objects go to Agent_<agent> (link(ob) for bpy.data.objects.new); set `result` to return data; refresh() shows the work mid-script; BLENDER_HUB_MODULES (e.g. K) are preloaded. timeout s (default 120). A new agent's first call returns agent_key: keep it.",
      {"worker": S, "token": TOKEN, "agent": S, "agent_key": KEY, "code": S, "script": S, "args": {"type": "object"},
       "timeout": {"type": "number"}, "note": NOTE},
      ["worker", "token", "agent"]),
-    ("hub_note", "Declare the task you are working on (shown live; call at start and when it changes). Returns agent_key on the first call for a new agent.",
+    ("hub_note", "Declare your task (shown live; at start and when it changes). Returns agent_key on a new agent's first call.",
      {"worker": S, "token": TOKEN, "agent": S, "agent_key": KEY, "task": S}, ["worker", "token", "agent", "task"]),
-    ("hub_measure", "Distance, intersection and penetration between objects a and b (world space). Move b by -delta_a_to_b to make it touch a (null if they penetrate).",
-     {"worker": S, "token": TOKEN, "a": S, "b": S, "tol": {"type": "number"}}, ["worker", "token", "a", "b"]),
-    ("hub_turntable", "Review sheet: N renders around collection/objects (low to high) as one image; views 12, size 256 px each. shading: solid (form, color), xray, wireframe, rendered (EEVEE) or cycles (materials, emissive, light; hub lights unless isolate=false). camera=scene: the scene camera; timeline: N frames or a list over the animation. An unchanged model answers unchanged without an image (force=true renders again, e.g. if that image left your context); frames=true lists the files.",
+    ("hub_measure", "Distance and penetration between objects a and b (world space). Move b by -delta_a_to_b to make it touch a (null if they penetrate). "
+     "Or moves=[...]: test a rig in motion without a script; answers only what breaks (parts through each other, ground, skin, weights). One test per item: "
+     "\"Arm x-30..60\" (degrees, world axes at rest), \"Arm z40, Elbow x90\", \"Slide mz.5\" (shift), \"Drill spin\" (turns during all the others), \"Walk\" (action); "
+     "[] repeats the last ones or plays every action. sheet=true: image of the worst.",
+     {"worker": S, "token": TOKEN, "a": S, "b": S, "tol": {"type": "number"},
+      "moves": {"type": "array", "items": S}, "sheet": {"type": "boolean"}}, ["worker", "token"]),
+    ("hub_turntable", "Review sheet: N renders around collection/objects (low to high) as one image; views 12, size 256 px each. shading: solid (form, color), xray, wireframe, rendered (EEVEE) or cycles (materials, emissive, light; hub lights unless isolate=false). camera=scene: the scene camera; timeline: N frames of the animation or a list. An unchanged model answers unchanged, no image (force=true renders again); frames=true lists the files.",
      {"worker": S, "token": TOKEN, "agent": S, "agent_key": KEY, "collection": S, "objects": {"type": "array", "items": S},
       "views": {"type": "integer"}, "size": {"type": "integer"}, "color": S,
       "shading": {"type": "string", "enum": ["solid", "xray", "wireframe", "rendered", "cycles"]}, "isolate": {"type": "boolean"},
@@ -1100,29 +1171,39 @@ def _round_floats(v, nd=4):
     return v
 
 
+def _working(hub, worker, out):
+    """An agent starts (or resumes) work: the desktop shortcut learns where this hub lives, and the app opens for a
+    worker without a window."""
+    with contextlib.suppress(Exception):
+        _tell_launcher()
+    with contextlib.suppress(Exception):
+        if not hub.workers().get(worker, {}).get("gui"):
+            open_app()
+    return out
+
+
 def _tool_call(hub, name, args):
     """Returns (data, png_image_or_None); raises on error."""
     if name == "hub_acquire":
         g = _gui_arg(args)
         out = hub.acquire(args.get("mode", "exclusive"), args.get("label"), args.get("blend"), args.get("ttl", 900), gui=g)
-        if not g:
-            open_app()
-        return out, None
+        return _working(hub, out["worker"], out), None
     if name == "hub_start_worker":
         g = _gui_arg(args)
         if g:
             hub.check_window_cap()
-        return hub.start_worker(args["name"], args.get("blend"), limit=MAX_WORKERS, check_ram=True, gui=g), None
+        return _working(hub, args["name"], hub.start_worker(args["name"], args.get("blend"), limit=MAX_WORKERS, check_ram=True, gui=g)), None
     if name == "hub_stop_worker":
         return hub.stop_worker(args["name"], args.get("token")), None
     if name == "hub_restart_worker":
         g = _gui_arg(args) if args.get("gui") is not None else None
-        return hub.restart_worker(args["name"], gui=g, default_gui=GUI_DEFAULT), None
+        return _working(hub, args["name"], hub.restart_worker(args["name"], gui=g, default_gui=GUI_DEFAULT)), None
     if name == "hub_list_archives":
         return hub.recycled(args.get("name")), None
     if name == "hub_restore_archive":
         g = _gui_arg(args) if args.get("gui") is not None else None
-        return hub.restore_archive(args["archive"], args.get("name"), gui=g, default_gui=GUI_DEFAULT), None
+        out = hub.restore_archive(args["archive"], args.get("name"), gui=g, default_gui=GUI_DEFAULT)
+        return _working(hub, next((n for n, w in hub.workers().items() if w.get("pid") == out.get("pid")), None), out), None
     if name == "hub_kill_worker":
         return hub.kill_worker(args["name"], args.get("token")), None
     if name == "hub_list_workers":
@@ -1153,7 +1234,12 @@ def _tool_call(hub, name, args):
             raise ValueError(f"unknown filters {bad}; use {sorted(allowed)}")
         args = {**{k: v for k, v in args.items() if k != "filters"}, **args["filters"]}
     worker = args.pop("worker")
-    r = hub.call(worker, _MAP[name], **args)
+    if name == "hub_measure" and args.get("moves") is not None:
+        r = hub.rig_test(worker, **{k: args[k] for k in ("token", "moves", "sheet") if k in args})
+    elif name == "hub_measure" and not (args.get("a") and args.get("b")):
+        raise ValueError("pass a and b, or moves")
+    else:
+        r = hub.call(worker, _MAP[name], **args)
     if not r.get("ok"):
         raise RuntimeError(r.get("error"))
     res = r["result"]
@@ -1179,7 +1265,7 @@ def _tool_call(hub, name, args):
         return data, None
     if name == "hub_scene" and isinstance(res, dict) and "text" in res:
         data["result"] = res["text"]
-    shot = (res.get("sheet") if name in ("hub_turntable", "hub_assets") else
+    shot = (res.get("sheet") if name in ("hub_turntable", "hub_assets", "hub_measure") else
             (res.get("path") if name == "hub_screenshot" else None)) if isinstance(res, dict) else None
     if shot and os.path.exists(shot):
         with open(shot, "rb") as f:
@@ -1218,7 +1304,7 @@ def serve_mcp():
                                        "Use one `agent` name; keep the agent_key from its first call (pass it only to resume after the lease expired). "
                                        "hub_note(task=) at start; note= (short line, shown live) on each hub_exec. "
                                        "Change only your Agent_<agent> collection; undo anything listed in `violations`; `notices` mean someone changed your objects. "
-                                       "Review with hub_turntable (one image), fit parts with hub_measure, read positions/sizes with hub_scene (text); use hub_screenshot sparingly (images cost tokens). "
+                                       "Review with hub_turntable (one image), fit parts and test rigs with hub_measure, read sizes with hub_scene (text); use hub_screenshot sparingly (images cost tokens). "
                                        "Done: hub_release (gui=true: ask the user before closing the window)."}
             elif method == "tools/list":
                 res = {"tools": [{"name": n, "description": d,
