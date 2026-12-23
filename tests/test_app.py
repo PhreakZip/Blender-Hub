@@ -1,10 +1,10 @@
 """Checks of windowless modeling: shared render worker, unsaved images, live model export, the app's server and the
 motion test of rigs (hub_measure moves=[...]).
 
-    python tests/test_app.py render | robust | safe | live | export | server | rig      (independent parts: they can run at the same time)
+    python tests/test_app.py render | robust | safe | live | export | server | rig | photo | images      (independent parts: they can run at the same time)
     python tests/test_app.py                             (all, one after the other)
 
-Own state folder and ports (temp folder, 9101-11573): never touches a real session. No browser needed.
+Own state folder and ports (temp folder, 9101-12053): never touches a real session. No browser needed.
 """
 import contextlib
 import http.client
@@ -21,9 +21,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -51,7 +51,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -682,11 +682,40 @@ def part_server(hub, H):
             raw = http_(port, "GET", f"/api/sheet/{jid}", tok)[1]
             time.sleep(0.5)
         check("then its latest screenshot", r["ok"] and raw == open(r["result"]["path"], "rb").read(), len(raw))
+        H.call("s1", "exec", token=t, agent="A", code="bpy.data.images.load(r'C:\\Users\\Some One\\Secret Project\\tex.png')")
+        H.call("s1", "exec", token=t, agent="A", code="open('//srv/Users/x/plan.txt')")
+        time.sleep(2.5)
+        raw = http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1]
+        dumps.append(raw)
+        err = [e.get("error") or "" for e in json.loads(raw)["jobs"][0]["history"][-2:]]
+        check("a failed command shows the file name, not the folder", "tex.png" in err[0] and "Secret" not in raw.decode() and "plan.txt" in err[1], err)
         secret = H.workers()["s1"]["secret"]
         blobz = b"".join(dumps)
         check("no secret, lease token, agent_key or folder in what the page receives",
               not any(x and x.encode() in blobz for x in (secret, t, key, STATE, STATE.replace("\\", "\\\\"), "Users")), [x for x in (secret, t, key) if x.encode() in blobz])
         check("a running job cannot be removed from the bench", http_(port, "POST", "/api/forget", tok, {"job": jid})[0] == 409)
+        # delivered, Blender still open: it can leave the bench, and comes back when somebody works there again
+        H.call("s1", "release", token=t)
+
+        def bench(want):
+            for _ in range(24):
+                d = json.loads(http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1])
+                if want(d["jobs"]):
+                    return True
+                time.sleep(0.5)
+            return False
+        ok = bench(lambda js: js and not js[0]["labels"]) and http_(port, "POST", "/api/forget", tok, {"job": jid})[0] == 200
+        gone = ok and bench(lambda js: not js)
+        time.sleep(2.5)
+        gone = gone and bench(lambda js: not js)
+        t = lease(H, "s1")
+        check("a delivered job can be removed while its Blender is open, and returns with the next lease", gone and bench(lambda js: js and js[0]["labels"]), (ok, gone))
+        # a window that is about to open keeps the server alive
+        http_(port, "POST", "/api/bye", tok, {})
+        a = json.loads(http_(port, "GET", "/api/ping", tok)[1])["client"]
+        http_(port, "GET", "/api/ping?open=1", tok)
+        b = json.loads(http_(port, "GET", "/api/ping", tok)[1])["client"]
+        check("a second start asks the server to stay", (a, b) == (False, True), (a, b))
         # not visible -> the worker stops being watched
         http_(port, "POST", "/api/state", tok, {"since": 0, "visible": False})
         # the Blender process goes away: the last model stays
@@ -708,6 +737,17 @@ def part_server(hub, H):
     finally:
         with contextlib.suppress(Exception):
             p.kill()
+    # the installer, started by a program
+    for n in ("a", "b"):
+        open(os.path.join(STATE, n + ".py"), "w").close()
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", f"powershell -NoProfile -ExecutionPolicy Bypass -File '{ROOT}/install.ps1' -Check -Module \"K={STATE}/a.py\",\"L={STATE}/b.py\""],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check("install.ps1 -File takes several modules", r.returncode == 0 and "not found" not in r.stdout, r.stdout[-400:])
+    cfg = os.path.join(STATE, "client.json")
+    open(cfg, "w").write("{}")
+    r = subprocess.run([sys.executable, os.path.join(ROOT, "install.py"), "--claude-desktop", "--no-app", "--config", cfg], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    check("without --yes and nobody to ask: a clear message, nothing written", r.returncode == 1 and "--yes" in r.stdout + r.stderr and "Traceback" not in r.stderr and open(cfg).read() == "{}", (r.stdout + r.stderr)[-400:])
+
 
 RIG = """
 import math
@@ -728,6 +768,15 @@ def rig(bones, roll=0.0, name="Rig"):
     bpy.ops.object.mode_set(mode="OBJECT"); return r
 def skin(r, *obs):
     for o in obs: m = o.modifiers.new("a", "ARMATURE"); m.object = r; o.parent = r
+def up(r, *names):
+    bpy.context.view_layer.objects.active = r; bpy.ops.object.mode_set(mode="EDIT")
+    for n in names: b = r.data.edit_bones[n]; b.tail = (b.head[0], b.head[1], b.head[2] + .3)
+    bpy.ops.object.mode_set(mode="OBJECT")
+def cyl(name, r, h, loc, g=None, rot=(0, 0, 0), n=16):
+    bpy.ops.mesh.primitive_cylinder_add(vertices=n, radius=r, depth=h, location=loc, rotation=rot); o = bpy.context.object; o.name = name
+    bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
+    if g: o.vertex_groups.new(name=g).add(range(len(o.data.vertices)), 1, "REPLACE")
+    return o
 def key(r, bone, poses):
     b = r.pose.bones[bone]; b.rotation_mode = "XYZ"; W = (r.matrix_world @ b.bone.matrix_local).to_3x3().normalized()
     for f, a in poses:
@@ -840,7 +889,7 @@ skin(r, box("fork1", (.6, .2, 1.2), (0, .4, 1.8), "Base"), box("fork2", (.6, .2,
     check("the same two bones meeting elsewhere still count", pairs(r) == ["Base>Arm"], r)
 
     drill = """
-r = rig([("Base", None, (0, 0, 0)), ("Drill", "Base", (0, 0, 1))])
+r = rig([("Base", None, (0, 0, 0)), ("Drill", "Base", (0, 0, 1))]); up(r, "Drill")
 skin(r, box("rod", (.2, .2, 3), (0, 0, 1.6), "Drill"), box("tooth", (.6, .1, .1), (.3, 0, 1), "Drill"), box("post", (.1, .1, 1), (-.5, 0, 1), "Base"), box("floor", (3, 3, .1), (0, 0, .05), "Base"))
 """
     r = go(["Drill spin"], drill)
@@ -854,7 +903,7 @@ skin(r, box("rod", (.2, .2, 3), (0, 0, 1.6), "Drill"), box("tooth", (.6, .1, .1)
 r = arm(); c = r.pose.bones["Arm"].constraints.new("LIMIT_ROTATION"); c.use_limit_x = c.use_limit_y = c.use_limit_z = True; c.owner_space = "LOCAL"
 """
     r = go(["Arm y0..40"], held)
-    check("a constraint that holds the bone is told, not blamed on the mesh", r.get("held") == ["Arm: Limit Rotation"] and "idle" not in r, r)
+    check("a constraint that holds the bone is told, not blamed on the mesh", r.get("held", [""])[0].startswith("Arm: Limit Rotation from Arm y") and "idle" not in r and "clear" not in r and not r["ok"], r)
     ik = """
 r = rig([("Base", None, (0, 0, 0)), ("Up", "Base", (0, 0, 2)), ("Low", "Up", (1, 0, 2.4)), ("Goal", "Base", (2, 0, 2))])
 bpy.ops.object.mode_set(mode="EDIT"); r.data.edit_bones["Up"].tail = (1, 0, 2.4); r.data.edit_bones["Low"].tail = (2, 0, 2); bpy.ops.object.mode_set(mode="OBJECT")
@@ -930,11 +979,111 @@ for o, q in ((box("arm", (2, .3, .3), (1.2, 0, 2)), p), (box("wall", (.2, 2, 1),
     r = go(["Arn x10"], "arm()")
     check("a wrong name gets the closest", "closest: Arm" in r.get("error", ""), r)
     r = go(["Arm"])
-    check("a bone without a channel gets an example", "Arm x-30..60" in r.get("error", ""), r)
+    check("a bone without a channel gets an example", "Arm x-30..60" in r.get("error", "") and "needs a channel" in r["error"], r)
     r = go(["Arm y10"], 'arm(); r2 = rig([("Arm", None, (5, 0, 0))], name="Rig2")')
     check("two rigs with that bone: ask which", "Rig/Arm" in r.get("error", "") or "Rig2/Arm" in r.get("error", ""), r)
     r = go(["Rig/Arm y0..60"])
     check("and take the answer", pairs(r) == ["Base>Arm"], r)
+
+    # neighbours in the skeleton: a hinge may give a little at its joint, nothing else
+    r = go(["Plate y0..30"], 'r = rig([("Base", None, (0, 0, 0)), ("Plate", "Base", (0, 0, 1.05))]); skin(r, box("base", (2, 2, 1), (0, 0, .5), "Base"), box("plate", (2, 2, .1), (0, 0, 1.05), "Plate"))')
+    check("a plate tilting into its base is no joint", pairs(r) == ["Base>Plate"] and not r["ok"], r)
+    lid = 'r = rig([("Box", None, (0, 0, 0)), ("Lid", "Box", (0, .5, 1))]); skin(r, box("box", (1.6, 1, 1), (0, 0, .5), "Box"), box("lid", (1.6, 1, .12), (0, 0, 1.06), "Lid"))'
+    r = go(["Lid x0..25"], lid)
+    end = float(r["clear"][0].split("..")[1].split(" ")[0]) if "clear" in r and ".." in r["clear"][0] and "not even" not in r["clear"][0] else 0
+    check("a lid turned the wrong way stops at once", pairs(r) == ["Box>Lid"] and end < 2.5, r)
+    r = go(["Lid x-100..0"])
+    check("and opens freely the right way", r["ok"], r)
+    r = go(["Door z0..90"], 'r = rig([("Frame", None, (0, 0, 0)), ("Door", "Frame", (.5, .05, 0))]); skin(r, box("jamb", (.2, .3, 2), (.6, 0, 1), "Frame"), box("leaf", (1, .1, 2), (0, 0, 1), "Door"))')
+    check("a door hinged on the wrong side is found", pairs(r) == ["Frame>Door"] or pairs(r) == ["Door>Frame"], r)
+    r = go(["Fore y-80..0"], """
+r = rig([("Root", None, (0, 0, 0)), ("Up", "Root", (0, 0, 2)), ("Fore", "Root", (1, 0, 2))])
+bpy.context.view_layer.objects.active = r; bpy.ops.object.mode_set(mode="EDIT"); r.data.edit_bones["Up"].tail = (1, 0, 2); bpy.ops.object.mode_set(mode="OBJECT")
+q = math.pi / 2
+skin(r, cyl("up", .2, 1, (.5, 0, 2), "Up", (0, q, 0)), cyl("drum", .22, .4, (1, 0, 2), "Fore", (q, 0, 0), 32), cyl("fore", .18, .9, (1.55, 0, 2), "Fore", (0, q, 0)))
+""")
+    check("an export rig with flat bones: a round elbow turning in place is fine", r["ok"], r)
+
+    # two limbs that blend into the same bone
+    r = go(["ThighL y-60..0"], """
+r = rig([("Hips", None, (0, 0, 2)), ("ThighL", "Hips", (0, .3, 2)), ("ThighR", "Hips", (.7, 0, 2))])
+obs = [box("L", (.3, .3, 1.6), (0, .3, 1.2)), box("R", (.3, 1.2, 1.6), (.7, 0, 1.2))]
+for o, n in zip(obs, ("ThighL", "ThighR")):
+    for g, w in ((n, .85), ("Hips", .15)): o.vertex_groups.new(name=g).add(range(8), w, "REPLACE")
+skin(r, *obs, box("hips", (.2, .2, .2), (.3, 0, 2.6), "Hips"))
+""")
+    check("two limbs that share a bone still hit each other", any("ThighL" in x and "ThighR" in x for x in pairs(r)), r)
+
+    # what was left in Edit Mode
+    r = go(["Arm y0..60"], 'r = arm(); bpy.context.view_layer.objects.active = r; bpy.ops.object.mode_set(mode="EDIT")')
+    check("a rig left in Edit Mode is tested all the same, and stays there", pairs(r) == ["Base>Arm"] and run(H, w, t, "result = bpy.data.objects['Rig'].mode") == "EDIT", r)
+    run(H, w, t, 'bpy.ops.object.mode_set(mode="OBJECT"); bpy.context.view_layer.objects.active = bpy.data.objects["arm"]; bpy.ops.object.mode_set(mode="EDIT")')
+    r = go(["Arm y0..60"])
+    check("so is a mesh", pairs(r) == ["Base>Arm"], r)
+    run(H, w, t, 'bpy.ops.object.mode_set(mode="OBJECT")')
+
+    # turning parts
+    fan = """
+r = rig([("Base", None, (0, 0, 0)), ("Fan", "Base", (0, 0, 2))]); a = math.radians(7.5)
+skin(r, box("blade", (3, .04, .12), (1.5, 0, 2), "Fan"), box("post", (.05, .05, 3), (2.3 * math.cos(a), 2.3 * math.sin(a), 1.5), "Base"))
+"""
+    r = go(["Fan spin(0,0,1)"], fan)
+    check("a thin blade does not slip past a thin post", pairs(r) in (["Base>Fan"], ["Fan>Base"]), r)
+    r = go(["Fan spin(0,0,1)"], fan.replace("2.3 *", "3.2 *"))
+    check("and is not blamed for a post it does not reach", r["ok"], r)
+    r = go(["Fan z0..1440"])
+    check("whole turns are not taken for no turn", "idle" not in r and r["ok"], r)
+    r = go(["Prop spin"], 'r = rig([("Base", None, (0, 0, 0)), ("Prop", "Base", (0, 0, 2))]); up(r, "Prop"); skin(r, cyl("hub", .1, .3, (0, 0, 2), "Prop"), box("b1", (1.3, .14, .03), (.7, 0, 2.1), "Prop"), box("b2", (1.3, .14, .03), (-.7, 0, 2.1), "Prop"))')
+    check("a two-blade propeller: the axis is asked for, not guessed", "spin(0,0,1)" in r.get("error", ""), r)
+    run(H, w, t, RIG + 'r = rig([("Base", None, (0, 0, 0)), ("W1", "Base", (0, 0, 1)), ("W2", "Base", (1.2, 0, 1))]); bpy.ops.mesh.primitive_uv_sphere_add(segments=160, ring_count=100, radius=.8, location=(.6, 0, 1.2)); b = bpy.context.object; '
+        'b.vertex_groups.new(name="Base").add(range(len(b.data.vertices)), .95, "REPLACE"); b.vertex_groups.new(name="W1").add(range(len(b.data.vertices)), .05, "REPLACE"); '
+        'skin(r, b, cyl("w1", .7, .2, (0, 0, 1), "W1", (math.pi / 2, 0, 0), 120), cyl("w2", .7, .2, (1.2, 0, 1), "W2", (math.pi / 2, 0, 0), 120))')
+    t0 = time.time()
+    r = go(["W1 spin(0,1,0)", "W2 spin(0,1,0)"], keep=False, max_s=4)
+    check("the time limit holds inside one pose", time.time() - t0 < 12 and ("cut" in r or "cross" in r), (time.time() - t0, r))
+
+    # what is not part of the rig, and what an animation hides
+    loose = 'r = arm(); bpy.data.objects.remove(bpy.data.objects["post"]); skin(r, box("root", (.3, .3, .3), (0, 0, 1), "Base")); box("wall", (.2, 2, 1), (1.5, 0, .5)); '
+    r = go(["Arm y0..60"], loose)
+    check("a wall that is not attached to the rig counts", pairs(r) == ["Arm>wall"], r)
+    r = go(["Arm y0..40"], loose + 's = box("sword", (1.4, .05, .1), (0, 0, 0)); s.location = (2.7, 0, 2); c = s.constraints.new("CHILD_OF"); c.target = r; c.subtarget = "Arm"; bpy.context.view_layer.update(); '
+           'c.inverse_matrix = (r.matrix_world @ r.pose.bones["Arm"].matrix).inverted(); bpy.data.objects["wall"].location = (1.1, 0, .4)')
+    check("so does a sword held by a constraint", any("Arm" in x for x in pairs(r)) and "wall" in str(r.get("cross")), r)
+    r = go(["Pop", "Arm y-20..0"], """
+r = arm(); r.select_set(True); bpy.context.view_layer.objects.active = r; bpy.ops.object.mode_set(mode="EDIT")
+b = r.data.edit_bones.new("Flash"); b.head = (2, 0, 2); b.tail = (2, 0, 2.3); b.parent = r.data.edit_bones["Arm"]; bpy.ops.object.mode_set(mode="OBJECT")
+skin(r, box("flash", (.4, .4, .4), (2.2, 0, 2), "Flash")); b = r.pose.bones["Flash"]
+for f, k in ((1, 0), (5, 1), (10, 0)): b.scale = (k, k, k); b.keyframe_insert("scale", frame=f)
+r.animation_data.action.name = "Pop"
+""")
+    check("a part scaled to nothing does not stop the test", r.get("clear") == ["Arm y-20..0 all"], r)
+
+    # through and through, ground, names, automatic weights
+    r = go(["Blade mx-2.6"], 'r = rig([("Base", None, (0, 0, 0)), ("Blade", "Base", (3, 0, 1))]); skin(r, box("solid", (1, 1, 2), (0, 0, 1), "Base"), box("blade", (3, .01, .2), (2.6, 0, 1), "Blade"))')
+    check("a blade through a solid, no corner inside", pairs(r) == ["Base>Blade"], r)
+    r = go(["Arm y0..20"], 'r = arm(); r.location.z = -2')
+    check("a model that does not stand on z=0 has no floor", "ground" not in r, r)
+    r = go(["Arm mz-3..0"], 'arm(); bpy.data.objects.remove(bpy.data.objects["post"]); skin(bpy.data.objects["Rig"], box("foot", (.3, .3, .3), (0, 0, .15), "Base"))')
+    check("the clear range ends at the floor", "ground" in r and r["clear"][0].startswith("Arm mz-1.9"), r)
+    names = """
+r = rig([("Base", None, (0, 0, 0))] + [(n, "Base", (0, 0, 2)) for n in ("Arm (upper left)", "Arm, left", "Arm  two", "Arm x2", "Arm.L.001")])
+skin(r, box("post", (.2, 2, 1), (1.5, 0, .5), "Base"), *[box(n, (1.8, .2, .2), (1.2, 0, 2), n) for n in ("Arm (upper left)", "Arm, left", "Arm  two", "Arm x2", "Arm.L.001")])
+"""
+    for i, m in enumerate(("Arm (upper left) y-20..0", "Arm, left y-20..0", "Arm  two y-20..0", "Arm x2 y-20..0", "Arm.L.001 y-20 .. +0", "Arm x2 Y-20..0\u00b0", "Arm, left y-20..0, Arm x2 z 10")):
+        r = go([m], names if i == 0 else None)
+        check(f"name and form: {m}".encode("ascii", "replace").decode(), "clear" in r, r)
+    r = go(["Arm x2 y10.."])
+    check("what cannot be read is quoted, with the right name", "'Arm x2': cannot read 'y10..'" in r.get("error", ""), r)
+    r = go(["Fore y-20..0"], """
+r = rig([("Up", None, (0, 0, 1)), ("Fore", "Up", (1, 0, 1))]); bpy.context.view_layer.objects.active = r; bpy.ops.object.mode_set(mode="EDIT")
+r.data.edit_bones["Up"].tail = (1, 0, 1); r.data.edit_bones["Fore"].tail = (2, 0, 1); bpy.ops.object.mode_set(mode="OBJECT")
+o = cyl("arm", .2, 2, (1, 0, 1), None, (0, math.pi / 2, 0)); bpy.context.view_layer.objects.active = o; bpy.ops.object.mode_set(mode="EDIT"); bpy.ops.mesh.select_all(action="SELECT"); bpy.ops.mesh.subdivide(number_cuts=3); bpy.ops.object.mode_set(mode="OBJECT")
+bpy.ops.object.select_all(action="DESELECT"); o.select_set(True); r.select_set(True); bpy.context.view_layer.objects.active = r; bpy.ops.object.parent_set(type="ARMATURE_AUTO")
+""")
+    check("Blender's automatic weights are fine", r["ok"], r)
+    r = go(["Arm y0..60"], "r = arm(); r.scale = (.01, .01, .01)")
+    at = r["cross"][0].split("rest ")[1].split(" ")[0].split(",") if "cross" in r else []
+    check("a tiny model gets enough decimals", len(at) == 3 and .0135 < float(at[0]) < .0165, r)
 
     # the picture, live progress and the tool itself
     r = go(["Arm y0..60"], "arm()", sheet=True)
@@ -980,6 +1129,186 @@ for o, q in ((box("arm", (2, .3, .3), (1.2, 0, 2)), p), (box("wall", (.2, 2, 1),
     stop.set()
     th.join(20)
     check("the app sees the model move during the test", len(seen) >= 3, len(seen))
+
+
+# ================================================================ photo
+PIXELS = """
+import numpy as np
+result = {}
+for k, p in args["files"].items():
+    i = bpy.data.images.load(p); w, h = i.size; a = np.empty(w * h * 4, np.float32); i.pixels.foreach_get(a); a = a.reshape(h, w, 4)[..., :3]; bpy.data.images.remove(i)
+    far = np.abs(a - a[0, 0]).sum(2) > .04; ys, xs = np.nonzero(far)
+    result[k] = [float(far.mean()), a[h // 2, w // 2].tolist(), ([float(xs.min() / w), float(xs.max() / w), float(ys.min() / h), float(ys.max() / h)] if len(xs) else None)]
+"""
+
+
+def photo_tools(H):
+    """-> token, look(files), new(code), pair(name): on the worker p1"""
+    H.start_worker("p1")
+    t = lease(H, "p1")
+
+    def look(files):
+        return run(H, "p1", t, PIXELS, args={"files": files})
+
+    def new(code, **kw):
+        run(H, "p1", t, "for o in list(bpy.data.objects): bpy.data.objects.remove(o)\nfor c in list(bpy.data.collections):\n    if not c.name.startswith('Agent_'): bpy.data.collections.remove(c)\n"
+            "for i in list(bpy.data.images): bpy.data.images.remove(i)\nbpy.context.scene.frame_set(1)")
+        return run(H, "p1", t, code, **kw)
+
+    def pair(name, **kw):
+        kw = dict(dict(token=t, agent="A", views=2, size=128, force=True), **kw)
+        a, b = H.call("p1", "turntable", **kw), H._call("p1", "turntable", **kw)
+        shared = "job" in H._call("p1", "render_begin", what="turntable", **kw).get("result", {})
+        ok = a["ok"] and b["ok"] and shared and same(a["result"]["sheet"], b["result"]["sheet"])
+        n = look({"a": a["result"]["frames"][0]})["a"] if a["ok"] else [0]
+        check(f"shared = local and not blank: {name}", ok and n[0] > .02, (a.get("error"), b.get("error"), shared, n))
+        return a
+    return t, look, new, pair
+
+
+def part_photo(hub, H):
+    """Pictures without a window of what is hidden, instanced or moving."""
+    t, look, new, pair = photo_tools(H)
+
+    hidden = """
+old = bpy.data.collections.new("Old"); bpy.context.scene.collection.children.link(old)
+bpy.ops.mesh.primitive_cube_add(location=(5, 3, 1)); t = bpy.context.object; t.name = "t"; t.rotation_euler.z = .4
+m = t.modifiers.new("a", "ARRAY"); m.count = 3
+for c in t.users_collection: c.objects.unlink(t)
+old.objects.link(t); bpy.ops.mesh.primitive_cube_add(size=1); bpy.context.object.name = "m"; bpy.context.view_layer.update()
+lc = bpy.context.view_layer.layer_collection.children["Old"]
+"""
+    for name, code, kw in (("excluded collection", "lc.exclude = True", {}), ("hide_viewport of the object", "t.hide_viewport = True", {}),
+                           ("hide_viewport of its collection", "old.hide_viewport = True", {}), ("the eye of its collection", "lc.hide_viewport = True", {}),
+                           ("hidden and moved", "lc.exclude = True; t.location.x = -7", {}), ("hidden, wireframe", "t.hide_viewport = True", {"shading": "wireframe"}),
+                           ("one of two hidden", "t.hide_viewport = True", {"objects": ["t", "m"]}),
+                           ("hidden, animated", "t.keyframe_insert('location', frame=1); t.location.z = 6; t.keyframe_insert('location', frame=20); lc.exclude = True", {"timeline": [1, 10, 20]})):
+        new(hidden + code)
+        pair(name, **dict({"objects": ["t"]}, **kw))
+        left = run(H, "p1", t, "o = bpy.data.objects['t']; lc = bpy.context.view_layer.layer_collection.children['Old']; result = [lc.exclude or lc.hide_viewport or lc.collection.hide_viewport or o.hide_viewport, len(bpy.data.objects)]")
+        check(f"... and hidden again afterwards ({name})", left == [True, 2], left)
+
+    # instances whose source is not in the view layer
+    new("""
+src = bpy.data.collections.new("Src"); bpy.context.scene.collection.children.link(src)
+me = bpy.data.meshes.new("ico"); bm = bmesh.new(); bmesh.ops.create_icosphere(bm, subdivisions=2, radius=.3); bm.to_mesh(me); bm.free(); src.objects.link(bpy.data.objects.new("ico", me))
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=4); g = bpy.context.object; g.name = "grid"
+ng = bpy.data.node_groups.new("scatter", "GeometryNodeTree"); ng.interface.new_socket("G", in_out="INPUT", socket_type="NodeSocketGeometry"); ng.interface.new_socket("G", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+i = ng.nodes.new("NodeGroupInput"); o = ng.nodes.new("NodeGroupOutput"); p = ng.nodes.new("GeometryNodeInstanceOnPoints"); c = ng.nodes.new("GeometryNodeCollectionInfo"); c.inputs[0].default_value = src
+ng.links.new(i.outputs[0], p.inputs["Points"]); ng.links.new(c.outputs[0], p.inputs["Instance"]); ng.links.new(p.outputs[0], o.inputs[0])
+g.modifiers.new("n", "NODES").node_group = ng; bpy.context.view_layer.layer_collection.children["Src"].exclude = True
+""")
+    for sh in ("solid", "wireframe", "rendered"):
+        pair(f"scatter of an excluded collection, {sh}", objects=["grid"], shading=sh)
+    shots = {sh: H.call("p1", "screenshot", token=t, size=256, shading=sh) for sh in ("solid", "wireframe", "rendered")}
+    n = look({k: r["result"]["path"] for k, r in shots.items()})
+    check("the same scatter in hub_screenshot", all(v[0] > .02 for v in n.values()) and not same(shots["solid"]["result"]["path"], shots["wireframe"]["result"]["path"]), n)
+
+    # the rendered screenshot is the visible scene
+    new("""
+def cube(name, s, loc, rgb):
+    bpy.ops.mesh.primitive_cube_add(size=s, location=loc); o = bpy.context.object; o.name = name; m = bpy.data.materials.new(name); m.use_nodes = True
+    m.node_tree.nodes["Principled BSDF"].inputs[0].default_value = (*rgb, 1); o.data.materials.append(m); return o
+cube("a", 1, (0, 0, 0), (0, 1, 0)); cube("cover", 3, (0, 0, 0), (1, 0, 0)).hide_set(True)
+""")
+    r = H.call("p1", "screenshot", token=t, size=256, shading="rendered")
+    n = look({"r": r["result"]["path"]})["r"]
+    check("a hidden object does not cover the rendered screenshot", n[1][1] > 1.5 * n[1][0], n)
+    new("""
+bpy.ops.mesh.primitive_cube_add(size=1); w = bpy.context.object; w.scale = (.1, 4, 4); bpy.ops.mesh.primitive_cube_add(size=1); c = bpy.context.object; c.scale = (3, 2, 2)
+b = w.modifiers.new("b", "BOOLEAN"); b.object = c; c.display_type = "WIRE"; c.name = "cutter"
+""")
+    files = {sh: H.call("p1", "screenshot", token=t, size=256, shading=sh)["result"]["path"] for sh in ("solid", "rendered")}
+    n = look(files)
+    check("nor does a wire cutter plug its hole", abs(n["solid"][0] - n["rendered"][0]) < .05, n)
+    check("and the scene keeps its state", run(H, "p1", t, "result = [o.hide_render for o in bpy.data.objects]") == [False, False])
+
+    # an animation: seen from the side where it shows, filling the picture
+    new("""
+bpy.ops.mesh.primitive_cube_add(size=1, location=(0, 0, 1)); b = bpy.context.object; b.name = "body"; b.scale = (2, 2, 2)
+bpy.ops.mesh.primitive_cube_add(size=1, location=(-1.3, -.5, 1)); a = bpy.context.object; a.name = "arm"; a.scale = (.3, .3, 1); m = bpy.data.materials.new("r"); m.diffuse_color = (1, 0, 0, 1); a.data.materials.append(m)
+for f, z in ((1, .5), (10, 2.4)): a.location.z = z; a.keyframe_insert("location", frame=f)
+""")
+    r = pair("animated arm on the far side", objects=["body", "arm"], timeline=[1, 5, 10])
+    n = run(H, "p1", t, """
+import numpy as np
+i = bpy.data.images.load(args["f"]); w, h = i.size; a = np.empty(w * h * 4, np.float32); i.pixels.foreach_get(a); a = a.reshape(h, w, 4); bpy.data.images.remove(i)
+result = float(((a[..., 0] > 2 * a[..., 1]) & (a[..., 0] > .2)).mean())
+""", args={"f": r["result"]["frames"][0]})
+    box = look({str(i): f for i, f in enumerate(r["result"]["frames"])})
+    side = [min(v[2][0] for v in box.values()), max(v[2][1] for v in box.values()), min(v[2][2] for v in box.values()), max(v[2][3] for v in box.values())]
+    check("the moving part is in front", n > .01, n)
+    check("the motion fills the picture and stays inside", min(side[0], side[2]) > .005 and max(side[1], side[3]) < .995 and max(side[1] - side[0], side[3] - side[2]) > .85, side)
+
+
+def part_images(hub, H):
+    """Images only in memory: written elsewhere, failed writes, hub_save, restart."""
+    t, look, new, pair = photo_tools(H)
+    code = """
+import os
+def cube(name, x, im):
+    bpy.ops.mesh.primitive_cube_add(location=(x, 0, 0)); o = bpy.context.object; o.name = name; m = bpy.data.materials.new(name); m.use_nodes = True
+    n = m.node_tree.nodes.new("ShaderNodeTexImage"); n.image = im; m.node_tree.links.new(n.outputs[0], m.node_tree.nodes["Principled BSDF"].inputs[0]); o.data.materials.append(m)
+def flat(name, rgb):
+    i = bpy.data.images.new(name, 32, 32); i.pixels.foreach_set([*rgb, 1] * 1024); i.update(); return i
+g = flat("baked", (0, 1, 0)); g.save(filepath=os.path.join(args["dir"], "bk.png")); cube("baked", 0, g); cube("red", 3, flat("red", (1, 0, 0)))
+result = [g.source, g.filepath, g.is_dirty]
+"""
+    st = new(code, args={"dir": STATE})
+    r = pair("image.save(filepath=...)", objects=["baked"], shading="rendered")
+    n = look({"a": r["result"]["frames"][0]})["a"]
+    check("a texture saved with save(filepath=) keeps its colour", n[1][1] > 1.5 * max(n[1][0], n[1][2]), (st, n))
+    path = os.path.join(STATE, "mine", "work.blend")
+    r = H.call("p1", "save", token=t, path=path)
+    check("hub_save keeps the images that are only in memory, and says so", r["ok"] and "2 unsaved" in r["result"].get("images", "") and os.path.exists(path + ".images.json")
+          and len(os.listdir(path + ".images")) == 2, r)
+    run(H, "p1", t, "for n in ('baked', 'red'): im = bpy.data.images[n]; im.pixels[0] = im.pixels[0]; im.pack()")
+    r = H.call("p1", "save", token=t, path=os.path.join(STATE, "mine", "packed.blend"))
+    check("nothing extra next to a file that has everything", r["ok"] and set(r["result"]) == {"path"} and len(os.listdir(os.path.join(STATE, "mine"))) == 4, (r, os.listdir(os.path.join(STATE, "mine"))))
+    H.start_worker("p2", blend=path)
+    t2 = lease(H, "p2")
+    PIX = "result = {n: [round(x, 2) for x in bpy.data.images[n].pixels[:3]] if len(bpy.data.images[n].pixels) else None for n in ('baked', 'red')}"
+    n = run(H, "p2", t2, PIX)
+    check("and a worker that opens it has them", n == {"baked": [0, 1, 0], "red": [1, 0, 0]}, n)
+
+    # one image cannot be written for a while
+    d = os.path.join(STATE, "autosave", "p2")
+    run(H, "p2", t2, """
+import numpy as np
+i = bpy.data.images.new("late", 32, 32); i.pixels.foreach_set([0, 0, 1, 1] * 1024); i.use_fake_user = True; i.update(); np._save = np.save; __main__ = __import__("__main__"); __main__.STATUS["save_wait"] = -28
+def bad(f, a, **k): raise OSError(28, "No space left on device")
+np.save = bad
+""")
+    idx = []
+    for _ in range(80):
+        idx = sorted(f for f in os.listdir(d) if f.endswith(".images.json")) if os.path.isdir(d) else []
+        if idx and json.load(open(os.path.join(d, idx[-1]), encoding="utf-8")).get("lost"):
+            break
+        time.sleep(.5)
+    j = json.load(open(os.path.join(d, idx[-1]), encoding="utf-8")) if idx else {}
+    check("an image that cannot be written is named; the others stay in the autosave", len(j.get("lost", [])) >= 1 and "late" in " ".join(j["lost"]), (idx, j))
+    run(H, "p2", t2, "import numpy as np; np.save = np._save")
+    ok = False
+    for _ in range(100):  # nothing else is changed: the hub must try again on its own
+        idx = sorted(f for f in os.listdir(d) if f.endswith(".images.json"))
+        j = json.load(open(os.path.join(d, idx[-1]), encoding="utf-8")) if idx else {}
+        ok = bool(j) and not j["lost"] and len(j["images"]) == 3
+        if ok:
+            break
+        time.sleep(.5)
+    check("and it is tried again without being asked", ok, (idx, j))
+    open(os.path.join(d, "images", "x.npy.tmp"), "w").close()
+    run(H, "p2", t2, "bpy.data.objects['red'].location.x = 5")
+    for _ in range(60):
+        if not os.path.exists(os.path.join(d, "images", "x.npy.tmp")):
+            break
+        time.sleep(.5)
+    check("a half-written image of a killed Blender is cleaned up", not os.path.exists(os.path.join(d, "images", "x.npy.tmp")))
+    subprocess.run(["taskkill", "/PID", str(H.workers()["p2"]["pid"]), "/F"], capture_output=True)
+    H.restart_worker("p2")
+    t2 = lease(H, "p2")
+    n = run(H, "p2", t2, PIX.replace("('baked', 'red')", "('baked', 'red', 'late')"))
+    check("after a crash every image is back", n == {"baked": [0, 1, 0], "red": [1, 0, 0], "late": [0, 0, 1]}, n)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,10 @@ Modeling without Blender's window, followed in one light app.
 - **Shared render worker:** background sheets and screenshots are rendered by one extra Blender from a temporary copy, pixel-identical, so memory grows once instead of once per job. It leaves after 3 min; if it dies, another one or the job's own Blender finishes the sheet.
 - **Rigs tested in motion without a script:** `hub_measure(moves=["Arm x-30..60", "Drill spin", "Walk"])` poses the model in Blender and answers only what breaks: parts through each other (with depth, pose and place), ground, neighbours that come apart, skin, weights, and the clear range of every move. `sheet=true` adds one small image. The scene comes back exactly as it was, and the user sees the poses live in the app.
 - `hub_screenshot` and `hub_view` work without a window.
+- `hub_turntable(timeline=N)` looks from the side where the motion shows and fills the picture (same tokens).
+- Fixed in sheets: hidden targets, Geometry Nodes instances of a hidden collection (also in wireframe).
+- `hub_save` keeps images that exist only in memory next to the file and says so.
+- `install.ps1 -Module "K=a.py","L=b.py"` works when started with `-File`.
 - Background Blender no longer crashes on sculpt operators that need the undo stack (`sculpt.mesh_filter`, `sculpt.symmetrize`).
 - Autosaves ~5 s after a change in the background too (20 kept), and they now include **images painted or generated in memory**, which a `.blend` alone does not store (each version is stored once). An autosave that fails is reported to the agent.
 - Background workers exit after 2 h idle (was 30 min).

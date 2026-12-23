@@ -71,7 +71,8 @@ if ($Background)    { $a += "--background" }
 if ($Windows)       { $a += "--windows" }
 if ($App)           { $a += "--app" }
 if ($NoApp)         { $a += "--no-app" }
-foreach ($m in $Module) { $a += @("--module", $m) }
+# with -File, "K=a.py","L=b.py" arrives as one text
+foreach ($m in $Module) { foreach ($x in ($m -split ',(?=[A-Za-z_][A-Za-z0-9_]*=)')) { if ($x) { $a += @("--module", $x) } } }
 if ($Blender)       { $a += @("--blender", $Blender) }
 if ($Config)        { $a += @("--config", $Config) }
 $a += @("--name", $Name)

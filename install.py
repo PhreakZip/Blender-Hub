@@ -150,7 +150,10 @@ def confirm(msg, yes):
         return True
     if not sys.stdin or not sys.stdin.isatty():
         fail(f"{msg} -> needs confirmation; re-run with --yes to write without asking.")
-    return input(f"{msg} [y/N] ").strip().lower() in ("y", "yes")
+    try:
+        return input(f"{msg} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:  # started by a program: the empty input of Windows (NUL) says it is a terminal
+        fail(f"{msg} -> needs confirmation; re-run with --yes to write without asking.")
 
 
 def keep_env(old, entry, args):

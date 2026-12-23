@@ -641,6 +641,16 @@ def _scene_bounds(obs):
     return (mathutils.Vector([min(v[i] for v in pts) for i in range(3)]), mathutils.Vector([max(v[i] for v in pts) for i in range(3)]))
 
 
+def _instanced(names):
+    """Objects that the named ones instance (Geometry Nodes, collections, particles): hiding them hides the instances."""
+    out = set()
+    with contextlib.suppress(Exception):
+        for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+            if inst.is_instance and inst.parent and inst.parent.original.name in names:
+                out.add(inst.object.original.name)
+    return out
+
+
 def _set_workbench(render):
     """bl_rna lists only some engines (in 5.3, only EEVEE): try it and parse the error."""
     try:
@@ -1059,6 +1069,10 @@ def _photo_prepare(req):
     also = [o for o in shown if o.type in DRAWN_TYPES or o.type == "EMPTY" and o.instance_type != "NONE"]
     if not obs and not also:
         raise ValueError("nothing visible in the scene yet")
+    names = {o.name for o in shown}
+    source = _instanced(names)
+    hide = [o.name for o in bpy.context.scene.objects if o.name not in names and o.name not in source and not o.hide_render
+            and (o.type in MESH_TYPES | DRAWN_TYPES | {"LIGHT"} or o.instance_type != "NONE") and not (o.type == "LIGHT" and o.visible_get())]
     lo, hi = _scene_bounds(obs)
     if VIEW.get("center") and any(n in bpy.data.objects for n in VIEW.get("names", ())):
         center, radius = list(VIEW["center"]), VIEW["radius"]
@@ -1069,6 +1083,7 @@ def _photo_prepare(req):
             "timeline": None, "scene_cam": False, "warning": None, "key": None, "fp": None,
             "req": {"_agent": "view", "sheet": False, "isolate": want != "rendered",
                     "color": VIEW.get("color") or "MATERIAL", "tag": f"screen{int(time.time() * 1000)}", "also": [o.name for o in also],
+                    "hide": hide,
                     "fixed_view": {"lo": list(lo), "hi": list(hi), "center": center, "radius": radius, "az": -60.0, "el": 20.0,
                                    "w": size, "h": max(16, round(size * 9 / 16))}}}
 
@@ -1639,7 +1654,9 @@ def cmd_render_begin(req):
     STATUS["saving"] = True
     try:
         bpy.ops.wm.save_as_mainfile(filepath=blend, copy=True, compress=False, relative_remap=True)
-        images = _save_images(blend, os.path.join(ARGS["state"], "autosave", ARGS["name"], "images"))
+        images, lost = _save_images(blend, os.path.join(ARGS["state"], "autosave", ARGS["name"], "images"))
+        if lost:
+            raise RuntimeError("; ".join(lost[:4]))
     except Exception as e:
         shutil.rmtree(folder, ignore_errors=True)
         return {"local": f"could not write the copy: {e}"}
@@ -1811,11 +1828,12 @@ def _memory_images():
         if not im.users or im.type in ("RENDER_RESULT", "COMPOSITING") or im.source not in ("GENERATED", "FILE"):
             continue
         if not im.is_dirty:
-            if im.source != "FILE" or not im.filepath or im.packed_file is not None or not im.has_data:
+            if im.source != "FILE" or im.packed_file is not None or not im.has_data:
                 continue
-            st = _img_stamp(im)
-            if st[1] is not None and files[st[0]] == 1 and IMG_SEEN.get(im.name_full, st) == st:
-                continue
+            if im.filepath:  # without one: written with image.save(filepath=...), which does not remember the file
+                st = _img_stamp(im)
+                if st[1] is not None and files[st[0]] == 1 and IMG_SEEN.get(im.name_full, st) == st:
+                    continue
         if im.size[0] > 0 and im.size[1] > 0:
             out.append(im)
     return out
@@ -1825,16 +1843,18 @@ def _images_index(blend):
     return blend + ".images.json"
 
 
-def _save_images(blend, store=None):
+def _save_images(blend, store=None, sub="images"):
     """Writes the pixels only this process has, exactly as they are in memory. Each version is stored once, named by its
     content, in <folder>/images; <file>.images.json says which ones the .blend needs. Call it BEFORE saving the
-    .blend: a .blend on disk then always has its images. Returns the file names used."""
+    .blend: a .blend on disk then always has its images. -> (file names used, images that could not be written)"""
     imgs = _memory_images() if np is not None else []
     if not imgs:
-        return set()
-    folder = store or os.path.join(os.path.dirname(blend), "images")
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(_images_index(blend))  # of an older version of the same file
+        return set(), []
+    folder = store or os.path.join(os.path.dirname(blend), sub)
     os.makedirs(folder, exist_ok=True)
-    index = []
+    index, lost = [], []
     for im in imgs:
         w, h = im.size
         px = np.empty(w * h * im.channels, dtype=np.float32)
@@ -1848,16 +1868,17 @@ def _save_images(blend, store=None):
                 with open(path + ".tmp", "wb") as f:
                     np.save(f, px)
                 os.replace(path + ".tmp", path)
-            except BaseException:
+            except Exception as e:  # the others are still worth keeping
                 with contextlib.suppress(OSError):
                     os.remove(path + ".tmp")
-                raise
+                lost.append(f"{im.name} ({e})")
+                continue
         index.append({"name": im.name, "lib": im.library.filepath if im.library else None, "w": w, "h": h,
                       "float": bool(im.is_float), "channels": im.channels, "file": name})
     with open(_images_index(blend) + ".tmp", "w", encoding="utf-8") as f:
-        json.dump({"store": os.path.abspath(store) if store else "images", "images": index}, f)
+        json.dump({"store": os.path.abspath(store) if store else sub, "images": index, "lost": lost}, f)
     os.replace(_images_index(blend) + ".tmp", _images_index(blend))
-    return {e["file"] for e in index}
+    return {e["file"] for e in index}, lost
 
 
 def _load_images(blend):
@@ -1870,7 +1891,7 @@ def _load_images(blend):
     except (OSError, ValueError) as e:
         return [f"painted images not restored: {e}"]
     folder = os.path.join(os.path.dirname(blend), data["store"])  # an absolute store wins
-    lost = []
+    lost = [f"image {x} was not saved" for x in data.get("lost") or []]
     for e in data["images"]:
         try:
             im = next((i for i in bpy.data.images if i.name == e["name"]
@@ -1916,10 +1937,36 @@ def _timeline_frames(v):
     return fr
 
 
-def _wire_copies(obs, tag, size, rig, scene_cam=False):
+def _wire_instances(names, most=300_000):
+    """World-space meshes of everything the named objects instance -> [(bmesh, materials, colour)]"""
+    out, faces = [], 0
+    for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+        if not inst.is_instance or not inst.show_self or not inst.parent or inst.parent.original.name not in names:
+            continue
+        ob = inst.object
+        if ob.type not in MESH_TYPES or ob.display_type in ("WIRE", "BOUNDS"):
+            continue
+        with contextlib.suppress(RuntimeError):
+            me = ob.to_mesh()
+            faces += len(me.polygons)
+            if faces > most:
+                ob.to_mesh_clear()
+                break
+            bm = bmesh.new()
+            bm.from_mesh(me)
+            bm.transform(inst.matrix_world)
+            out.append((bm, [m.original if m else None for m in me.materials], tuple(ob.color)))
+            ob.to_mesh_clear()
+    return out
+
+
+def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=()):
     """World-space copies of the evaluated meshes with a Wireframe modifier about 1.5 px thick at this tile size."""
     dg = bpy.context.evaluated_depsgraph_get()
     lo, hi = _bbox(obs)
+    if not obs:
+        pts = [v.co for bm, _, _ in instances for v in bm.verts]
+        lo, hi = [mathutils.Vector([f(v[i] for v in pts) for i in range(3)]) if pts else mathutils.Vector((0, 0, 0)) for f in (min, max)]
     thick = max((hi - lo).length, 1e-3) * 1.08 * 1.5 / size  # orbit: the target fills the tile
     cam = bpy.context.scene.camera if scene_cam else None
     if cam is not None:  # the user's camera decides how big the model looks
@@ -1932,14 +1979,23 @@ def _wire_copies(obs, tag, size, rig, scene_cam=False):
         thick = 1.5 * world_px
     out = []
     sc = bpy.context.scene
-    for i, o in enumerate(obs):
-        me = bpy.data.meshes.new_from_object(o.evaluated_get(dg))
-        rig.append(("mesh", me))
-        me.transform(o.matrix_world)  # world space: the thickness is in metres whatever the object scale
+    for i, o in enumerate(list(obs) + list(instances)):
+        if isinstance(o, tuple):
+            bm, mats, color = o
+            me = bpy.data.meshes.new(f"hub_wire_{tag}")
+            rig.append(("mesh", me))
+            bm.to_mesh(me)
+            bm.free()
+            for m in mats:
+                me.materials.append(m)
+        else:
+            me, color = bpy.data.meshes.new_from_object(o.evaluated_get(dg)), o.color
+            rig.append(("mesh", me))
+            me.transform(o.matrix_world)  # world space: the thickness is in metres whatever the object scale
         wo = bpy.data.objects.new(f"hub_wire_{tag}_{i}", me)
         rig.append(("object", wo))
-        wo.color = o.color
-        for j, slot in enumerate(o.material_slots):  # object-linked materials too
+        wo.color = color
+        for j, slot in enumerate(() if isinstance(o, tuple) else o.material_slots):  # object-linked materials too
             if j < len(wo.material_slots) and slot.link == "OBJECT":
                 wo.material_slots[j].link = "OBJECT"
                 wo.material_slots[j].material = slot.material
@@ -2076,6 +2132,61 @@ def _join_tiles(files, cols, tile_w, tile_h, path):
     return path
 
 
+def _points(obs, most=20_000):
+    """World positions of the evaluated vertices of each object (every k-th of a dense one)."""
+    dg, out = bpy.context.evaluated_depsgraph_get(), []
+    for o in obs:
+        ev = o.evaluated_get(dg)
+        try:
+            me = ev.to_mesh()
+            co = np.empty(len(me.vertices) * 3, np.float32)
+            me.vertices.foreach_get("co", co)
+            ev.to_mesh_clear()
+        except RuntimeError:
+            co = np.empty(0, np.float32)
+        co = co.reshape(-1, 3)[:: max(1, len(co) // 3 // most)]
+        out.append(np.c_[co, np.ones(len(co))] @ np.array(o.matrix_world, np.float64).T[:, :3])
+    return out
+
+
+def _motion_view(track, center, dist, angle):
+    """Three-quarter view of an animation: of 8 sides, the one where what moves moves across the picture and is not
+    behind the model; and as close as everything stays in the picture. -> azimuth, point looked at, distance"""
+    every = np.concatenate([p for f in track for p in f]) if track else np.zeros((0, 3))
+    if not len(every) or not np.isfinite(every).all():
+        return 30.0, center, dist
+    same = [k for k in range(len(track[0])) if len({len(f[k]) for f in track}) == 1 and len(track[0][k])]
+    pos = np.stack([np.concatenate([f[k] for k in same]) for f in track]) if same else np.zeros((1, 0, 3))
+    d = pos - pos.mean(0) if same else pos
+    C = np.einsum("fvi,fvj->ij", d, d)
+    how = (d ** 2).sum((0, 2))
+    mid = (every.min(0) + every.max(0)) / 2
+    size = max(float(np.linalg.norm(every.max(0) - every.min(0))) / 2, 1e-9)
+
+    def toward(az):
+        a, e = math.radians(az), math.radians(20)
+        return np.array([math.cos(e) * math.cos(a), math.cos(e) * math.sin(a), math.sin(e)])
+    best = 30.0
+    if np.trace(C) > 1e-10 * size ** 2 * max(d.shape[1], 1):
+        near = (how[:, None] * (pos.mean(0) - mid)).sum(0) / how.sum() / size
+        best = max((30 + 45 * k for k in range(8)),
+                   key=lambda az: 1 - toward(az) @ C @ toward(az) / np.trace(C) + 0.6 * (near @ toward(az)) + 0.05 * (az == 30))
+    v = toward(best)
+    right = np.cross([0, 0, 1.0], v)
+    right /= np.linalg.norm(right)
+    up = np.cross(v, right)
+    x, y, z = every @ right, every @ up, every @ v
+    t = math.tan(angle / 2)
+    cx, cy, cz = [(a.min() + a.max()) / 2 for a in (x, y, z)]
+    for _ in range(4):  # perspective: re-center on what is really in the picture
+        far = float(np.max(z - cz + np.maximum(np.abs(x - cx), np.abs(y - cy)) / t))
+        w = np.maximum(far - (z - cz), 1e-9)
+        cx += float(((x - cx) / w).min() + ((x - cx) / w).max()) / 2 * far
+        cy += float(((y - cy) / w).min() + ((y - cy) / w).max()) / 2 * far
+    far = float(np.max(z - cz + np.maximum(np.abs(x - cx), np.abs(y - cy)) / t))
+    return best, mathutils.Vector((right * cx + up * cy + v * cz).tolist()), max(far, 1e-3) * 1.08
+
+
 def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_cam=False):
     out_dir = req.get("out_dir") or os.path.join(ARGS["state"], "renders", ARGS["name"])
     os.makedirs(out_dir, exist_ok=True)
@@ -2135,8 +2246,15 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             with contextlib.suppress(Exception):
                 setattr(obj, attr, v)
         also = [o for o in (bpy.data.objects.get(n_) for n_ in req.get("also") or ()) if o is not None]
+        for o in (bpy.data.objects.get(n_) for n_ in req.get("hide") or ()):
+            if o is not None and not o.hide_render:
+                saved.append((o, "hide_render", False))
+                o.hide_render = True
+        source = set()
         if isolate:
             keep = {o.name for o in obs} | {o.name for o in also}
+            source = _instanced(keep)
+            keep |= source
             todo = [o.instance_collection for o in also if o.instance_collection]
             while todo:  # hiding the source of an instance would hide the instance
                 inside = [o for o in todo.pop().all_objects if o.name not in keep]
@@ -2146,14 +2264,17 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 if o.name not in keep and not o.hide_render:
                     saved.append((o, "hide_render", False))
                     o.hide_render = True
+        def show(x, *attrs):
+            for a_ in attrs:
+                if getattr(x, a_):
+                    saved.append((x, a_, True))
+                    setattr(x, a_, False)
+                    shown.append(x)
+        shown = []
         for o in obs + also:  # hidden target (object, collection or view layer exclusion): show it during the turntable
-            if o.hide_render:
-                saved.append((o, "hide_render", True))
-                o.hide_render = False
+            show(o, "hide_render", "hide_viewport")  # hide_viewport: such an object has no evaluated size or place
             for c in o.users_collection:
-                if c.hide_render:
-                    saved.append((c, "hide_render", True))
-                    c.hide_render = False
+                show(c, "hide_render", "hide_viewport")
 
         def walk(lc):
             yield lc
@@ -2164,6 +2285,13 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             if lc.exclude and any(o.name in names for o in lc.collection.all_objects):
                 saved.append((lc, "exclude", True))
                 lc.exclude = False
+                shown.append(lc)
+        for lc in walk(bpy.context.view_layer.layer_collection):
+            if (lc.hide_viewport or lc.collection.hide_viewport) and any(o.name in names for o in lc.collection.all_objects):
+                show(lc, "hide_viewport")
+                show(lc.collection, "hide_viewport")
+        if shown:
+            bpy.context.view_layer.update()
         if scene_cam:
             cam = None  # the user's camera, untouched
         else:
@@ -2225,11 +2353,12 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 shd.show_xray = True
                 shd.xray_alpha = 0.35
             if shading == "wireframe":  # Workbench ignores display_type WIRE: wire copies of the evaluated meshes
-                for o in obs:
+                inst = _wire_instances({o.name for o in obs + also})
+                for o in obs + [o for o in also if o.type == "EMPTY"] + [bpy.data.objects[n_] for n_ in source if n_ in bpy.data.objects]:
                     if not o.hide_render:
                         saved.append((o, "hide_render", False))
                         o.hide_render = True
-                wires = _wire_copies(obs, tag, size, rig, scene_cam)
+                wires = _wire_copies(obs, tag, size, rig, scene_cam, inst)
         r.resolution_x, r.resolution_y = tile_w, tile_h
         r.resolution_percentage = 100
         r.image_settings.file_format = "PNG"
@@ -2247,9 +2376,11 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
         if cam is not None:
             sc.camera = cam
             if timeline:  # frame the whole motion, not only the current pose
-                lo, hi = None, None
+                lo, hi, track = None, None, []
                 for f in timeline:
                     sc.frame_set(f)
+                    if np is not None:
+                        track.append(_points(obs))
                     a_, b_ = _bbox(obs)
                     lo = a_ if lo is None else mathutils.Vector(map(min, lo, a_))
                     hi = b_ if hi is None else mathutils.Vector(map(max, hi, b_))
@@ -2259,6 +2390,9 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             radius = max((hi - lo).length / 2, 1e-3)
             cam_data.lens_unit = "FOV"
             dist = radius / math.sin(cam_data.angle / 2) * 1.08
+            tl_az = 30.0
+            if timeline and np is not None:
+                tl_az, center, dist = _motion_view(track, center, dist, cam_data.angle)
             if fixed:
                 lo_all, hi_all = lo, hi
                 center, radius = mathutils.Vector(fixed["center"]), fixed["radius"]
@@ -2278,12 +2412,12 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 sc.frame_set(timeline[i])
                 if shading == "wireframe":  # the copies are meshes of one pose: rebuild them for this frame
                     _drop_wires(wires, rig)
-                    wires = _wire_copies(obs, tag, size, rig, scene_cam)
+                    wires = _wire_copies(obs, tag, size, rig, scene_cam, _wire_instances({o.name for o in obs + also}))
             if cam is not None:
                 if fixed:
                     az, el = math.radians(fixed["az"]), math.radians(fixed["el"])
-                elif timeline:  # one fixed three-quarter view for the whole strip
-                    az, el = math.radians(30), math.radians(20)
+                elif timeline:  # one fixed three-quarter view for the whole strip, on the side where the motion shows
+                    az, el = math.radians(tl_az), math.radians(20)
                 else:
                     az = math.radians(i * 360.0 / n + 30)
                     el = math.radians(el_lo + (el_hi - el_lo) * (i / max(n - 1, 1)))
@@ -3070,8 +3204,22 @@ def cmd_save(req):
     if not copy and not exclusive:
         raise PermissionError("save without copy changes everyone's file: requires an exclusive lease")
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    sub = os.path.basename(path) + ".images"
+    try:
+        used, lost = _save_images(path, sub=sub)
+    except Exception as e:
+        used, lost = set(), [str(e)]
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=copy)
-    return {"path": path}
+    out = {"path": path}
+    for f in glob.glob(os.path.join(glob.escape(os.path.join(os.path.dirname(path), sub)), "*.npy")):
+        if used and os.path.basename(f) not in used:
+            with contextlib.suppress(OSError):
+                os.remove(f)
+    if used:
+        out["images"] = f"{len(used)} unsaved image(s) kept in {sub} for the hub; to have them inside the .blend: im.pixels[0] = im.pixels[0]; im.pack()"
+    if lost:
+        out["warning"] = "images not saved: " + "; ".join(lost[:4])
+    return out
 
 
 def cmd_quit(req):
@@ -3286,11 +3434,18 @@ def _autosave(force=False):
     try:
         os.makedirs(d, exist_ok=True)
         try:
-            _save_images(path)  # first: see its docstring
+            lost = _save_images(path)[1]  # first: see its docstring
         except Exception as e:
-            error = f"painted images are not in the autosave ({type(e).__name__}: {e})"
+            lost = [f"{type(e).__name__}: {e}"]
+        if lost:
+            error = "painted images are not in the autosave: " + "; ".join(lost[:4])
         bpy.ops.wm.save_as_mainfile(filepath=path, copy=True)
-        STATUS.update(dirty=False, autosave_path=path)
+        old = STATUS.get("partial_save")
+        if old and old != path:  # tried again: do not push the complete autosaves out
+            for f in (old, _images_index(old)):
+                with contextlib.suppress(OSError):
+                    os.remove(f)
+        STATUS.update(dirty=bool(lost), autosave_path=path, partial_save=path if lost else None)
     except Exception as e:
         error = f"autosave failed ({type(e).__name__}: {str(e).strip()[:200]})"
         for f in (path, path + "@", _images_index(path)):
@@ -3327,6 +3482,9 @@ def _rotate(d):
                 used |= {e["file"] for e in json.load(fh)["images"]}
         except (OSError, ValueError, KeyError):
             return  # cannot tell what it needs: delete no image
+    for f in glob.glob(os.path.join(d, "images", "*.npy.tmp")):  # a Blender that was killed while writing
+        with contextlib.suppress(OSError):
+            os.remove(f)
     for f in glob.glob(os.path.join(d, "images", "*.npy")):
         if os.path.basename(f) not in used:
             with contextlib.suppress(OSError):

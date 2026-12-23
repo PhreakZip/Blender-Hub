@@ -123,8 +123,16 @@ def _blob_path(bid):
     return os.path.join(CACHE, "blobs", bid[2:4], bid)
 
 
+FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:|(?<![:/\w])//|\\\\)[\\/]*(?:[^'"<>|*?:\r\n\\/]+[\\/]+)+""")
+
+
+def _no_folders(text):
+    """Error messages quote files: only the file name goes to the page."""
+    return FOLDER_RE.sub("", text) if isinstance(text, str) else text
+
+
 def _public(name, st):
-    """What the page may see of a worker. Everything else (secrets, tokens, paths, keys) stays here."""
+    """What the page may see of a worker. Everything else (secrets, tokens, folders, keys) stays here."""
     info = st.get("agents_info") or {}
     last = st.get("agent_last") or {}
     names = sorted(set(st.get("agents") or []) | set(info), key=lambda a: -(last.get(a) or 0))
@@ -139,7 +147,8 @@ def _public(name, st):
             "rendering": st.get("rendering") or 0, "objects": st.get("objects"),
             "ram": int(round((st.get("rss_mb") or 0) / 20.0) * 20), "ended": st.get("ended"),
             "last_at": round(max([*last.values(), 0]) or st.get("last_activity") or 0, 1),
-            "history": (st.get("history") or [])[-60:], "view": st.get("view") or {}, "live_error": st.get("live_error"),
+            "history": [{k: _no_folders(v) for k, v in e.items()} for e in (st.get("history") or [])[-60:]],
+            "view": st.get("view") or {}, "live_error": _no_folders(st.get("live_error")),
             "live": st.get("live") or {}, "live_paused": bool(st.get("live_paused")), "old": "history" not in st}
 
 
@@ -160,6 +169,8 @@ class Bench:
         self.visible_until = 0.0
         self.had_client = False
         self.bye_at = 0.0
+        self.stopping = False
+        self.hidden = dict(_load(PREFS, {}).get("hidden") or {})  # jid -> last_at: finished, removed from the bench, Blender still open
         self._restore()
 
     # ---- finished jobs on disk
@@ -276,6 +287,8 @@ class Bench:
                 if state == "closed" and j["state"] != "closed":
                     j["end"] = time.time()
                 j["pub"], j["state"], changed = pub, state, True
+                if state == "on" and jid in self.hidden and not self._is_hidden(jid, j):
+                    self.hide(jid, None)  # somebody works there again
         for jid, j in list(self.jobs.items()):
             if jid not in alive and j["state"] != "closed":  # the Blender process is gone
                 j["state"], j["end"], changed = "closed", time.time(), True
@@ -283,7 +296,11 @@ class Bench:
                 link = self.links.pop(jid, None)
                 if link:
                     link.close()
-                self._save(jid)
+                if self._is_hidden(jid, j):
+                    self.jobs.pop(jid)
+                    self.hide(jid, None)
+                else:
+                    self._save(jid)
         if changed:
             self.bump()
 
@@ -365,10 +382,22 @@ class Bench:
             if link:
                 link.close()
 
+    def _is_hidden(self, jid, j):
+        p = j["pub"] or {}
+        return jid in self.hidden and not p.get("labels") and not p.get("busy") and (p.get("last_at") or 0) <= self.hidden[jid]
+
+    def hide(self, jid, last_at):
+        if last_at is None:
+            self.hidden.pop(jid, None)
+        else:
+            self.hidden[jid] = last_at
+        with contextlib.suppress(OSError):
+            _store(PREFS, dict(_load(PREFS, {}), hidden=dict(list(self.hidden.items())[-100:])))
+
     def view(self):
         out = []
-        for jid, j in self.jobs.items():
-            if not j["pub"]:
+        for jid, j in list(self.jobs.items()):
+            if not j["pub"] or self._is_hidden(jid, j):
                 continue
             out.append(dict(j["pub"], id=jid, state=j["state"], mseq=j["mseq"], born=j.get("born"), end=j.get("end"),
                             sheet=(j["sheet"] or {}).get("at")))
@@ -386,6 +415,7 @@ class Bench:
                 with contextlib.suppress(Exception):
                     self._prune()
             if self.had_client and now - self.client_at > 40 or not self.had_client and now - t0 > 120:
+                self.stopping = True
                 stop()
                 return
             if now < self.visible_until:
@@ -448,6 +478,10 @@ class Handler(BaseHTTPRequestHandler):
         parts = path.split("/")[2:]
         b = self.bench
         if parts == ["ping"]:
+            if self.path.endswith("?open=1"):  # a window is about to open on this server: stay
+                if b.stopping:
+                    return self._send(503, {"error": "closing"})
+                b.client_at, b.bye_at = time.time(), 0.0
             return self._send(200, {"app": "blender-hub", "version": VERSION, "client": time.time() - b.client_at < 15})
         if len(parts) == 2 and parts[0] == "blob" and BLOB_RE.fullmatch(parts[1]):
             try:
@@ -516,11 +550,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/api/forget":  # remove a finished card from the bench (the .blend and autosaves stay)
             jid = str(req.get("job"))
             j = b.jobs.get(jid) if JOB_RE.fullmatch(jid) else None
-            if not j or j["state"] != "closed":
-                return self._send(409, {"error": "still open"})
-            b.jobs.pop(jid)
-            with contextlib.suppress(OSError):
-                os.remove(b._job_file(jid))
+            if not j or j["state"] != "closed" and (j["pub"]["labels"] or j["pub"]["busy"]):
+                return self._send(409, {"error": "still working"})
+            if j["state"] == "closed":
+                b.jobs.pop(jid)
+                with contextlib.suppress(OSError):
+                    os.remove(b._job_file(jid))
+            else:  # delivered, but its Blender is still open: comes back if somebody works there again
+                b.hide(jid, j["pub"]["last_at"])
             b.bump()
             return self._send(200, {})
         if self.path == "/api/bye":
@@ -543,14 +580,14 @@ class Server(ThreadingHTTPServer):
 
 
 # ---------------------------------------------------------------- window
-def _running():
-    """{port, token} of a live server for this state folder, or None."""
+def _running(stay=False):
+    """{port, token} of a live server for this state folder, or None. stay: and ask it not to close now."""
     import urllib.request
     a = _load(APP_FILE, {})
     if not a.get("port"):
         return None
     try:
-        q = urllib.request.Request(f"http://127.0.0.1:{a['port']}/api/ping", headers={"Authorization": f"Bearer {a['token']}"})
+        q = urllib.request.Request(f"http://127.0.0.1:{a['port']}/api/ping{'?open=1' if stay else ''}", headers={"Authorization": f"Bearer {a['token']}"})
         with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q, timeout=2) as r:
             d = json.loads(r.read())
         return dict(a, client=d.get("client")) if d.get("app") == "blender-hub" else None
@@ -687,7 +724,7 @@ def main():
             break
         except OSError:
             time.sleep(0.1)
-            run = _running()
+            run = _running(stay=not auto)
             if run:
                 if not auto and not _focus_window():
                     open_window(run["port"], run["token"], False)

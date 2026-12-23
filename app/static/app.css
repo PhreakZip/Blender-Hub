@@ -27,7 +27,7 @@ h1,h2,.num{font-family:var(--num);font-weight:600;font-stretch:90%}
 .card:hover{border-color:#5a5e64}
 .shot{position:relative;aspect-ratio:4/3;background:var(--stage)}
 .shot canvas{width:100%;height:100%;display:block}
-.shot .none{position:absolute;inset:0;display:grid;place-items:center;color:var(--dim);padding:24px;text-align:center}
+.shot .none{position:absolute;inset:0;background:var(--stage);display:grid;place-items:center;color:var(--dim);padding:24px;text-align:center}
 .state{position:absolute;left:10px;top:10px;background:#131416d9;border-radius:3px;padding:3px 9px 3px 8px;font-size:13px;display:flex;align-items:center;gap:7px}
 .state::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--dim)}
 .busy::before{background:var(--accent);animation:pulse 1.4s ease-in-out infinite}.think::before{background:var(--text)}.stuck{color:var(--err)}.stuck::before{background:var(--err)}.done::before{background:var(--add)}
@@ -54,20 +54,21 @@ h1,h2,.num{font-family:var(--num);font-weight:600;font-stretch:90%}
 .seg button+button{border-left:1px solid var(--line)}
 .seg button:hover{color:var(--text)}
 .seg button[aria-pressed=true]{background:var(--accent);color:#1a1404}
-#keys{position:absolute;left:14px;bottom:12px;display:flex;gap:14px;flex-wrap:wrap;color:#8d9094;font-size:12.5px;pointer-events:none}
+#foot{position:absolute;left:14px;right:14px;bottom:12px;display:flex;gap:28px;align-items:flex-end;pointer-events:none;color:#8d9094;font-size:12.5px}
+#keys{flex:1 1 0;min-width:0;display:flex;gap:2px 14px;flex-wrap:wrap}
 #hint{position:absolute;inset:0;display:grid;place-items:center;color:var(--dim);pointer-events:none;font-size:16px}
-#note{position:absolute;right:14px;bottom:12px;max-width:44%;text-align:right;color:#8d9094;font-size:12.5px;pointer-events:none}
+#note{flex:0 1 auto;max-width:55%;margin-left:auto;text-align:right;overflow-wrap:anywhere}
 #note b{color:var(--accent);font-weight:500}
-.light #keys,.light #note,.light #note b,.light #hint{color:#1b1c1e}
-#focus{position:absolute;left:50%;bottom:44px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--accent);border-radius:4px;padding:7px 8px 7px 14px;display:flex;gap:12px;align-items:center;max-width:70%}
-#side{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0}
+.light #foot,.light #note b,.light #hint{color:#1b1c1e}
+#focus{position:absolute;left:50%;bottom:76px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--accent);border-radius:4px;padding:7px 8px 7px 14px;display:flex;gap:12px;align-items:center;max-width:70%}
+#side{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0;overflow-y:auto}
 #side>section{border-bottom:1px solid var(--line);padding:13px 15px}
 #side h2{font-size:14px;color:var(--dim)}
 #side section>header{display:flex;justify-content:space-between;align-items:center;min-height:26px}
 #side .ghost{padding:2px 7px;font-size:13px}
-#now p{overflow-wrap:anywhere}#now .step{margin-top:4px}
+#now p{overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}#now .step{margin-top:4px}
 #now .facts{margin-top:9px}
-#photo img{width:100%;display:block;border-radius:3px;cursor:zoom-in;margin-top:7px}
+#photo img{width:100%;max-height:24vh;object-fit:contain;display:block;border-radius:3px;cursor:zoom-in;margin-top:7px}
 #photo p{color:var(--dim)}
 #parts{flex:1 1 45%;min-height:150px;display:flex;flex-direction:column}
 #activity{flex:1 1 35%;min-height:110px;display:flex;flex-direction:column;border:0!important}

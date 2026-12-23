@@ -24,8 +24,7 @@ MAX_PAIRS = 250_000      # candidate face pairs of two parts in one pose
 LAST = {}                # rig name -> moves of the last test ([] repeats them)
 
 NUM = r"-?(?:\d+(?:\.\d+)?|\.\d+)"
-CHANNEL = re.compile(rf"^(m?)([xyz])({NUM})(?:\.\.({NUM}))?$")
-SPIN_RE = re.compile(rf"^spin(?:\(({NUM}),({NUM}),({NUM})\))?$")
+CHANNEL = re.compile(rf"\s*(?:(m?)([xyz])\s*({NUM})(?:\.\.({NUM}))?|spin(?:\(({NUM}),({NUM}),({NUM})\))?)(?=\s|$)", re.I)
 
 
 def _n(v):
@@ -42,47 +41,77 @@ def _cross(a, b):
     return out
 
 
+DIG = [2]  # decimals of a position: finer than the tolerance whatever the size of the model
+
+
 def _p3(p):
-    return ",".join(_n(round(float(x), 2) + 0.0) for x in p)
+    return ",".join(f"{round(float(x), DIG[0]) + 0.0:.6g}" for x in p)
+
+
+def _d(v):
+    return _n(round(float(v), DIG[0] + 1) + 0.0)
+
+
+def _inv(M):
+    """Inverse; of something scaled to nothing, the nearest thing to one."""
+    return np.linalg.inv(M) if abs(np.linalg.det(M)) > 1e-24 else np.linalg.pinv(M)
 
 
 # ---------------------------------------------------------------- what the agent asked for
-def _split(text):
-    """Commas outside parentheses separate the parts of one move."""
-    out, depth, cur = [], 0, ""
-    for ch in text:
-        depth += (ch == "(") - (ch == ")")
-        if ch == "," and depth <= 0:
-            out.append(cur)
-            cur = ""
+def _channels(text):
+    """"x-20..30 mz.5 spin(0,0,1)" -> channels; None when something cannot be read."""
+    text = re.sub(r"[\u00b0\u00ba+]", "", text)
+    text = re.sub(r"\s*(?:\.\.\.?|\u2026)\s*", "..", text)
+    text = re.sub(r"\(([^)]*)\)", lambda m: "(" + re.sub(r"\s", "", m.group(1)) + ")", text).strip()
+    out, i = [], 0
+    while i < len(text):
+        m = CHANNEL.match(text, i)
+        if not m:
+            return None
+        if m.group(2):
+            a = float(m.group(3))
+            out.append(("move" if m.group(1) else "turn", "xyz".index(m.group(2).lower()), a, float(m.group(4)) if m.group(4) else a))
         else:
-            cur += ch
-    return [x.strip() for x in out + [cur] if x.strip()]
+            out.append(("spin", tuple(float(x) for x in m.groups()[4:7]) if m.group(5) else None, 0.0, 0.0))
+        i = m.end()
+    return out
 
 
-def parse(text):
-    """"Boom x-28..20, Stick x10" -> [(name, [(kind, axis, from, to)])]; a part without channels is an action name."""
-    parts = []
-    for part in _split(text):
-        words = re.sub(r"\(([^)]*)\)", lambda m: "(" + re.sub(r"\s", "", m.group(1)) + ")", part).split()
-        chans = []
-        while len(words) > 1:  # from the right: names may contain spaces
-            m, s = CHANNEL.match(words[-1]), SPIN_RE.match(words[-1])
-            if m:
-                a = float(m.group(3))
-                chans.insert(0, ("move" if m.group(1) else "turn", "xyz".index(m.group(2)), a, float(m.group(4)) if m.group(4) else a))
-            elif s:
-                chans.insert(0, ("spin", tuple(float(x) for x in s.groups()) if s.group(1) else None, 0.0, 0.0))
-            else:
-                break
-            words.pop()
-        parts.append((" ".join(words), chans))
+def parse(text, known=()):
+    """"Boom x-28..20, Stick x10" -> [(name, [(kind, axis, from, to)])]; a part without channels is an action name.
+    Names that exist in the scene are read first and as they are: they may contain spaces, commas or brackets."""
+    parts, rest = [], text.strip()
+    while rest:
+        name = max((n for n in known if rest.startswith(n) and (len(rest) == len(n) or rest[len(n)] in " ,\t")), key=len, default=None)
+        body = _first(rest[len(name or ""):]).strip()
+        if name is None:
+            words = body.split(" ")
+            k = next((k for k in range(1, len(words)) if _channels(" ".join(words[k:]))), len(words))
+            name, body = " ".join(words[:k]).strip(), " ".join(words[k:])
+            used = len(_first(rest))
+        else:
+            used = len(name) + len(_first(rest[len(name):]))
+        ch = _channels(body)
+        if ch is None:
+            raise ValueError(f"{name!r}: cannot read {body!r}; write e.g. \"{name} x-30..60\" (x y z turn in degrees, mx my mz shift, spin)")
+        parts.append((name, ch))
+        rest = rest[used:].lstrip(" ,\t")
     if not parts:
         raise ValueError("empty move")
     if any(not c for _, c in parts) and len(parts) > 1:
         bad = next(n for n, c in parts if not c)
         raise ValueError(f"{bad!r} has no channel: write e.g. \"{bad} x-30..60\" (x y z turn in degrees, mx my mz shift, spin)")
     return parts
+
+
+def _first(text):
+    """Up to the first comma outside brackets."""
+    depth = 0
+    for i, c in enumerate(text):
+        depth += (c == "(") - (c == ")")
+        if c == "," and depth <= 0:
+            return text[:i]
+    return text
 
 
 def _like(name, names):
@@ -159,11 +188,11 @@ def _candidates(A, B):
 
 
 def _pierce(E, T):
-    """Edges of the triangles E against the triangles T (row by row). -> row, point, how far the edge goes in"""
+    """Edges of the triangles E against the triangles T (row by row). -> row, point, how far the edge goes in, edge (corner numbers), where along it"""
     n = _cross(T[:, 1] - T[:, 0], T[:, 2] - T[:, 0])
     ln = np.linalg.norm(n, axis=1)
     ok = ln > 1e-14
-    rows, pts, poke = [], [], []
+    rows, pts, poke, edge, along = [], [], [], [], []
     n = n / np.maximum(ln, 1e-30)[:, None]
     d = np.einsum("nki,ni->nk", E - T[:, :1], n)
     for a, b in ((0, 1), (1, 2), (2, 0)):
@@ -181,9 +210,28 @@ def _pierce(E, T):
         rows.append(r2)
         pts.append(x[inside])
         poke.append(np.minimum(np.abs(da[r2]), np.abs(db[r2])))
+        edge.append(np.tile([a, b], (len(r2), 1)))
+        along.append(t[inside])
     if not rows:
-        return np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros(0)
-    return np.concatenate(rows), np.concatenate(pts), np.concatenate(poke)
+        return np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros(0), np.zeros((0, 2), np.int64), np.zeros(0)
+    return tuple(np.concatenate(x) for x in (rows, pts, poke, edge, along))
+
+
+def _through(src, dst, fs, fd, edge, along, x):
+    """Middle of every stretch of an edge of src that enters and leaves the same loose part of dst: a blade can cross a
+    solid without one corner inside. -> {(island of src, island of dst): points}"""
+    out = {}
+    if len(fs) < 2:
+        return out
+    v0, v1 = src.lt[fs, edge[:, 0]], src.lt[fs, edge[:, 1]]
+    t = np.where(v0 < v1, along, 1 - along)
+    e = np.minimum(v0, v1) * len(src.verts) + np.maximum(v0, v1)
+    isl = dst.isl[fd]
+    o = np.lexsort((t, isl, e))
+    same = (e[o][1:] == e[o][:-1]) & (isl[o][1:] == isl[o][:-1]) & (t[o][1:] - t[o][:-1] > 1e-6)
+    for a, b in zip(o[:-1][same][:400], o[1:][same][:400]):
+        out.setdefault((int(src.isl[fs[a]]), int(isl[a])), []).append((x[a] + x[b]) / 2)
+    return out
 
 
 ANG = np.linspace(0, math.pi, 12, endpoint=False)
@@ -236,7 +284,7 @@ class Part:
 
     def __init__(self, name, owners, rigid, tris, mover):
         self.name, self.owners, self.rigid, self.tris, self.mover = name, owners, rigid, tris, mover
-        self.trees = {}
+        self.trees, self.stamp, self.cur = {}, None, None
 
     def prepare(self, co, weld):
         self.verts, lt = np.unique(self.tris, return_inverse=True)
@@ -254,19 +302,32 @@ class Part:
         self.closed = np.ones(self.n_isl, bool)
         np.logical_and.at(self.closed, self.isl, two)
         self.isl_verts = [np.unique(self.lt[self.isl == i]) for i in range(self.n_isl)]
+        area = np.linalg.norm(_cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
+        by = np.argsort(-area, kind="stable")
+        self.big = [by[self.isl[by] == i][:60] for i in range(self.n_isl)]  # the middle of a big face may be inside when no corner is
         self.order = np.concatenate(self.isl_verts)
         self.first = np.cumsum([0] + [len(x) for x in self.isl_verts[:-1]])
         self.size = np.sort(self.home.max(0) - self.home.min(0))
 
+    def now(self, v):
+        """Triangles and their boxes; of a part that bends, once per pose."""
+        if v is self.home:
+            return self.home_box
+        if self.stamp is not None and self.cur and self.cur[0] == self.stamp:
+            return self.cur[1]
+        t = v[self.lt]
+        out = (t, t.min(1), t.max(1))
+        if self.stamp is not None:
+            self.cur = (self.stamp, out, {})
+        return out
+
     def tree(self, i, v, rigid):
         """BVH of one loose part; a rigid one is built once, in its rest place."""
-        if rigid and i in self.trees:
-            return self.trees[i]
-        t = (self.home if rigid else v)[self.lt[self.isl == i]]
-        tree = BVHTree.FromPolygons(t.reshape(-1, 3).tolist(), np.arange(len(t) * 3).reshape(-1, 3).tolist())
-        if rigid:
-            self.trees[i] = tree
-        return tree
+        keep = self.trees if rigid else self.cur[2] if self.stamp is not None and self.cur and self.cur[0] == self.stamp else {}
+        if i not in keep:
+            t = (self.home if rigid else v)[self.lt[self.isl == i]]
+            keep[i] = BVHTree.FromPolygons(t.reshape(-1, 3).tolist(), np.arange(len(t) * 3).reshape(-1, 3).tolist())
+        return keep[i]
 
     def boxes(self, v):
         q = v[self.order]
@@ -277,29 +338,26 @@ def _apply(M, p):
     return p @ M[:3, :3].T + M[:3, 3]
 
 
-def contact(a, b, va, vb, Ta, Tb, tol):
+def contact(a, b, va, vb, Ta, Tb, tol, seam=None):
     """Everything two parts do to each other in one pose, per pair of loose parts:
     {(ia, ib): (points, face ids, face normals, how far edges go in, inner points, inner depths)}, cut?
-    va/vb: their vertices now; Ta/Tb: 4x4 from rest to now (None: the part bends)."""
+    va/vb: their vertices now; Ta/Tb: 4x4 from rest to now (None: the part bends); seam: the faces of each that count."""
     lo, hi = np.maximum(va.min(0), vb.min(0)), np.minimum(va.max(0), vb.max(0))
     if (lo > hi).any():
         return {}, False
-    tri = []
-    for q, v in ((a, va), (b, vb)):
-        if v is q.home:
-            tri.append(q.home_box)
-        else:
-            t = v[q.lt]
-            tri.append((t, t.min(1), t.max(1)))
-    (A, A0, A1), (B, B0, B1) = tri
+    (A, A0, A1), (B, B0, B1) = a.now(va), b.now(vb)
     ka = np.nonzero(((A0 <= hi) & (A1 >= lo)).all(1))[0]
     kb = np.nonzero(((B0 <= hi) & (B1 >= lo)).all(1))[0]
+    if seam is not None:
+        ka, kb = ka[seam[0][ka]], kb[seam[1][kb]]
     i, j, cut = _candidates(A[ka], B[kb])
     i, j = ka[i], kb[j]
-    out = {}
+    out, midA, midB = {}, {}, {}
     if len(i):
-        r1, p1, d1 = _pierce(A[i], B[j])
-        r2, p2, d2 = _pierce(B[j], A[i])
+        r1, p1, d1, e1, t1 = _pierce(A[i], B[j])
+        r2, p2, d2, e2, t2 = _pierce(B[j], A[i])
+        midA = _through(a, b, i[r1], j[r1], e1, t1, p1)
+        midB = {(k[1], k[0]): v for k, v in _through(b, a, j[r2], i[r2], e2, t2, p2).items()}
         r, p, d = np.r_[r1, r2], np.r_[p1, p2], np.r_[d1, d2]
         if len(r):
             nA = _cross(A[i[r], 1] - A[i[r], 0], A[i[r], 2] - A[i[r], 0])
@@ -322,19 +380,24 @@ def contact(a, b, va, vb, Ta, Tb, tol):
     for k in todo:
         touched = k in out
         pts, deep = [], []
-        for src, dst, si, di, T, lohi, way in ((a, b, k[0], k[1], Tb, (lb[k[1]], hb[k[1]]), a_in), (b, a, k[1], k[0], Ta, (la[k[0]], ha[k[0]]), b_in)):
-            if not dst.closed[di] or not touched and not way[k]:
+        for src, dst, si, di, T, lohi, way, mid in ((a, b, k[0], k[1], Tb, (lb[k[1]], hb[k[1]]), a_in, midA), (b, a, k[1], k[0], Ta, (la[k[0]], ha[k[0]]), b_in, midB)):
+            if seam is not None or not dst.closed[di] or not touched and not way[k]:
                 continue
             q = (va if src is a else vb)[src.isl_verts[si]]
+            mids = (A if src is a else B)[src.big[si]].mean(1)
             q = q[((q >= lohi[0]) & (q <= lohi[1])).all(1)]
-            if not len(q):
-                continue
             if len(q) > 300:
                 q = q[np.linspace(0, len(q) - 1, 300).astype(int)]
+            if touched:
+                q = np.concatenate([q, mids[((mids >= lohi[0]) & (mids <= lohi[1])).all(1)]])
+            if k in mid:
+                q = np.concatenate([q, np.array(mid[k])[:200]])
+            if not len(q):
+                continue
             if not touched:
                 q = q[:12]
             tree = dst.tree(di, va if dst is a else vb, T is not None)
-            loc = _apply(np.linalg.inv(T), q) if T is not None else q
+            loc = _apply(_inv(T), q) if T is not None else q
             reach = float(np.linalg.norm(lohi[1] - lohi[0])) * 2 + 1.0
             for w, l in zip(q, loc.tolist()):
                 l = Vector(l)
@@ -371,13 +434,93 @@ def _where(c, keep=None, keep_in=None):
     return q[int(e.argmax())] if len(e) else p.mean(0)
 
 
+# ---------------------------------------------------------------- a full turn: at which angles can two parts touch?
+def _cloud(T, h, c, ax, R, zlo, zhi, most=1_500_000):
+    """Points on the faces T no further apart than h, inside the cylinder a turning part sweeps. None: more than `most`."""
+    out, n = [T.reshape(-1, 3)], 0
+    for _ in range(24):
+        lo = np.linalg.norm(T - np.roll(T, -1, 1), axis=2).max(1)
+        q = T.mean(1) - c
+        z = q @ ax
+        r = np.linalg.norm(q - z[:, None] * ax, axis=1)
+        near = (r - lo <= R) & (z + lo >= zlo) & (z - lo <= zhi)
+        T, lo = T[near], lo[near]
+        done = lo <= h
+        out.append(T[done].mean(1))
+        T = T[~done]
+        n += len(out[-1])
+        if not len(T):
+            break
+        if n + 4 * len(T) > most:
+            return None
+        m = (T + np.roll(T, -1, 1)) / 2
+        T = np.concatenate([np.stack([T[:, 0], m[:, 0], m[:, 2]], 1), np.stack([m[:, 0], T[:, 1], m[:, 1]], 1), np.stack([m[:, 2], m[:, 1], T[:, 2]], 1), m])
+    return np.concatenate(out)
+
+
+class Sweep:
+    """Angles (whole degrees) of a full turn worth testing, from a coarse picture of both parts around the axis: a thin
+    blade passes a thin post between two regular steps, but not unseen here."""
+
+    def __init__(self, c, ax, u, R, zlo, zhi):
+        self.c, self.ax, self.u, self.v, self.R = c, ax, u, _cross(ax, u), R
+        self.h = float(f"{max(R, (zhi - zlo) / 2) / 32:.2g}")  # a round number: the same in every pose
+        self.zlo, self.zhi = zlo - self.h, zhi + self.h
+        self.nr, self.nz = int(R / self.h) + 2, int((self.zhi - self.zlo) / self.h) + 2
+        r = (np.arange(self.nr) + 0.5) * self.h
+        wide = np.minimum(np.ceil(np.degrees(self.h / r)).astype(int) + 1, 179)
+        k = np.abs((np.arange(360) + 180) % 360 - 180)[None] <= wide[:, None]
+        self.soft = np.fft.rfft(k.astype(np.float32), axis=1).real
+
+    def grid(self, T=None, p=None):
+        if p is None:
+            p = _cloud(T, self.h, self.c, self.ax, self.R + self.h, self.zlo, self.zhi)
+        if p is None:
+            return None
+        q = p - self.c
+        z, x, y = q @ self.ax, q @ self.u, q @ self.v
+        ir, iz = (np.hypot(x, y) / self.h).astype(int), np.floor((z - self.zlo) / self.h).astype(int)
+        ok = (ir < self.nr) & (iz >= 0) & (iz < self.nz)
+        g = np.zeros((self.nr, self.nz, 360), bool)
+        g[ir[ok], iz[ok], np.degrees(np.arctan2(y[ok], x[ok])).astype(int) % 360] = True
+        return g
+
+    @staticmethod
+    def fat(g):
+        out = g.copy()
+        out[1:] |= g[:-1]
+        out[:-1] |= g[1:]
+        out[:, 1:] |= out[:, :-1].copy()
+        out[:, :-1] |= out[:, 1:].copy()
+        return out
+
+    def angles(self, gm, go):
+        rows = np.nonzero(gm.any(2) & go.any(2))
+        if not len(rows[0]):
+            return []
+        fm, fo = np.fft.rfft(gm[rows].astype(np.float32), axis=1), np.fft.rfft(go[rows].astype(np.float32), axis=1)
+        c = np.fft.irfft((np.conj(fm) * fo * self.soft[rows[0]]).sum(0), 360)
+        on = c > 0.5
+        near = np.stack([np.roll(c, k) for k in range(-3, 4)])
+        best = on & (c >= near.max(0) - 1e-3)
+        ends = [a for a in range(360) if best[a] and not best[a - 1]]  # the middle of every flat top
+        top = np.array([(a + (next(k for k in range(1, 361) if not best[(a + k) % 360] or k == 360) - 1) // 2) % 360 for a in ends], np.int64)
+        rise = c - np.stack([np.roll(c, k) for k in range(-12, 13)]).min(0)
+        out = []
+        for a in top[np.argsort(-rise[top], kind="stable")].tolist():  # where they overlap most, a few degrees apart
+            if len(out) < 16 and rise[a] > 0.5 and a and all(abs((a - b + 180) % 360 - 180) > 3 for b in out):
+                out.append(a)
+        step = [a for a in range(360 // SPIN, 360, 360 // SPIN) if on[a] and all(abs((a - b + 180) % 360 - 180) > 3 for b in out)]
+        return out + sorted(step, key=lambda a: -c[a])
+
+
 # ---------------------------------------------------------------- the model
 class Model:
     def __init__(self, rig, movers, H):
         self.rig, self.H = rig, H
         self.movers = movers            # object mode: names of the objects that move
         self.skipped, self.notes, self.around = [], {}, []
-        self.cache, self.cut = {}, set()
+        self.links, self.trees, self.cut = {}, {}, set()
 
     # ---- which mesh belongs to what
     def _collect(self):
@@ -393,16 +536,22 @@ class Model:
                     o = o.parent
                 tops.add(o)
             family = [o for o in sc.objects if any(o == t or t in _parents(o) for t in tops)]
-            box = [o.matrix_world @ Vector(c) for o in family if o.type == "MESH" for c in o.bound_box]
-            if box:
-                lo, hi = np.array(box).min(0), np.array(box).max(0)
-                room = float(np.linalg.norm(hi - lo)) * 0.6
-                for o in sc.objects:  # the wall next to a door is often not its parent
-                    if o.type == "MESH" and o not in family and o.visible_get():
-                        q = np.array([o.matrix_world @ Vector(c) for c in o.bound_box])
-                        if (q.min(0) <= hi + room).all() and (q.max(0) >= lo - room).all():
-                            self.around.append(o)
-            family += self.around
+        box = [o.matrix_world @ Vector(c) for o in family if o.type == "MESH" and o.visible_get() for c in o.bound_box]
+        if box:
+            lo, hi, faces = np.array(box).min(0), np.array(box).max(0), 0
+            room = float(np.linalg.norm(hi - lo)) * 0.6
+            dg = bpy.context.evaluated_depsgraph_get()
+            for o in sc.objects:  # the wall next to a door, the sword on another rig: often not in the same family
+                if o.type == "MESH" and o not in family and o.visible_get():
+                    q = np.array([o.matrix_world @ Vector(c) for c in o.bound_box])
+                    if (q.min(0) <= hi + room).all() and (q.max(0) >= lo - room).all():
+                        n = len(o.evaluated_get(dg).data.polygons)
+                        if faces + n > 200_000:
+                            self.skipped.append(f"{o.name} (not attached, {n} faces)")
+                            continue
+                        faces += n
+                        self.around.append(o)
+        family += self.around
         for o in family:
             if o.type != "MESH":
                 if o.type in ("CURVE", "FONT", "SURFACE", "META"):
@@ -424,6 +573,13 @@ class Model:
         for m in o.modifiers:
             if m.type == "ARMATURE" and m.object == rig:
                 return True, "skin" if m.show_viewport else None
+        for q in [o] + _parents(o):  # held by a constraint instead of a parent
+            for c in q.constraints:
+                if c.enabled and c.influence > 0 and c.type in ("CHILD_OF", "COPY_TRANSFORMS", "COPY_LOCATION", "ARMATURE"):
+                    to = [(x.target, x.subtarget) for x in c.targets] if c.type == "ARMATURE" else [(c.target, c.subtarget)]
+                    for t, b in to:
+                        if t == rig and b in rig.data.bones:
+                            return True, ("bone", b)
         q = o
         while q.parent:
             if q.parent == rig:
@@ -465,9 +621,10 @@ class Model:
         self.lo, self.hi = own.min(0), own.max(0)  # the size of the model, not of the place around it
         self.diag = max(float(np.linalg.norm(self.hi - self.lo)), 1e-6)
         self.tol = 0.003 * self.diag
-        self.ground = 0.0 if self.lo[2] >= -self.tol else float(self.lo[2])
+        DIG[0] = max(2, int(math.ceil(-math.log10(0.002 * self.diag))))
+        self.ground = 0.0 if -self.tol <= self.lo[2] <= 0.05 * self.diag else None  # only a model that stands on z=0 has a floor
         _, weld = np.unique(np.round(self.rest / (1e-5 * self.diag)).astype(np.int64), axis=0, return_inverse=True)
-        weld = weld.reshape(-1)
+        self.weld = weld = weld.reshape(-1)
         bins, base = {}, 0
         self.unweighted, self.unweighted_at, over4, off1 = 0, None, 0, 0
         self.bone_ids = {b.name: i for i, b in enumerate(rig.data.bones)} if rig else {}
@@ -496,7 +653,7 @@ class Model:
                             self.unweighted_at = self.rest[base + i]
                         continue
                     over4 += len(ws) > 4
-                    off1 += abs(s - 1) > 0.02
+                    off1 += abs(s - 1) > 0.1
                     W1[base + i], WB[base + i] = ws[0][1], ws[0][0] / s
                     if len(ws) > 1:
                         W2[base + i] = ws[1][1]
@@ -533,7 +690,7 @@ class Model:
             self.notes["weights"] = f"{self.unweighted} vert{'s' if self.unweighted != 1 else ''} no bone moves, rest {_p3(self.unweighted_at)}"
         extra = [f"{n} verts {txt}" for n, txt in ((over4, "with more than 4 bones"), (off1, "whose weights do not add up to 1")) if n]
         if extra:
-            self.notes["weights"] = "; ".join(filter(None, [self.notes.get("weights")] + extra))
+            self.notes["note"] = "; ".join(extra)
         self.parts = []
         for k, t in bins.items():
             t = np.concatenate(t)
@@ -557,6 +714,16 @@ class Model:
             self.parts.append(p)
         self.rest_m = self._matrices()
         self._skin_setup()
+        # an export rig keeps its bones flat under the root: neighbours are then the bones that meet at a joint
+        self.meet = {}
+        if rig:
+            have = [n for n in {n for p in self.parts for n in p.owners} if n in rig.data.bones]
+            W = rig.matrix_world
+            ends = {n: (np.array(W @ rig.data.bones[n].head_local), np.array(W @ rig.data.bones[n].tail_local)) for n in have}
+            for x in have:
+                for y in have:
+                    if x != y and np.linalg.norm(ends[x][0] - ends[y][1]) < 2 * self.tol:
+                        self.meet[(x, y)] = self.meet[(y, x)] = x
 
     def _matrices(self):
         """World 4x4 of every bone (from rest) or moving object."""
@@ -588,17 +755,47 @@ class Model:
         return next((q.name for q in _parents(bpy.data.objects[name]) if q.name in have), None)
 
     def joint(self, a, b, M):
-        """(world position of the joint, name of the child) when the two parts are neighbours in the skeleton."""
+        """(world position of the joint, axis they turned about since rest or None) when the two parts are neighbours."""
+        who = self.links.get((id(a), id(b)), 0)
+        if who == 0:
+            who = self.links[(id(a), id(b))] = self._neighbours(a, b)
+        if who is None or who[0] not in M:
+            return None
+        n, up = who
+        D = M[n] @ _inv(self.rest_m[n])
+        U = M[up] @ _inv(self.rest_m[up]) if up in M else np.eye(4)
+        R = _inv(U)[:3, :3] @ D[:3, :3]
+        ax = np.array([R[2, 1] - R[1, 2], R[0, 2] - R[2, 0], R[1, 0] - R[0, 1]])
+        if np.linalg.norm(ax) < 0.01:  # not turned, or half a turn
+            val, vec = np.linalg.eigh((R + R.T) / 2)
+            ax = vec[:, 2] if val[0] < 0 else None
+        if ax is not None:
+            ax = U[:3, :3] @ ax
+            ax = ax / max(np.linalg.norm(ax), 1e-30)
+        return M[n][:3, 3], ax
+
+    def _neighbours(self, a, b):
+        """(child bone, parent bone) or None"""
         for x, y in ((a, b), (b, a)):
-            for n in x.owners:
-                if n not in M:
+            for n in sorted(x.owners):
+                if n not in self.rest_m:
                     continue
                 up = self.parent_of(n)
                 if up in y.owners or up is None and self.rig is None and y.mover is None:
-                    return M[n][:3, 3], n
+                    return n, up
+        for x in sorted(a.owners):
+            for y in sorted(b.owners):
+                if (x, y) in self.meet:
+                    n = self.meet[(x, y)]
+                    return n, y if n == x else x
         return None
 
     def subtree(self, name):
+        if name not in self.trees:
+            self.trees[name] = self._subtree(name)
+        return self.trees[name]
+
+    def _subtree(self, name):
         if self.rig is not None:
             return {name} | {b.name for b in self.rig.data.bones[name].children_recursive}
         return {n for n in self.movers if n == name or bpy.data.objects[name] in _parents(bpy.data.objects[n])}
@@ -618,21 +815,50 @@ class Judge:
         self.m, self.tol = model, model.tol
         self.fits, self.cross, self.joints, self.light, self.open = {}, {}, {}, {}, {}
         self.low, self.skin, self.bad_rest, self.spots = {}, {}, {}, {}
-        self.cache, self.n_fits, self.want_co = {}, 0, False
+        self.cache, self.n_fits, self.serial = {}, 0, 0
+        self.gone, self.sweeps, self.clouds, self.t_end, self.late = set(), {}, {}, math.inf, False
+        P = model.parts
+        n = len(P)
+        self.allow, self.seams = np.zeros((n, n), bool), {}
+        for i in range(n):
+            for j in range(i + 1, n):
+                a, b = P[i], P[j]
+                still = a.mover is None and b.mover is None and a.rigid and b.rigid
+                self.allow[i, j] = not (still or a.owners <= b.owners or b.owners <= a.owners)
+                if self.allow[i, j] and a.owners & b.owners:
+                    self.seams[(i, j)] = self._seam(a, b)
         self.at_rest(model.rest)
 
-    def frames(self, co, M):
-        """Per part, the 4x4 that takes its rest place to this pose; None when it bends."""
+    def _seam(self, a, b):
+        """Two skins that share a bone (both thighs and the hips): the faces around their common edge do not count."""
+        w = self.m.weld
         out = []
-        for p in self.m.parts:
+        both = np.intersect1d(w[a.verts], w[b.verts])
+        for p in (a, b):
+            f = w[p.tris]
+            near = np.isin(f, both).any(1)
+            for _ in range(2):
+                near = np.isin(f, np.unique(f[near])).any(1) if near.any() else near
+            out.append(~near)
+        return out if len(both) else None
+
+    def frames(self, co, M):
+        """Per part, the 4x4 that takes its rest place to this pose; None when it bends. What is scaled to nothing is `gone`."""
+        out, self.gone = [], set()
+        for i, p in enumerate(self.m.parts):
+            v = p.verts if len(p.verts) < 400 else p.verts[:: len(p.verts) // 200]
+            b = co[v]
+            if (b.max(0) - b.min(0)).max() < 1e-3 * p.size[2]:
+                self.gone.add(i)
+                out.append(None)
+                continue
             if p.rigid:
-                T = M[p.mover] @ np.linalg.inv(self.m.rest_m[p.mover]) if p.mover in M else np.eye(4)
-                v = p.verts if len(p.verts) < 400 else p.verts[:: len(p.verts) // 200]
-                if np.abs(_apply(T, self.m.rest[v]) - co[v]).max() < self.tol * 0.05:
+                T = M[p.mover] @ _inv(self.m.rest_m[p.mover]) if p.mover in M else np.eye(4)
+                if abs(np.linalg.det(T[:3, :3])) > 1e-9 and np.abs(_apply(T, self.m.rest[v]) - b).max() < self.tol * 0.05:
                     out.append(T)
                     continue
                 # carried by something else (a constraint, a modifier): is it still one rigid piece?
-                a, b = self.m.rest[v], co[v]
+                a = self.m.rest[v]
                 ca, cb = a.mean(0), b.mean(0)
                 U, _, Vt = np.linalg.svd((a - ca).T @ (b - cb))
                 R = (U @ np.diag([1, 1, np.sign(np.linalg.det(U @ Vt)) or 1]) @ Vt).T
@@ -643,22 +869,20 @@ class Judge:
                 out.append(None)
         return out
 
-    def pairs(self, co, only=None):
+    def pairs(self, co):
         P = self.m.parts
         lo = np.array([co[p.verts].min(0) for p in P])
         hi = np.array([co[p.verts].max(0) for p in P])
-        ok = (lo[:, None] <= hi[None]).all(2) & (hi[:, None] >= lo[None]).all(2)
-        for i in range(len(P)):
-            for j in range(i + 1, len(P)):
-                if ok[i, j] and not (P[i].owners & P[j].owners) and not (P[i].mover is None and P[j].mover is None and P[i].rigid and P[j].rigid) \
-                        and (only is None or (i in only) != (j in only)):
-                    yield i, j
+        ok = self.allow & (lo[:, None] <= hi[None]).all(2) & (hi[:, None] >= lo[None]).all(2)
+        for g in self.gone:
+            ok[g] = ok[:, g] = False
+        return [(int(i), int(j)) for i, j in zip(*np.nonzero(ok))]
 
     def at_rest(self, co):
         P, eye = self.m.parts, np.eye(4)
         for i, j in self.pairs(co):
             a, b = P[i], P[j]
-            got, cut = contact(a, b, a.home, b.home, eye if a.rigid else None, eye if b.rigid else None, self.tol)
+            got, cut = contact(a, b, a.home, b.home, eye if a.rigid else None, eye if b.rigid else None, self.tol, self.seams.get((i, j)))
             if cut:
                 self.m.cut.add(f"{a.name}>{b.name}: too many faces")
             for k, c in got.items():
@@ -668,7 +892,7 @@ class Judge:
                 if d > self.tol and not self.m.joint(a, b, self.m.rest_m) and self._apart(a, b) > 2:
                     n = f"{a.name}>{b.name}"
                     self.bad_rest[n] = max(self.bad_rest.get(n, 0), d)
-        self.n_fits = len(self.fits)
+        self.n_fits, self.touch = len(self.fits), {k[:2] for k in self.fits}
         self.neigh = {}
         for (i, j, _, _), (d, *_x) in self.fits.items():
             if self.m.joint(P[i], P[j], self.m.rest_m) and P[i].rigid and P[j].rigid:
@@ -696,7 +920,7 @@ class Judge:
         a, b, Ta, Tb = P[i], P[j], F[i], F[j]
         key = None
         if Ta is not None and Tb is not None:
-            key = (np.linalg.inv(Tb) @ Ta)[:3].ravel() / np.tile([1, 1, 1, self.m.diag], 3)
+            key = (_inv(Tb) @ Ta)[:3].ravel() / np.tile([1, 1, 1, self.m.diag], 3)
             old = self.cache.setdefault((i, j), ([], []))
             same = np.nonzero(np.abs(np.array(old[0]) - key).max(1) < 5e-5)[0] if old[0] else ()
             hit = old[1][same[0]] if len(same) else None  # the same place of one against the other: already judged
@@ -705,64 +929,74 @@ class Judge:
         near = self.m.joint(a, b, M)
         world = np.eye(4)
         if key is not None and abs(np.linalg.det(Tb[:3, :3]) - 1) < 1e-4:
-            world, to_b = Tb, np.linalg.inv(Tb)
+            world, to_b = Tb, _inv(Tb)
             Ta, Tb = to_b @ Ta, np.eye(4)
             va, vb = _apply(Ta, a.home), b.home
-            near = near and (_apply(to_b, near[0][None])[0], near[1])
+            near = near and (_apply(to_b, near[0][None])[0], None if near[1] is None else to_b[:3, :3] @ near[1])
         else:
             va = _apply(Ta, a.home) if Ta is not None else co[a.verts]
             vb = _apply(Tb, b.home) if Tb is not None else co[b.verts]
-        got, cut = contact(a, b, va, vb, Ta, Tb, self.tol)
+        got, cut = contact(a, b, va, vb, Ta, Tb, self.tol, self.seams.get((i, j)))
         if cut:
             self.m.cut.add(f"{a.name}>{b.name}: too many faces")
         out, tol = [], self.tol
 
         def back(p, T, part):
             if T is not None:
-                return _apply(np.linalg.inv(T), p)
+                return _apply(_inv(T), p)
             v = va if part is a else vb
             return np.array([part.home[int(((v - x) ** 2).sum(1).argmin())] for x in p]).reshape(-1, 3)
+        small = min(a.size[0], b.size[0])
+
+        def at_joint(p):
+            """Points within the thickness of the thinner part around the joint: there neighbours may sink a little."""
+            if near is None or not len(p):
+                return np.zeros(len(p), bool)
+            q = p - near[0]
+            if near[1] is not None:
+                q = q - (q @ near[1])[:, None] * near[1]
+            return np.linalg.norm(q, axis=1) < 0.75 * small
+
+        def found(v, d, w, k):
+            out.append((v, d, back(w[None], Ta, a)[0], back(w[None], Tb, b)[0], w, k))
         for k, c in got.items():
-            fit = self.fits.get((i, j) + k)
-            if fit is not None:
-                d0, lo, hi = fit
-                p = np.concatenate([c[0], c[4]])
+            d0, lo, hi = self.fits.get((i, j) + k, (None, None, None))
+            p, n = np.concatenate([c[0], c[4]]), len(c[0])
+            free = ~at_joint(p)
+            if d0 is None:
+                new = np.ones(len(p), bool)
+            else:  # where they already met at rest
                 pa, pb = back(p, Ta, a), back(p, Tb, b)
-                z = ((pa >= lo) & (pa <= hi)).all(1) | ((pb >= lo) & (pb <= hi)).all(1)
-                zone = z[:len(c[0])], z[len(c[0]):]
-                d = depth_of(c, limit=d0 + 2 * tol)
-                if not zone[0].all() or not zone[1].all():  # they also meet somewhere else
-                    d2 = depth_of(c, ~zone[0], ~zone[1], tol)
-                    if d2 > tol:
-                        out.append(self._verdict(d2, _where(c, ~zone[0], ~zone[1]), near, a, b, Ta, Tb, back, True) + (k,))
-                        continue
-                if d > d0 + 2 * tol:
-                    out.append(self._verdict(d, _where(c), near, a, b, Ta, Tb, back, True) + (k,))
-            else:
-                d = depth_of(c, limit=tol)
-                if d > tol:
-                    out.append(self._verdict(d, _where(c), near, a, b, Ta, Tb, back, False) + (k,))
-                elif len(c[0]) and np.linalg.norm(c[0].max(0) - c[0].min(0)) > 10 * tol:
-                    w = c[0].mean(0)
-                    out.append(("light", d, back(w[None], Ta, a)[0], back(w[None], Tb, b)[0], w, k))
+                new = ~(((pa >= lo) & (pa <= hi)).all(1) | ((pb >= lo) & (pb <= hi)).all(1))
+            limit = tol if d0 is None else d0 + 2 * tol
+            hit = False
+            for keep, most in ((new & free, tol), (free, limit)):  # somewhere new; deeper than at rest
+                if keep.any():
+                    d = depth_of(c, keep[:n], keep[n:], most)
+                    if d > most:
+                        found("cross", d, _where(c, keep[:n], keep[n:]), k)
+                        hit = True
+                        break
+            if hit:
+                continue
+            d = depth_of(c, limit=tol if new.any() else limit)
+            if d > limit or new.any() and depth_of(c, new[:n], new[n:], tol) > tol:
+                ok = near is not None and ((i, j) in self.touch or d < 4 * tol) and d - (d0 or 0) < 0.6 * small
+                found("joint" if ok else "cross", d, _where(c), k)
+            elif d0 is None and n and np.linalg.norm(c[0].max(0) - c[0].min(0)) > 10 * tol:
+                found("light", d, c[0].mean(0), k)
         if key is not None:
             old[0].append(key)
             old[1].append(([(v, d, pa, pb, k) for v, d, pa, pb, _, k in out], bool(got)))
         return [(v, d, pa, pb, _apply(world, w[None])[0], k) for v, d, pa, pb, w, k in out], bool(got)
 
-    def _verdict(self, d, w, near, a, b, Ta, Tb, back, fitted):
-        """Neighbours may sink into each other at their joint, if they already met there at rest (or barely do now)."""
-        v = "cross"
-        if near is not None and (fitted or d < 4 * self.tol):
-            small = min(a.size[1], b.size[1])
-            if np.linalg.norm(w - near[0]) < 0.75 * small and d < 0.5 * small:
-                v = "joint"
-        return v, d, back(w[None], Ta, a)[0], back(w[None], Tb, b)[0], w
-
     def look(self, co, M, label, spins=(), slid=()):
-        """Judges the current pose (and the spinning parts in it). -> True when nothing crosses"""
+        """Judges the current pose (and the spinning parts in it). -> True when nothing is wrong"""
         P, F = self.m.parts, self.frames(co, M)
         seen, clean = {}, True
+        self.serial += 1
+        for i, p in enumerate(P):
+            p.stamp = self.serial if F[i] is None else None
 
         def note(i, j, res, lab):
             nonlocal clean
@@ -781,74 +1015,125 @@ class Judge:
                     seen[n] = (d, lab, pa, pb, w, i, j)
         touching = set()
         for i, j in self.pairs(co):
+            if time.perf_counter() > self.t_end:
+                self.late = True
+                break
             res, any_ = self.pair(i, j, co, F, M)
             if any_:
                 touching.add((i, j))
             note(i, j, res, label)
         for (i, j) in self.neigh:  # neighbours that came apart
-            if (i, j) in touching or (P[i].owners | P[j].owners) & set(slid):
+            if (i, j) in touching or self.late or {i, j} & self.gone or (P[i].owners | P[j].owners) & set(slid):
                 continue
             gap = self._gap(P[i], P[j], co)
             if gap > 2 * self.tol:
+                clean = False
                 n = f"{P[i].name}>{P[j].name}"
                 if gap > self.open.get(n, (0,))[0]:
                     self.open[n] = (gap, label)
-        base = [(self._spin_parts(s), s) for s in spins]
-        for (mov, (name, axis)) in base:
-            if not mov:
-                continue
-            D = M[name] @ np.linalg.inv(self.m.rest_m[name])
-            ax, c0 = D[:3, :3] @ axis, M[name][:3, 3]
-            ax = ax / np.linalg.norm(ax)
-            vs = np.unique(np.concatenate([P[i].verts for i in mov]))
-            r = np.linalg.norm(_cross(co[vs] - c0, ax), axis=1).max()
-            along = (co[vs] - c0) @ ax
-            lo = np.minimum(c0 + ax * along.min(), c0 + ax * along.max()) - r * np.sqrt(np.maximum(1 - ax ** 2, 0))
-            hi = np.maximum(c0 + ax * along.min(), c0 + ax * along.max()) + r * np.sqrt(np.maximum(1 - ax ** 2, 0))
-            others = [j for j in range(len(P)) if j not in mov and (co[P[j].verts].min(0) <= hi).all() and (co[P[j].verts].max(0) >= lo).all()]
-            if not others:
-                continue
-            extra = [(m2, s2) for m2, s2 in base if s2[0] != name and set(m2) & set(others)] or [None]
-            for ex in extra:
-                for q in range(4 if ex else 1):
-                    co1, F1 = co, F
-                    if ex and q:
-                        co1, F1 = self._turn(co, F, ex[0], M, ex[1], q * math.pi / 2)
-                    for k in range(1, SPIN):
-                        g = 2 * math.pi * k / SPIN
-                        co2, F2 = self._turn(co1, F1, mov, M, (name, axis), g)
-                        for i in mov:
-                            for j in others:
-                                x, y = min(i, j), max(i, j)
-                                if P[x].owners & P[y].owners:
-                                    continue
-                                res, _ = self.pair(x, y, co2, F2, M)
-                                note(x, y, res, f"{label + ', ' if label else ''}{name} spin {round(math.degrees(g))}")
+        turning = [([i for i in self._spin_parts(s) if i not in self.gone], s) for s in spins]
+        for mov, s in turning:
+            if mov and not self.late:
+                self._full_turn(co, F, M, mov, s, [x for x in turning if x[1][0] != s[0] and x[0]], label, note)
         for n, v in seen.items():
             old = self.cross.get(n)
             self.cross[n] = (v if old is None or v[0] > old[0][0] else old[0], (old[1] if old else 0) + 1)
-        self._ground(co, label)
-        self._stretch(co, label)
-        return clean
+        low, torn = self._ground(co, label), self._stretch(co, label)
+        return clean and not low and not torn
+
+    def _full_turn(self, co, F, M, mov, spin, others_turning, label, note):
+        P, (name, axis) = self.m.parts, spin
+        D = M[name] @ _inv(self.m.rest_m[name])
+        ax, c0 = D[:3, :3] @ axis, M[name][:3, 3]
+        ax = ax / max(np.linalg.norm(ax), 1e-30)
+        vs = np.concatenate([co[P[i].verts] for i in mov]) - c0
+        along = vs @ ax
+        R = float(np.linalg.norm(vs - along[:, None] * ax, axis=1).max())
+        side = R * np.sqrt(np.maximum(1 - ax ** 2, 0))
+        lo = c0 + np.minimum(ax * along.min(), ax * along.max()) - side
+        hi = c0 + np.maximum(ax * along.min(), ax * along.max()) + side
+        rest = [j for j in range(len(P)) if j not in mov and j not in self.gone and (co[P[j].verts].min(0) <= hi).all() and (co[P[j].verts].max(0) >= lo).all()]
+        rest = [j for j in rest if any(self.allow[min(i, j), max(i, j)] for i in mov)]
+        if not rest or R < 1e-9:
+            return
+        u = np.cross(D[:3, :3] @ np.roll(axis, 1) + 0.01 * np.roll(ax, 1), ax)
+        u = u / max(np.linalg.norm(u), 1e-30)
+        sw = Sweep(c0, ax, u, R, float(along.min()), float(along.max()))
+        mine = {}
+        for ex in [None] + [x for x in others_turning if set(x[0]) & set(rest)]:
+            for q in range(1, 4) if ex else (0,):
+                co1, F1, M1 = (co, F, M) if ex is None else self._turn(co, F, ex[0], M, ex[1], q * math.pi / 2)
+                for i in mov:
+                    for j in rest:
+                        x, y = min(i, j), max(i, j)
+                        if not self.allow[x, y] or ex and j not in ex[0]:
+                            continue
+                        rel = None
+                        if F1[i] is not None and F1[j] is not None:  # the same two solids placed the same: same angles
+                            rel = (_inv(F1[j]) @ F1[i])[:3].ravel() / np.tile([1, 1, 1, self.m.diag], 3)
+                            old = self.sweeps.setdefault((name, i, j), ([], []))
+                            hit = np.nonzero(np.abs(np.array(old[0]) - rel).max(1) < 5e-5)[0] if old[0] else ()
+                        if rel is not None and len(hit):
+                            ang = old[1][hit[0]]
+                        else:
+                            if i not in mine:
+                                g = self._around(sw, i, co1, F1)
+                                mine[i] = None if g is None else sw.fat(g)
+                            go = self._around(sw, j, co1, F1)
+                            ang = sw.angles(mine[i], go) if mine[i] is not None and go is not None else list(range(5, 360, 5))
+                            if rel is not None:
+                                old[0].append(rel)
+                                old[1].append(ang)
+                        bad, todo, had = 0, [(a, True) for a in ang], set(ang)
+                        for deg, more in todo:  # worst first: three crossings say it all
+                            if bad == 3:
+                                break
+                            if time.perf_counter() > self.t_end:
+                                self.late = True
+                                return
+                            co2, F2, M2 = self._turn(co1, F1, mov, M1, spin, math.radians(deg), F1[i] is None)
+                            res, touch = self.pair(x, y, co2, F2, M2)
+                            if touch and more:  # they graze here: look a little to both sides
+                                side = {(deg + k) % 360 for k in (-5, -2, 2, 5)} - had - {0}
+                                had |= side
+                                todo += [(a, False) for a in sorted(side)]
+                            bad += any(r[0] == "cross" for r in res)
+                            note(x, y, res, f"{label + ', ' if label else ''}{name} spin {deg}")
+
+    def _around(self, sw, i, co, F):
+        """What part i occupies around the axis; the points of a solid are made once."""
+        p = self.m.parts[i]
+        if F[i] is None:
+            return sw.grid(co[p.verts][p.lt])
+        key = (i, round(sw.h, 6))
+        if key not in self.clouds:
+            self.clouds[key] = _cloud(p.home[p.lt], sw.h, np.zeros(3), np.array([0, 0, 1.0]), math.inf, -math.inf, math.inf)
+        q = self.clouds[key]
+        return sw.grid(_apply(F[i], p.home)[p.lt]) if q is None else sw.grid(p=_apply(F[i], q))
 
     def _spin_parts(self, s):
         sub = self.m.subtree(s[0])
         return [i for i, p in enumerate(self.m.parts) if p.owners <= sub]
 
-    def _turn(self, co, F, mov, M, spin, g):
+    def _turn(self, co, F, mov, M, spin, g, move_co=True):
+        """The pose with one spinning part (and all it carries) turned by g. -> vertices, frames, bone matrices"""
         name, axis = spin
-        D = M[name] @ np.linalg.inv(self.m.rest_m[name])
+        D = M[name] @ _inv(self.m.rest_m[name])
         ax = Vector(D[:3, :3] @ axis).normalized()
         c0 = Vector(M[name][:3, 3])
         R = np.array(Matrix.Translation(c0) @ Matrix.Rotation(g, 4, ax) @ Matrix.Translation(-c0), np.float64)
-        F2 = list(F)
+        F2, M2 = list(F), dict(M)
+        for n in self.m.subtree(name):
+            if n in M2:
+                M2[n] = R @ M2[n]
         for i in mov:
             F2[i] = None if F[i] is None else R @ F[i]
-        if any(f is None for f in F) or co is not None and self.want_co:  # skin that bends needs the vertices themselves
+            self.m.parts[i].stamp = None  # no longer the shape of this pose
+        if move_co:
             co = co.copy()
             for i in mov:
                 co[self.m.parts[i].verts] = _apply(R, co[self.m.parts[i].verts])
-        return co, F2
+        return co, F2, M2
 
     def _gap(self, a, b, co):
         va, vb = co[a.verts], co[b.verts]
@@ -869,25 +1154,30 @@ class Judge:
         return float(best)
 
     def _ground(self, co, label):
-        z = co[:, 2]
-        if z.min() >= self.m.ground - self.tol:
-            return
-        for p in self.m.parts:
+        """Parts under the floor. -> any?"""
+        z, bad = co[:, 2], False
+        if self.m.ground is None or z.min() >= self.m.ground - self.tol:
+            return False
+        for i, p in enumerate(self.m.parts):
             d = float(z[p.verts].min() - self.m.ground)
-            if d < -self.tol:
+            if i not in self.gone and d < min(0.0, float(p.home[:, 2].min()) - self.m.ground) - self.tol:
+                bad = True
                 old = self.low.get(p.name)
                 self.low[p.name] = ((d, label) if old is None or d < old[0] else old[:2]) + ((old[2] if old else 0) + 1,)
+        return bad
 
     def _stretch(self, co, label):
+        """Skin pulled apart or crushed. -> any?"""
         m = self.m
         if not len(m.soft):
-            return
+            return False
         t = co[m.soft]
         ln = np.linalg.norm(t - np.roll(t, -1, 1), axis=2)
         ratio = np.where(m.soft_len > 2 * m.tol, ln / np.maximum(m.soft_len, 1e-12), 1).max(1)
         area = np.linalg.norm(_cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1)
         flat = (area < 0.1 * m.soft_area) & (m.soft_area > (2 * m.tol) ** 2)
-        for i in np.unique(m.soft_name[(ratio > 2.2) | flat]):
+        bad = [i for i in np.unique(m.soft_name[(ratio > 2.2) | flat]) if i not in self.gone]
+        for i in bad:
             s = m.soft_name == i
             n, worst = int(((ratio > 2.2) & s).sum()), int(np.where(s, ratio, 0).argmax())
             f = int((flat & s).sum())
@@ -897,6 +1187,7 @@ class Judge:
                 at = m.rest[m.soft[worst if n else int(np.nonzero(flat & s)[0][0])]].mean(0)
                 txt = " and ".join(filter(None, [f"{ratio[worst]:.1f}x, {n} face{'s' if n != 1 else ''}" if n else "", f"{f} face{'s' if f != 1 else ''} crushed" if f else ""]))
                 self.skin[old] = (score, f"{old} {txt} | {label} | rest {_p3(at)}")
+        return bool(bad)
 
 
 # ---------------------------------------------------------------- moving the model and putting it back
@@ -929,6 +1220,7 @@ class Stage:
         return [self.H["hash"](o) for o in self.things] + [
             [round(x, 5) for b, _ in self.pose for k in RAW for x in getattr(b, k)],
             [round(x, 5) for o, _ in self.obj for k in RAW for x in getattr(o, k)],
+            [str(getattr(getattr(o.animation_data, "action_slot", None), "identifier", None)) for o in self.things],
             bpy.context.scene.frame_current, round(bpy.context.scene.frame_subframe, 5)]
 
     def hands_off(self):
@@ -973,7 +1265,7 @@ class Stage:
             act, slot, more = old
             if ad.action != act:
                 ad.action = act
-            if act is not None and slot is not None and ad.action_slot != slot:
+            if act is not None and hasattr(ad, "action_slot") and ad.action_slot != slot:
                 ad.action_slot = slot
             for k, v in more.items():
                 if getattr(ad, k) != v:
@@ -1026,7 +1318,36 @@ class Mover:
                         names.append("IK of " + b.name)
         if not names and self.bone and self.rig.data.bones[self.name].use_connect:
             names = ["connected bone, cannot shift"]
-        return ", ".join(dict.fromkeys(names)) or "driver"
+        ad = (self.rig if self.bone else o).animation_data
+        return ", ".join(dict.fromkeys(names)) or ("a driver" if ad and len(ad.drivers) else "something else sets it")
+
+
+def _leave_edit():
+    """An armature or mesh in Edit Mode shows its rest shape, whatever the pose. -> what to put back"""
+    vl = bpy.context.view_layer
+    obs = [o for o in bpy.context.scene.objects if o.mode == "EDIT"]
+    if not obs:
+        return None
+    was = vl.objects.active
+    if was not in obs:
+        vl.objects.active = obs[0]
+    bpy.ops.object.mode_set(mode="OBJECT")
+    if any(o.mode == "EDIT" for o in obs):
+        raise RuntimeError(f"{obs[0].name} is in Edit Mode: bpy.ops.object.mode_set(mode=\"OBJECT\") first")
+    return obs, was
+
+
+def _back_to_edit(old):
+    obs, was = old
+    vl = bpy.context.view_layer
+    sel = [(o, o.select_get()) for o in bpy.context.scene.objects]
+    for o, _ in sel:
+        o.select_set(o in obs)
+    vl.objects.active = was if was in obs else obs[0]
+    bpy.ops.object.mode_set(mode="EDIT")
+    for o, on in sel:
+        o.select_set(on)
+    vl.objects.active = was
 
 
 # ---------------------------------------------------------------- the test
@@ -1072,15 +1393,24 @@ def _choose(texts, H):
     sc = bpy.context.scene
     how = None
     texts = [str(x).strip() for x in texts if str(x).strip()]
+    names = {}
+    for r in _rigs():
+        names.update({f"{r.name}/{b}": (r.name, b) for b in r.data.bones.keys()})
+    names.update({n: (None, n) for n in list(bpy.data.actions.keys()) + list(sc.objects.keys())})
+    names.update({b: (None, b) for r in _rigs() for b in r.data.bones.keys()})
     prefix = None
-    clean = []
-    for x in texts:
-        head, sep, tail = x.partition("/")
-        if sep and head in sc.objects and head not in bpy.data.actions:
-            prefix = head
-            x = ", ".join(q[len(head) + 1:] if q.startswith(head + "/") else q for q in _split(x))
-        clean.append(x)
-    texts = clean
+
+    def read(text):
+        nonlocal prefix
+        out = []
+        for n, ch in parse(text, names):
+            pre, n = names.get(n, (None, n))
+            if pre is None and "/" in n and n not in names and n.partition("/")[0] in sc.objects:
+                pre, n = n.partition("/")[0], n.partition("/")[2]
+            prefix = pre or prefix
+            out.append((n, ch))
+        return out
+    parsed = [read(x) for x in texts]
     rigs = [sc.objects[prefix]] if prefix and sc.objects[prefix].type == "ARMATURE" else _rigs()
     if not texts:
         mine = [r for r in rigs if r.name in LAST]
@@ -1089,9 +1419,9 @@ def _choose(texts, H):
         elif not rigs and None in LAST:
             texts, how = LAST[None], "the last moves"
         known = {b for r in rigs for b in r.data.bones.keys()} | set(sc.objects.keys())
-        if any((n not in known if ch else n not in bpy.data.actions) for x in texts for n, ch in parse(x)):
-            texts, how = [], None
-    parsed = [parse(x) for x in texts]
+        parsed = [read(x) for x in texts]
+        if any((n not in known if ch else n not in bpy.data.actions) for p in parsed for n, ch in p):
+            texts, how, parsed = [], None, []
     bones = {n for p in parsed for n, ch in p if ch}
     acts = [p[0][0] for p in parsed if not p[0][1]]
     rig = None
@@ -1126,7 +1456,9 @@ def _choose(texts, H):
         a = bpy.data.actions.get(p[0][0])
         if a is None:
             known = list(bpy.data.actions.keys()) + (list(rig.data.bones.keys()) if rig else [])
-            raise ValueError(f"no action named {p[0][0]!r}{_like(p[0][0], known)}; to move a bone add a channel, e.g. \"{p[0][0]} x-30..60\"")
+            if p[0][0] in known or p[0][0] in sc.objects:
+                raise ValueError(f"{p[0][0]!r} needs a channel, e.g. \"{p[0][0]} x-30..60\" (x y z turn in degrees, mx my mz shift, spin)")
+            raise ValueError(f"no bone, object or action named {p[0][0]!r}{_like(p[0][0], known)}")
         if rig is not None and _moves_bones(a, rig, H):
             plan.append(("action", a, rig))
         else:
@@ -1165,17 +1497,26 @@ def _spin_axis(model, name, given):
     q = c - (c * w[:, None]).sum(0)
     val, vec = np.linalg.eigh((q * w[:, None]).T @ q)  # ascending
     val = np.maximum(val, 1e-30)
-    if val[1] < 0.3 * val[2] and val[0] > 0.3 * val[1]:
-        k = 2  # long: a drill, an axle
+    y = model.rest_m[name][:3, 1] / max(np.linalg.norm(model.rest_m[name][:3, 1]), 1e-30)
+    far = t.reshape(-1, 3) @ vec[:, 2]
+    off = abs(float(model.rest_m[name][:3, 3] @ vec[:, 2]) - (far.min() + far.max()) / 2) / max(far.max() - far.min(), 1e-30)
+    # long: a drill, an axle; but a two-blade propeller is long too, across its axis: there the pivot is in the middle
+    along = model.rig is not None and abs(float(y @ vec[:, 2])) > 0.95 or val[0] > 0.7 * val[1] and off > 0.2
+    if val[1] < 0.3 * val[2] and along:
+        k = 2
+    elif val[1] < 0.3 * val[2]:
+        k = None
     elif 1 - val[1] / val[2] < 0.15:
         k = 0  # flat and round: a wheel, a saw
     elif 1 - val[0] / val[1] < 0.15:
         k = 2
     else:
-        raise ValueError(f"{name}: cannot tell which axis it spins about from its shape; give it at rest, e.g. \"{name} spin(0,0,1)\"")
+        k = None
+    if k is None:
+        raise ValueError(f"{name}: cannot tell which axis it spins about from its shape; give it at rest, e.g. \"{name} spin(0,0,1)\" (its length runs {_p3(vec[:, 2])})")
     ax = vec[:, k]
     M = model.rest_m[name][:3, :3]
-    for own in (M / np.linalg.norm(M, axis=0)).T:  # an axis of the bone itself, when it is nearly that
+    for own in (M / np.maximum(np.linalg.norm(M, axis=0), 1e-30)).T:  # an axis of the bone itself, when it is nearly that
         if abs(own @ ax) > 0.996:
             return own * np.sign(own @ ax)
     for own in np.eye(3):
@@ -1189,6 +1530,15 @@ def run(moves, H, sheet=False, max_poses=MAX_POSES, max_s=MAX_S):
     t0 = time.perf_counter()
     if isinstance(moves, str):
         moves = [moves]
+    edit = _leave_edit()
+    try:
+        return _tested(moves, H, sheet, max_poses, max_s, t0)
+    finally:
+        if edit:
+            _back_to_edit(edit)
+
+
+def _tested(moves, H, sheet, max_poses, max_s, t0):
     rig, plan, objects, how, texts = _choose(moves, H)
     if any(x[0] != "moves" for x in plan) and H["sims"]():
         raise RuntimeError("playing an animation would reset unbaked simulations (" + ", ".join(H["sims"]()[:4]) + "): bake them first")
@@ -1210,6 +1560,7 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
     m = Model(rig, objects, H)
     m.build()
     J = Judge(m)
+    J.t_end = t_end
     movers = {n: Mover(rig, n) for x in plan if x[0] == "moves" for n, _ in x[1].parts}
     spins, held, idle = [], {}, []
     for x in plan:
@@ -1225,7 +1576,6 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
     only_spin = [x for x in plan if x[0] == "moves" and all(k == "spin" for _, ch in x[1].parts for k, *_ in ch)]
     plan = [x for x in plan if x not in only_spin]
     count = [0]
-    seen_co = {}
     moved = {}
 
     def full():
@@ -1244,8 +1594,6 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
         if t in mv.done:
             return mv.done[t]
         stage.zero()
-        for o in ([rig] if rig is None else []):
-            pass
         want = {}
         if rig is None or objects:
             bpy.context.view_layer.update()
@@ -1264,24 +1612,29 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
             up = None
             if movers[n].bone:
                 b = rig.data.bones[n].parent
-                up = M[b.name] @ np.linalg.inv(m.rest_m[b.name]) if b else None
+                up = M[b.name] @ _inv(m.rest_m[b.name]) if b else None
+                if up is not None and abs(np.linalg.det(up[:3, :3])) < 1e-9:
+                    continue
             elif bpy.data.objects[n].parent is not None:
                 continue  # its parent may move too: nothing to compare with
-            D = M[n] @ np.linalg.inv(m.rest_m[n])
+            D = M[n] @ _inv(m.rest_m[n])
             if up is not None:
-                D = np.linalg.inv(up) @ D
+                D = _inv(up) @ D
             A = D[:3, :3] / np.maximum(np.linalg.norm(D[:3, :3], axis=0), 1e-12)
             off = math.degrees(math.acos(max(-1.0, min(1.0, (np.trace(R.T @ A) - 1) / 2))))
             head = m.rest_m[n][:3, 3]
             if off > 1.0 or np.linalg.norm(_apply(D, head[None])[0] - head - shift) > 2 * m.tol:
-                held[n] = movers[n].why()
+                far = abs(t - mv.rest_t())
+                if n not in held or far < held[n][0]:
+                    held[n] = (far, movers[n].why() + (f" from {mv.label(t)}" if mv.ranged else ""))
         own = [s for s in spins]
         ok, co = judge(mv.label(t), own, slid)
         for n in want:
             moved[n] = max(moved.get(n, 0.0), float(np.abs(co - m.rest).max()))
             if n in idle and moved[n] > 1e-4 * m.diag and (len(want) == 1 or links):
                 idle.remove(n)  # a control bone: an IK target, the source of a constraint
-        mv.done[t] = (ok, co if len(mv.done) < 6 else None)
+        mv.span = max(mv.span, float(np.abs(co - m.rest).max()))
+        mv.done[t] = (ok, co if len(mv.done) < 60 and len(co) < 200_000 else None)
         return mv.done[t]
 
     # 1. the rest pose with everything that spins
@@ -1295,7 +1648,9 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
     for x in plan:
         if x[0] == "moves":
             mv = x[1]
-            mv.pts = sorted({0.0, 0.25, 0.5, 0.75, 1.0, mv.rest_t()}) if mv.ranged else [0.0]
+            turn = max([abs(b - a) for _, ch in mv.parts for k, _, a, b in ch if k == "turn"] or [0])
+            n = min(max(4, int(math.ceil(turn / 80))), 48)  # a whole turn must not look like no turn
+            mv.pts = sorted({i / n for i in range(n + 1)} | {mv.rest_t()}) if mv.ranged else [0.0]
         else:
             act, own = (x[1], x[2]) if x[0] == "action" else (None, None)
             sc = bpy.context.scene
@@ -1381,6 +1736,8 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
         mv = x[1] if x[0] == "moves" else None
         if mv is None or not mv.ranged or not mv.done:
             continue
+        if mv.span < 1e-4 * m.diag:
+            continue  # nothing moved: there is no range to speak of
         r0, pts = mv.rest_t(), sorted(mv.done)
         fine = max(0.5 / max(mv.width(), 0.5), 1e-3)
         ends = []
@@ -1414,6 +1771,7 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
             nd = 1 if k == "turn" else 3
             clear.append(f"{n} {'m' if k == 'move' else ''}{'xyz'[ax]}{_n(round(va, nd) + 0.0)}..{_n(round(vb, nd) + 0.0)} of {_n(a)}..{_n(b)}")
     # ---------------- the answer
+    stuck = [x[1].text for x in plan if x[0] == "moves" and x[1].done and x[1].span < 1e-4 * m.diag and any(a or b for _, ch in x[1].parts for _, _, a, b in ch)]
     for n in movers:
         if n not in idle and n not in held and n not in [s[0] for s in spins] and n in moved and moved[n] < 1e-4 * m.diag:
             idle.append(n)
@@ -1427,24 +1785,26 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
             if who:
                 cut.append(f"{txt} {'; '.join(who[:4])}{' ...' if len(who) > 4 else ''}")
         cut = [f"{why} limit: " + ", ".join(cut)]
+    if J.late and not cut:
+        cut.append("time limit: the last poses were tested only in part")
     cut += sorted(m.cut)[:3]
     cross = sorted(J.cross.items(), key=lambda kv: -kv[1][0][0])
     nb = len(rig.data.bones) if rig else len(objects)
-    what = f"{count[0]} pose{'s' if count[0] != 1 else ''}" + (f" + {SPIN} spin steps each ({', '.join(f'{n} about {_p3(a)}' for n, a in spins)})" if spins else "") + f", {nb} {'bone' if rig else 'moving object'}{'s' if nb != 1 else ''}, " \
+    what = f"{count[0]} pose{'s' if count[0] != 1 else ''}" + (f" x full turn ({', '.join(f'{n} about {_p3(a)}' for n, a in spins)})" if spins else "") + f", {nb} {'bone' if rig else 'moving object'}{'s' if nb != 1 else ''}, " \
         f"{len(m.obs)} mesh{'es' if len(m.obs) != 1 else ''}, {time.perf_counter() - t0:.1f} s"
     if not count[0]:
-        what += "; no motion tested"
+        cut.append("no motion tested: name a bone, e.g. moves=[\"Arm x-30..60\"]")
     out = {"ok": True, "tested": what}
     if cut:
         out["cut"] = "; ".join(cut)
     if cross:
-        out["cross"] = [f"{n} {_n(round(v[0], 3))} | {v[1]} | {c} pose{'s' if c != 1 else ''} | rest {_p3(v[2])} / {_p3(v[3])}{f' | {len(J.spots[n])} places' if len(J.spots[n]) > 1 else ''}" for n, (v, c) in cross[:8]]
+        out["cross"] = [f"{n} {_d(v[0])} | {v[1]} | {c} pose{'s' if c != 1 else ''} | rest {_p3(v[2])} / {_p3(v[3])}{f' | {len(J.spots[n])} places' if len(J.spots[n]) > 1 else ''}" for n, (v, c) in cross[:8]]
         if len(cross) > 8:
-            out["more"] = f"{len(cross) - 8} more, deepest {cross[8][0]} {_n(round(cross[8][1][0][0], 3))}"
+            out["more"] = f"{len(cross) - 8} more, deepest {cross[8][0]} {_d(cross[8][1][0][0])}"
     if J.open:
-        out["open"] = [f"{n} {_n(round(g, 3))} apart | {lab}" for n, (g, lab) in sorted(J.open.items(), key=lambda kv: -kv[1][0])[:4]]
+        out["open"] = [f"{n} {_d(g)} apart | {lab}" for n, (g, lab) in sorted(J.open.items(), key=lambda kv: -kv[1][0])[:4]]
     if J.low:
-        out["ground"] = [f"{n} {_n(round(d, 3))} | {lab} | {c} pose{'s' if c != 1 else ''}" for n, (d, lab, c) in sorted(J.low.items(), key=lambda kv: kv[1][0])[:4]]
+        out["ground"] = [f"{n} {_d(d)} | {lab} | {c} pose{'s' if c != 1 else ''}" for n, (d, lab, c) in sorted(J.low.items(), key=lambda kv: kv[1][0])[:4]]
     if J.skin:
         out["skin"] = [v[1] for v in sorted(J.skin.values(), reverse=True)[:4]]
     if "weights" in m.notes:
@@ -1453,23 +1813,25 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
         out["idle"] = ", ".join(idle[:6]) + (" moves no mesh" if len(idle) == 1 else " move no mesh")
     if "still" in m.notes:
         out["idle"] = "; ".join(filter(None, [out.get("idle"), m.notes["still"]]))
-    if len(out) > 2:
+    if len(out) > 2 or stuck and held:
         out["ok"] = False
     if held:
-        out["held"] = [f"{n}: {w}" for n, w in list(held.items())[:4]]
+        out["held"] = [f"{n}: {w}" for n, (_, w) in list(held.items())[:4]]
     if J.joints:
         jo = sorted(J.joints.items(), key=lambda kv: -kv[1])
-        out["joint"] = ", ".join(f"{n} {_n(round(d, 3))}" for n, d in jo[:3]) + (f" +{len(jo) - 3}" if len(jo) > 3 else "")
+        out["joint"] = ", ".join(f"{n} {_d(d)}" for n, d in jo[:3]) + (f" +{len(jo) - 3}" if len(jo) > 3 else "")
     if clear:
         out["clear"] = clear[:8] + ([f"+{len(clear) - 8}"] if len(clear) > 8 else [])
     if J.n_fits:
         out["rest"] = f"{J.n_fits} fit{'s' if J.n_fits != 1 else ''} not counted"
         if J.bad_rest:
-            out["rest"] += "; deep: " + ", ".join(f"{n} {_n(round(d, 3))}" for n, d in sorted(J.bad_rest.items(), key=lambda kv: -kv[1])[:4])
+            out["rest"] += "; deep: " + ", ".join(f"{n} {_d(d)}" for n, d in sorted(J.bad_rest.items(), key=lambda kv: -kv[1])[:4])
     if J.light:
         li = [n for n in J.light if n not in J.cross]
         if li:
             out["light"] = ", ".join(li[:4]) + (f" +{len(li) - 4}" if len(li) > 4 else "")
+    if "note" in m.notes:
+        out["note"] = m.notes["note"]
     if m.skipped:
         out["skipped"] = f"{len(m.skipped)}: " + ", ".join(m.skipped[:3])
     return out, _cases(m, J, cross, plan, frames, stage, spins, movers, pose, play) if sheet else []
@@ -1512,7 +1874,6 @@ def _cases(m, J, cross, plan, frames, stage, spins, movers, pose, play):
         co, M = m.read(), m._matrices()
         if turn:
             s = next(x for x in spins if x[0] == turn[0])
-            J.want_co = True
             co = J._turn(co, [np.eye(4)] * len(P), J._spin_parts(s), M, s, math.radians(turn[1]))[0]
         return co
     done = set()

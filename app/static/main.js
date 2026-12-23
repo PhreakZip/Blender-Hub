@@ -37,7 +37,7 @@ function state(j) {
   if (j.state === 'closed') return ['closed', t('s_closed')];
   if (j.busy && j.overdue) return ['stuck', t('s_stuck')];
   if (j.rendering || j.busy === 'turntable' || j.busy === 'render_commit') return ['busy', t('s_photo')];
-  if (j.busy === 'rig_test') return ['busy', [t('s_motion'), (j.progress || '').split(': ').slice(1).join(': ')].filter(Boolean).join(' · ')];
+  if (j.busy === 'rig_test') return ['busy', [t('s_motion'), (j.progress || '').split(': ').slice(1).join(': ').replace(/ \u00b7 (\d+)$/, (_, n) => ' \u00b7 ' + t('pose', { n }))].filter(Boolean).join(' · ')];
   if (j.busy) return ['busy', t('s_busy') + ' ' + dur(now() - j.busy_since)];
   if (!j.labels.length) return j.ended ? (j.ended.why === 'released' ? ['done', t('s_released')] : ['closed', t('s_expired')]) : ['closed', t('s_free')];
   const quiet = now() - j.last_at;
@@ -47,7 +47,8 @@ const running = j => j.state === 'on' && (j.labels.length > 0 || j.busy);
 const empty = j => !running(j) && !j.mseq && !j.history.length && !j.agents.length;
 const step = j => { const a = j.agents[0]; return a && a.step ? a.step : ''; };
 const tris = j => models.get(j.id)?.tris ?? j.live.tris;
-const facts = j => [tris(j) != null && `${num(tris(j))} ${t('tris')}`, j.objects && `${num(models.get(j.id)?.count ?? j.objects)} ${t('objs')}`, j.state === 'on' && j.ram && `${num(j.ram)} MB`,
+const many = (n, k) => `${num(n)} ${t(n === 1 ? k + '1' : k)}`;
+const facts = j => [tris(j) != null && many(tris(j), 'tris'), j.objects && many(models.get(j.id)?.count ?? j.objects, 'objs'), j.state === 'on' && j.ram && `${num(j.ram)} MB`,
   j.born && dur((j.state === 'closed' ? j.end || j.last_at : now()) - j.born)].filter(Boolean);
 
 // ---- bench
@@ -84,8 +85,9 @@ function card(j) {
   const fs = facts(j); if (c.f.childElementCount !== fs.length) c.f.replaceChildren(...fs.map(() => el('span'))); fs.forEach((x, i) => put(c.f.children[i], x));
   const hk = j.history.length + '/' + (j.history.at(-1)?.at ?? 0);
   if (c.hk !== hk) { c.hk = hk; c.r.replaceChildren(...j.history.slice(-44).map(e => { const n = (e.added || 0) + (e.changed || 0) + (e.removed || 0), i = el('i', { className: !e.ok ? 'bad' : e.cmd === 'turntable' || e.cmd === 'screenshot' ? 'pic' : '', title: what(e) + (e.note ? ': ' + e.note : '') }); i.style.height = Math.min(20, 3 + 4 * Math.log2(1 + n)) + 'px'; return i; })); }
-  c.x.hidden = j.state !== 'closed'; put(c.x, t('forget'));
-  c.none.hidden = !!(m && m.nodes.length); if (!c.none.hidden) put(c.none, j.old ? t('old') : m ? t('nothing') : j.mseq || j.state === 'on' ? t('loading') : t('nopreview'));
+  c.x.hidden = !!running(j); put(c.x, t('forget'));
+  const geo = !!m && m.nodes.some(n => n.g);
+  c.none.hidden = geo && !!c.shown; if (!c.none.hidden) put(c.none, j.old ? t('old') : m ? t(!m.nodes.length ? 'nothing' : geo ? 'loading' : 'tooBig') : j.mseq || j.state === 'on' ? t('loading') : t('nopreview'));
   return c.root;
 }
 
@@ -97,10 +99,11 @@ function drawThumbs() {
   for (const [id, c] of cards) {
     const m = models.get(id); if (!m || !m.nodes.length || c.drawn === m.key) continue;
     for (const n of m.nodes) if (n.g) R.geometry(n.g);
-    const b = bounds(m.nodes, R.geo, n => n.disp === 'wire'); if (!b) continue;
+    const b = bounds(m.nodes, R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo); if (!b) continue;
     const ctr = [0, 1, 2].map(i => (b[0][i] + b[1][i]) / 2), rad = Math.max(Math.hypot(...b[1].map((v, i) => v - b[0][i])) / 2, 1e-3), fov = .6, f = Camera.fit(ctr, rad, fov, 4 / 3);
     const ok = R.draw(m, { eye: f.eye, dir: f.dir, fov, near: Math.max(f.d - rad * 1.3, rad * .02), far: f.d + rad * 1.3 }, { mode: 0, w: 480, h: 360, bg: BG[0], bounds: b });
     c.cv.getContext('2d').drawImage(R.canvas, 0, 0); if (ok) c.drawn = m.key;
+    c.shown = c.none.hidden = true;
   }
   tidy();
 }
@@ -170,11 +173,16 @@ function hint() {
   const key = txt.join('|'); if ($('#note').dataset.k !== key) { $('#note').dataset.k = key; $('#note').replaceChildren(...(txt[0] ? [el('b', { textContent: txt[0] }), '. '] : []), txt[1] || ''); }
 }
 
-let partsKey, actKey, photoKey, photoUrl;
+let partsKey, actKey, photoKey, photoUrl, nowKey;
 function side(j) {
   const m = models.get(j.id), a = j.agents[0], [cls, txt] = state(j);
-  const st = el('span', { className: 'state ' + cls, textContent: txt }); st.style.cssText = 'position:static;display:inline-flex;margin-bottom:7px';
-  $('#now').replaceChildren(st, ...(a && a.task ? [el('p', { textContent: a.task })] : []), ...(step(j) ? [el('p', { className: 'step' }, el('span', { textContent: t('step') + ': ', style: 'color:var(--dim)' }), step(j))] : []), el('div', { className: 'facts' }, ...facts(j).map(x => el('span', { textContent: x }))));
+  const nk = [j.id, a && a.task, step(j), getLang()].join('~');
+  if (nk !== nowKey) { // the texts only when they change: their full version is in a tooltip
+    nowKey = nk; const st = el('span'); st.style.cssText = 'position:static;display:inline-flex;margin-bottom:7px';
+    $('#now').replaceChildren(st, ...(a && a.task ? [el('p', { textContent: a.task, title: a.task })] : []), ...(step(j) ? [el('p', { className: 'step', title: step(j) }, el('span', { textContent: t('step') + ': ', style: 'color:var(--dim)' }), step(j))] : []), el('div', { className: 'facts' }));
+  }
+  const st = $('#now').firstChild; if (st.className !== 'state ' + cls) st.className = 'state ' + cls; put(st, txt);
+  $('#now .facts').replaceChildren(...facts(j).map(x => el('span', { textContent: x })));
   photo(j);
   const pk = [m?.key, S.find, S.sel, [...S.hidden].join(), S.only && [...S.only].join(), getLang()].join('~');
   if (pk !== partsKey) { partsKey = pk; parts(m); }
@@ -283,7 +291,7 @@ addEventListener('pagehide', () => { gone = true; fetch('/api/bye', { method: 'P
 addEventListener('pageshow', e => { if (e.persisted) { gone = false; poke(); } });
 new ResizeObserver(redraw).observe($('#stage'));
 $('#back').onclick = close;
-$('#lang').onclick = () => { setLang(getLang() === 'pt' ? 'en' : 'pt'); cards.clear(); partsKey = actKey = photoKey = null; $('#note').dataset.k = ''; if (S.open) modes(); render(); thumbs(); };
+$('#lang').onclick = () => { setLang(getLang() === 'pt' ? 'en' : 'pt'); cards.clear(); partsKey = actKey = photoKey = null; $('#note').dataset.k = ''; delete $('#focus').dataset.seq; if (S.open) modes(); render(); thumbs(); };
 $('#find').oninput = e => { S.find = e.target.value; partsKey = null; render(); };
 $('#showall').onclick = () => { S.hidden.clear(); S.only = null; upd(); };
 $('#big').onclick = () => $('#big').close();
