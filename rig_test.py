@@ -174,26 +174,39 @@ _a = np.arccos(1 - 2 * (np.arange(120) + 0.5) / 120), np.pi * (1 + 5 ** 0.5) * n
 AROUND = np.stack([np.sin(_a[0]) * np.cos(_a[1]), np.sin(_a[0]) * np.sin(_a[1]), np.cos(_a[0])], 1)  # directions all around
 
 
-def _loose(tris, weld):
-    """Loose part of each triangle; closed solids that only meet at corners or edges (a frame of three boxes) are parts of their own.
-    Those that share a face (the bands of a rod) are one."""
-    isl = _islands(tris, weld)
+def _whole(tris, weld):
+    """-> (piece of each triangle by its own vertices, is that piece closed by itself?)"""
     raw = _islands(tris, np.arange(len(weld)))
-    if not len(raw) or raw.max() == isl.max():
-        return isl
     e = np.concatenate([np.sort(weld[tris[:, k]], axis=1) for k in ([0, 1], [1, 2], [2, 0])])
     keys, n = np.unique(np.c_[np.tile(raw, 3), e], axis=0, return_counts=True)
     whole = np.ones(int(raw.max()) + 1, bool)
     whole[keys[n % 2 == 1, 0]] = False
+    return raw, whole
+
+
+def _inner(tris, weld):
+    """The faces two closed solids of one mesh share (the bands of a rod, stacked blocks): they are inside, and one solid stays."""
+    out = np.zeros(len(tris), bool)
+    if not len(tris) or _islands(tris, weld).max() == _islands(tris, np.arange(len(weld))).max():
+        return out
+    raw, whole = _whole(tris, weld)
     mine = np.nonzero(whole[raw])[0]
-    at = {}
-    for q, x in zip(raw[mine].tolist(), weld[tris[mine]].tolist()):
+    at, w, own = {}, weld[tris[mine]].tolist(), raw[mine].tolist()
+    for q, x in zip(own, w):
         for v in x:
             at.setdefault(v, set()).add(q)
-    for q, (x, y, z) in zip(raw[mine].tolist(), weld[tris[mine]].tolist()):
-        both = at[x] & at[y] & at[z]
-        if len(both) > 1:
-            whole[list(both)] = False
+    out[mine] = [len(at[x] & at[y] & at[z]) > 1 for x, y, z in w]
+    all_in = np.ones(len(whole), bool)
+    np.logical_and.at(all_in, raw, out)
+    return np.zeros(len(tris), bool) if all_in.any() else out  # the same solid twice
+
+
+def _loose(tris, weld):
+    """Loose part of each triangle; closed solids that only meet at corners or edges (a frame of three boxes) are parts of their own."""
+    isl = _islands(tris, weld)
+    if not len(isl) or _islands(tris, np.arange(len(weld))).max() == isl.max():
+        return isl
+    raw, whole = _whole(tris, weld)
     return np.unique(np.where(whole[raw], raw + int(isl.max()) + 1, isl), return_inverse=True)[1].reshape(-1)
 
 
@@ -321,6 +334,7 @@ class Part:
         self.trees, self.stamp, self.cur = {}, None, None
 
     def prepare(self, co, weld):
+        self.tris = self.tris[~_inner(self.tris, weld)]
         self.verts, lt = np.unique(self.tris, return_inverse=True)
         self.lt = lt.reshape(-1, 3)                    # faces as indices into self.verts
         self.home = co[self.verts]                     # vertices at rest
