@@ -1594,6 +1594,84 @@ a, b = px(args["a"]), px(args["b"]); result = [float((abs(a - b).max(2) > .1).me
         for cmd, kw in (("screenshot", {}), ("turntable", dict(agent="A", views=1, size=64, force=True)), ("turntable", dict(agent="A", objects=["ground"], isolate=False, views=1, size=64, force=True, shading="wireframe"))):
             H._call("p1", cmd, token=t, **kw)
         check(f"the simulation stays where it was: {name}", run(H, "p1", t, sim) == was and len(was) > 12, was[:12])
+    dust = "s = cube('dust', .15, (0, 0, -9), (1, 1, 0)); s.hide_set(True); r = bpy.data.objects['r0']; bpy.context.view_layer.objects.active = r; ps = r.modifiers.new('p', 'PARTICLE_SYSTEM').particle_system.settings; ps.count = 60; ps.frame_end = 20; ps.render_type = 'OBJECT'; ps.instance_object = s; ps.particle_size = 1\nfor f in range(1, 21): bpy.context.scene.frame_set(f)"
+    clean = "\nif bpy.context.scene.rigidbody_world: bpy.ops.rigidbody.world_remove()\n"
+    new(KIT_TOOLS + clean + KITS["rubble that has fallen"] + "\nbpy.context.scene.frame_set(1)\n" + dust)
+    was = run(H, "p1", t, sim)
+    for sh in ("solid", "rendered"):
+        H._call("p1", "turntable", token=t, agent="A", views=1, size=64, force=True, shading=sh)
+    check("a rock that falls and sheds dust stays where it was", run(H, "p1", t, sim) == was and len(was) > 60, was[:12])
+    # one thing that falls changes nothing in the picture of the rest
+    new(KIT_TOOLS + clean + """
+g = plane(); k = group("Kit", True); w = cube("beam", .4, (0, 0, .7), (1, 0, 0), k); w.scale = (4, 1, 1); w.rotation_euler = (0, .7, 0)
+c = cube("collision", 1.5, (0, 0, .5), (1, 1, 0), k); c.hide_render = True; hide("Kit"); put(k, .8); e = bpy.data.objects["e"]; e.scale = (1, 1, 2)
+l = bpy.data.objects.new("bulb", bpy.data.lights.new("bulb", "POINT")); l.data.energy = 200; l.location = (0, -1, 1); k.objects.link(l)
+p = cube("p", .6, (-1, 0, .3), (0, 1, 0)); p.scale = (3, 1, 1); q = cube("q", .4, (0, 0, 0), (0, 0, 1)); q.parent = p; q.location = (0, 0, 1); q.rotation_euler = (0, .7, .5)
+s = cube("s", .6, (-1, -1, .5), (1, 0, 1)); m = s.modifiers.new("s", "SUBSURF"); m.levels = 0; m.render_levels = 3
+tuft = cube("tuft", .05, (0, 0, -9), (0, 1, 1)); tuft.hide_set(True); bpy.ops.mesh.primitive_grid_add(x_subdivisions=70, y_subdivisions=70, size=9, location=(0, 0, -.5)); nodes(bpy.context.object, tuft)
+r = cube("r", .5, (0, 0, 3), (0, 0, 0)); bpy.ops.rigidbody.world_add(); bpy.ops.rigidbody.object_add()
+""")
+    for cmd, kw in (("screenshot", dict(size=320)), ("turntable", dict(agent="A", views=1, size=192, force=True, sheet=False))):
+        for sh in ("solid", "rendered", "wireframe"):
+            f, took = [], []
+            for on in (False, True):
+                run(H, "p1", t, "bpy.context.scene.rigidbody_world.enabled = args['on']", args={"on": on})
+                t0 = time.time()
+                r = H._call("p1", cmd, token=t, shading=sh, **kw)
+                took.append(time.time() - t0)
+                f.append((r["result"].get("path") or r["result"]["frames"][0]) if r["ok"] else r["error"])
+            check(f"a falling body leaves the rest as it is: {cmd}, {sh}", same(*f) and took[1] < 2 * took[0] + 2, (f, took))
+    # what follows a fallen rock is where the rock is
+    new(KIT_TOOLS + clean + KITS["rubble that has fallen"] + """
+c = bpy.data.objects.new("c", bpy.data.cameras.new("c")); root.objects.link(c); c.location = (6, -6, 3); c.constraints.new("TRACK_TO").target = bpy.data.objects["r4"]; sc = bpy.context.scene; sc.camera = c
+h = group("Rubble", True); [h.objects.link(o) for o in bpy.data.objects if o.name[0] == "r"]; bpy.context.view_layer.update()""")
+    f = [H._call("p1", "turntable", token=t, agent="A", camera="scene", size=128, force=True, isolate=False)["result"]["frames"][0]]
+    run(H, "p1", t, "dg = bpy.context.evaluated_depsgraph_get(); m = {o.name: o.evaluated_get(dg).matrix_world.copy() for o in bpy.context.scene.objects}; bpy.context.scene.rigidbody_world.enabled = False; [o.constraints.clear() for o in bpy.context.scene.objects]\nfor o in bpy.context.scene.objects: o.matrix_world = m[o.name]")
+    f.append(H._call("p1", "turntable", token=t, agent="A", camera="scene", size=128, force=True, isolate=False)["result"]["frames"][0])
+    n = run(H, "p1", t, """
+import numpy as np
+def px(f):
+    i = bpy.data.images.load(f); a = np.empty(len(i.pixels), np.float32); i.pixels.foreach_get(a); bpy.data.images.remove(i); return a
+a, b = px(args["f"][0]), px(args["f"][1]); result = [float((abs(a - b) > .1).mean()), float(a[:-4:4].std())]""", args={"f": f})
+    check("a camera that follows a fallen rock sees it", n[0] < .002 and n[1] > .05, (n, f))
+    new(KIT_TOOLS + clean + KITS["rubble that has fallen"] + "\nh = group('Rubble', True); [h.objects.link(o) for o in bpy.data.objects if o.name[0] == 'r']")
+    f = []
+    for eye in (False, True):
+        run(H, "p1", t, "[o.hide_set(args['eye']) for o in bpy.data.collections['Rubble'].objects]", args={"eye": eye})
+        f.append(H._call("p1", "turntable", token=t, agent="A", collection="Rubble", views=1, size=192, force=True)["result"]["frames"][0])
+    check("fallen rubble with closed eyes lies where it fell", same(*f), f)
+    # helpers of a model are not in its picture, hidden or not; what it only reads is
+    wall = "a = group('Robot', True); w = cube('wall', 2, (0, 0, 1), (1, .8, .2), a); k = cube('cut', 1, (0, -1, 1), (.9, .1, .1), a); k.scale = (.6, 3, .6); m = w.modifiers.new('b', 'BOOLEAN'); m.object = k; "
+    body = "a = group('Robot', True); h = cube('helper', 3, (0, 0, 1), (1, 0, 1), a); b = cube('body', 1.5, (0, 0, 1), (.1, .8, .2), a); "
+    off = "; h.hide_set(True); h.hide_render = True"
+    seen = "bpy.data.objects['%s'].hide_set(False)"
+    for name, code, helper in (("a cutter hidden twice", wall + "k.hide_set(True); k.hide_render = True", "cut"), ("a cutter without a look", wall + "k.hide_set(True); k.data.materials.clear()", "cut"),
+                               ("a deform cage", body + "m = b.modifiers.new('d', 'MESH_DEFORM'); m.object = h; bpy.context.view_layer.objects.active = b; bpy.ops.object.meshdeform_bind(modifier='d')" + off, "helper"),
+                               ("a dense model it is wrapped to", body + "m = b.modifiers.new('d', 'SHRINKWRAP'); m.target = h" + off, "helper"), ("a joined part", body + "h.scale = (.6, .6, .4); m = b.modifiers.new('d', 'BOOLEAN'); m.operation = 'UNION'; m.object = h" + off, "helper")):
+        new(KIT_TOOLS + code)
+        kw = dict(token=t, agent="A", views=1, size=192, sheet=False, force=True)
+        f = [H._call("p1", "turntable", objects=["body" if helper == "helper" else "wall"], **kw)["result"]["frames"][0], H._call("p1", "turntable", collection="Robot", **kw)["result"]["frames"][0]]
+        run(H, "p1", t, KIT_TOOLS + "hide('Robot')")
+        f.append(H._call("p1", "turntable", collection="Robot", **kw)["result"]["frames"][0])
+        check(f"{name} is not drawn, nor in a hidden collection", same(f[0], f[1]) and same(f[1], f[2]), f)
+    new(KIT_TOOLS + wall + "k.hide_set(True); hide('Robot')")
+    r = H._call("p1", "turntable", token=t, agent="A", collection="Robot", views=1, size=64, force=True)
+    check("a cutter that may be a model is named", "cut" in r["result"].get("warning", ""), r)
+    new(KIT_TOOLS + "a = group('Level', True); g = plane(a); g.scale = (.5, .5, 1); tuft = cube('tuft', .2, (0, 0, -3), (0, 1, 0), a); tuft.hide_set(True); q = cube('scatter', .1, (0, 0, 0), (1, 0, 0), a); nodes(q, tuft); ng = q.modifiers[0].node_group; i = ng.nodes.new('GeometryNodeObjectInfo'); i.inputs['Object'].default_value = g; ng.links.new(i.outputs['Geometry'], next(n for n in ng.nodes if n.type == 'INSTANCE_ON_POINTS').inputs['Points'])")
+    f = []
+    for how in ("seen", "hidden"):
+        if how == "hidden":
+            run(H, "p1", t, KIT_TOOLS + "hide('Level')")
+        f.append(H._call("p1", "turntable", token=t, agent="A", collection="Level", views=1, size=192, force=True)["result"]["frames"][0])
+    check("a hidden level keeps the ground its scatter reads, and only that", same(*f), f)
+    new(KIT_TOOLS + "g = plane(); g.instance_type = 'VERTS'; c = cube('trunk', .2, (0, 0, .4), (.5, .3, .1)); c.parent = g; q = cube('leaf', .4, (0, 0, .5), (0, 1, 0)); q.parent = c")
+    f = [H._call("p1", "turntable", token=t, agent="A", views=1, size=192, force=True, **kw)["result"]["frames"][0] for kw in ({}, dict(objects=["ground"]))]
+    check("leaves of the trunks a carrier spreads are drawn", same(*f), f)
+    new(KIT_TOOLS + "k = group('Kit', True); w = cube('wall', 2, (0, 0, 1), (1, .8, .2), k); q = cube('cut', 1, (0, -1, 1), (.9, .1, .1), k); q.scale = (.6, 3, .6); m = w.modifiers.new('b', 'BOOLEAN'); m.object = q; q.hide_render = True; hide('Kit'); put(k, 0)")
+    f = [H._call("p1", "screenshot", token=t, size=320, shading="wireframe")["result"]["path"]]
+    run(H, "p1", t, "bpy.data.collections['Kit'].objects.unlink(bpy.data.objects['cut'])")
+    f.append(H._call("p1", "screenshot", token=t, size=320, shading="wireframe")["result"]["path"])
+    check("the wires of a kit leave out its hidden cutter", same(*f), f)
     # a timeline plays what reads the scene, and what appears on the way
     ball = KIT_TOOLS + "plane(); a = cube('a', .5, (0, 0, .5), (1, 0, 0)); sc = bpy.context.scene; bpy.app.handlers.frame_change_post.clear()\ndef drive(path):\n    f = a.driver_add('location', 0); f.driver.type = 'SUM'; v = f.driver.variables.new(); v.targets[0].id_type = 'SCENE'; v.targets[0].id = sc; v.targets[0].data_path = path; (f.modifiers[0] if len(f.modifiers) else f.modifiers.new('GENERATOR')).coefficients = (-1.2, .1)\n"
     on = "def h(s, dg=None): %s\nbpy.app.handlers.frame_change_post.append(h)"
@@ -1610,7 +1688,7 @@ a, b = px(args["a"]), px(args["b"]); result = [float((abs(a - b).max(2) > .1).me
     new(ball + "b = cube('flash', .6, (.9, .9, .5), (1, 1, 0))\nfor k in ('hide_render', 'hide_viewport'):\n    for v, f in ((True, 1), (False, 12)): setattr(b, k, v); b.keyframe_insert(k, frame=f)\nsc.frame_set(1)")
     r = H._call("p1", "turntable", token=t, agent="A", objects=["ground", "a"], isolate=False, timeline=[1, 5, 20], size=128, force=True)["result"]["frames"]
     check("a timeline shows what appears on the way", same(r[0], r[1]) and not same(r[1], r[2]) and run(H, "p1", t, "o = bpy.data.objects['flash']; result = [o.hide_render, o.hide_viewport]") == [True, True], r)
-    new(KIT_TOOLS + "bpy.ops.rigidbody.world_add(); s = cube('s', 1, (0, 0, 3), (1, 0, 0)); bpy.ops.rigidbody.object_add(); s.rigid_body.mass = 7; s.keyframe_insert('location', frame=1); s.location.x = 2; bpy.context.scene.timeline_markers.new('m', frame=3)")
+    new(KIT_TOOLS + clean + "bpy.ops.rigidbody.world_add(); s = cube('s', 1, (0, 0, 3), (1, 0, 0)); bpy.ops.rigidbody.object_add(); s.rigid_body.mass = 7; s.keyframe_insert('location', frame=1); s.location.x = 2; bpy.context.scene.timeline_markers.new('m', frame=3)")
     now = "s = bpy.data.objects['s']; w = bpy.context.scene.rigidbody_world; bpy.context.view_layer.update(); result = [s.rigid_body.mass, [o.name for o in w.collection.objects], list(s.location), [round(v, 3) for v in s.matrix_world.translation], len(bpy.context.scene.timeline_markers), len(bpy.data.scenes)]"
     was = run(H, "p1", t, now)
     H._call("p1", "turntable", token=t, agent="A", views=1, size=96, force=True)

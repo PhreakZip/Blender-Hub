@@ -615,65 +615,100 @@ def _targets(req):
         obs = [o for o in obs if o.display_type not in ("WIRE", "BOUNDS")] or obs
         hidden = {o.name for o in obs if not o.visible_get()}
         if hidden:
-            parts = _sources(obs + also)
+            parts, doubt, both = _sources(obs + also)
+            both = sorted(both & hidden - parts)
+            if both:
+                req["_told"] = f"drawn, though they also cut something here: {', '.join(both[:4])}{'...' if len(both) > 4 else ''}; name the parts in objects= to leave them out"
+            if doubt & hidden - parts:
+                parts |= _seen_through(obs + also, doubt)
             obs = [o for o in obs if o.name not in hidden or o.name not in parts]
     if not obs and not also:
         raise ValueError("no mesh objects in target")
     return obs, also
 
 
+def _uses(x):
+    """The objects and collections a modifier or particle setting points at; for Geometry Nodes, those of its inputs and nodes too."""
+    out = []
+    for p in x.bl_rna.properties:
+        if p.type == "POINTER" and p.identifier not in ("rna_type", "id_data"):
+            with contextlib.suppress(Exception):
+                out.append(getattr(x, p.identifier))
+    if getattr(x, "type", None) == "NODES":
+        with contextlib.suppress(Exception):  # the values of its inputs: 5.x, then 4.x
+            if hasattr(x, "properties"):
+                ins = x.properties.inputs
+                out += [getattr(getattr(ins, k), "value", None) for k in ins.bl_rna.properties.keys()]
+            else:
+                out += [x[k] for k in x.keys()]
+        if x.node_group:
+            out += [getattr(i, "default_value", None) for n in _all_nodes(x.node_group, set()) for i in n.inputs]
+    return [v for v in out if isinstance(v, (bpy.types.Object, bpy.types.Collection))]
+
+
 def _sources(obs):
-    """Names of the objects drawn only through these ones: what they instance or scatter, and their cutters."""
-    out, seen, todo = set(), set(), []
+    """-> (names of the objects drawn only through these ones: what they instance or scatter, their cutters and helpers;
+    names their Geometry Nodes read, which are as hidden as they are: sources or models; cutters of which the same is true)"""
+    out, doubt, both, seen = {}, set(), set(), set()  # out: how hidden the model that draws it is
 
-    def rank(o):  # 0 seen, 1 hidden with its collection, 2 hidden itself
-        own = o.hide_viewport
+    def rank(o):  # how hidden: with its collection, by itself, from renders too
+        if o.visible_get():
+            return 0
+        off = o.hide_viewport
         with contextlib.suppress(Exception):
-            own = own or o.hide_get()
-        return 2 if own else 0 if o.visible_get() else 1
+            off = off or o.hide_get()
+        return 1 + bool(off) + bool(o.hide_render or all(c.hide_viewport or c.hide_render for c in o.users_collection))
 
-    def use(v, user=None):
+    def use(v, level, how=""):
         if isinstance(v, bpy.types.Object):
-            if v.name not in out and (user is None or rank(v) > rank(user)):
-                out.add(v.name)
-                todo.append(v)
-        elif isinstance(v, bpy.types.Collection) and v not in seen:
-            seen.add(v)
+            if out.get(v.name, 9) <= level:
+                return
+            if how and v.name not in out and rank(v) <= level:  # hidden together: a model of its own...
+                if how == "NODES":
+                    doubt.add(v.name)
+                if how != "CUT":
+                    return
+                if any(m.material for m in v.material_slots):  # ...a cutter has no look
+                    both.add(v.name)
+                    return
+            out[v.name] = level
+            todo.append((v, level))
+        elif isinstance(v, bpy.types.Collection) and (v, level, how) not in seen:
+            seen.add((v, level, how))
             for o in v.all_objects:
-                use(o, user)
-
-    def pointers(x):
-        for p in x.bl_rna.properties:
-            if p.type == "POINTER" and p.identifier not in ("rna_type", "id_data"):
-                with contextlib.suppress(Exception):
-                    use(getattr(x, p.identifier))
-    todo += obs
+                use(o, level, how)
+    todo = [(o, rank(o)) for o in obs]
     while todo:
-        o = todo.pop()
+        o, level = todo.pop()
         if o.instance_type == "COLLECTION":
-            use(o.instance_collection)
-        for m in o.modifiers:  # a mirror's centre, the target of a shrinkwrap, a joined part: models of their own
-            if m.type == "BOOLEAN" and m.operation != "UNION":
-                use(m.object, o)  # a body may cut its armour: it is a cutter when it is hidden and the armour is not
-                use(m.collection, o)
-            if m.type == "NODES":
-                pointers(m)
-                with contextlib.suppress(Exception):  # the values of its inputs: 5.x, then 4.x
-                    if hasattr(m, "properties"):
-                        for k in m.properties.inputs.bl_rna.properties.keys():
-                            use(getattr(getattr(m.properties.inputs, k), "value", None))
-                    else:
-                        for k in m.keys():
-                            use(m[k])
-                for n in _all_nodes(m.node_group, set()) if m.node_group else ():
-                    for i in n.inputs:
-                        use(getattr(i, "default_value", None))
+            use(o.instance_collection, level)
+        for m in o.modifiers:
+            if m.type != "ARMATURE":
+                for v in _uses(m):
+                    use(v, level, "CUT" if m.type == "BOOLEAN" and m.operation != "UNION" else m.type)
         for ps in o.particle_systems:
-            pointers(ps.settings)
+            for v in _uses(ps.settings):
+                use(v, level)
         if o.instance_type in ("VERTS", "FACES"):
             for c in o.children:
-                use(c)
-    return out
+                use(c, level)
+    return set(out), doubt, both
+
+
+def _seen_through(obs, names):
+    """Which of these names the objects draw as instances (a scatter's tuft, but not the ground it stands on)."""
+    sc = bpy.data.scenes.new("hub_look")
+    try:
+        for o in obs:
+            sc.collection.objects.link(o)
+        vl = sc.view_layers[0]
+        with bpy.context.temp_override(scene=sc, view_layer=vl):
+            vl.update()
+            made = [(i.object.original.name, i.object.data.name if i.object.data else "") for i in vl.depsgraph.object_instances if i.is_instance]
+        objs, datas = {a for a, _ in made}, {b for _, b in made}  # an object, or its geometry alone ("As Instance" off)
+        return {n for n in names if n in objs or n in bpy.data.objects and getattr(bpy.data.objects[n].data, "name", None) in datas}
+    finally:
+        bpy.data.scenes.remove(sc)
 
 
 def _bbox(obs):
@@ -700,6 +735,8 @@ def _scene_bounds(obs):
                 continue
             if not inst.is_instance and not ob.original.visible_get():
                 continue  # evaluated because something instances it, but not drawn here
+            if inst.is_instance and ob.original.hide_render and inst.parent and inst.parent.instance_type == "COLLECTION":
+                continue
             m = inst.matrix_world.copy()
             pts += [m @ mathutils.Vector(c) for c in ob.bound_box]
     pts = [v for v in pts if all(math.isfinite(x) for x in v)]
@@ -711,7 +748,8 @@ def _scene_bounds(obs):
 def _instances(names):
     """What the named objects instance (Geometry Nodes, collections, particles): the live depsgraph entries."""
     for inst in bpy.context.evaluated_depsgraph_get().object_instances:
-        if inst.is_instance and inst.parent and inst.parent.original.name in names:
+        if inst.is_instance and inst.parent and inst.parent.original.name in names \
+                and not (inst.object.original.hide_render and inst.parent.instance_type == "COLLECTION"):  # as Blender draws them
             yield inst
 
 
@@ -1597,7 +1635,7 @@ def _tt_prepare(req):
     if scene_cam and bpy.context.scene.camera is None:
         raise ValueError("camera='scene' but the scene has no camera")
     timeline = _timeline_frames(req.get("timeline"))
-    warning = None
+    warning = req.pop("_told", None)
     if timeline:
         n = len(timeline)
         sims = _unbaked_sims()
@@ -1605,7 +1643,7 @@ def _tt_prepare(req):
             raise RuntimeError("a timeline jumps frames and would reset unbaked simulations (" + ", ".join(sims[:6])
                                + "): bake them first, or pass force=true to accept that their caches are reset")
         if sims:
-            warning = "unbaked simulation caches were reset by the timeline: " + ", ".join(sims[:6])
+            warning = "; ".join(filter(None, [warning, "unbaked simulation caches were reset by the timeline: " + ", ".join(sims[:6])]))
     elif scene_cam:
         n = 1
     isolate_req = req.get("isolate", True)
@@ -2180,58 +2218,174 @@ def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=()):
     return out
 
 
+def _emits(o):
+    return [m for m in o.modifiers if m.type == "PARTICLE_SYSTEM" and m.particle_system.settings.type == "EMITTER"
+            and not m.particle_system.point_cache.is_baked]
+
+
 def _moved_by_sims():
-    """Names of what an unbaked rigid body world or emitter has moved: a scene of its own would start it again."""
+    """What an unbaked rigid body world or emitter has moved, and what follows it: a scene of its own would start it again.
+    -> {name: True when its shape or its instances depend on it, not only its place}"""
     sc = bpy.context.scene
-    out = {o.name for o in sc.objects for ps in getattr(o, "particle_systems", [])
-           if ps.settings.type == "EMITTER" and not ps.point_cache.is_baked}
-    rbw = sc.rigidbody_world
+    rbw, fall = sc.rigidbody_world, set()
     if rbw is not None and rbw.enabled and rbw.collection and not (rbw.point_cache and rbw.point_cache.is_baked):
-        out |= {o.name for o in rbw.collection.objects}
-    return out
+        fall = {o.name for o in rbw.collection.objects if o.rigid_body and o.rigid_body.type == "ACTIVE"}
+    emit = {o.name for o in sc.objects if _emits(o)}
+    if not fall and not emit:
+        return {}
+    place, shape, near, nodes = {}, {}, {}, {}
+
+    def names(vals):
+        return {n for v in vals if v is not None for n in ([v.name] if isinstance(v, bpy.types.Object) else [q.name for q in v.all_objects])}
+
+    def driven(idb):
+        ad = getattr(idb, "animation_data", None)
+        return [t.id for d in ad.drivers for v in d.driver.variables for t in v.targets if isinstance(t.id, bpy.types.Object)] if ad else []
+
+    def aims(o):
+        cons = list(o.constraints) + [c for b in (o.pose.bones if o.pose else ()) for c in b.constraints]
+        return [v for c in cons for v in _uses(c)] + [t.target for c in cons if c.type == "ARMATURE" for t in c.targets]
+    for o in bpy.data.objects:
+        place[o.name] = names([o.parent] + aims(o) + driven(o))
+        near[o.name] = names([v for m in o.modifiers if m.type in ("NODES", "PARTICLE_INSTANCE") for v in _uses(m)]
+                             + [o.instance_collection if o.instance_type == "COLLECTION" else None])
+        shape[o.name] = near[o.name] | names([v for m in o.modifiers for v in _uses(m)] + [v for ps in o.particle_systems for v in _uses(ps.settings)]
+                                             + driven(o.data) + driven(getattr(o.data, "shape_keys", None)))
+        if o.instance_type in ("VERTS", "FACES"):
+            shape[o.name] |= {c.name for c in o.children_recursive}
+    hit, more = {n: False for n in fall}, True
+    while more:
+        more = {n for n in place if n not in hit and (place[n] | shape[n]) & hit.keys()}
+        hit.update((n, False) for n in more)
+    more = emit | {n for n in near if near[n] & emit}  # the emitter itself stays where it is, its particles do not
+    hit.update((n, False) for n in more)
+    return {n: bool(shape.get(n, set()) & hit.keys()) for n in hit}
 
 
-def _frozen(drawn, rig, tag):
-    """The visible objects as they stand now, instances included, for a scene without their simulation.
-    -> (copies, what is left to be drawn as it is)"""
+OWN_STATE = {"CLOTH", "SOFT_BODY", "FLUID", "DYNAMIC_PAINT", "EXPLODE", "OCEAN", "SURFACE"}
+
+
+def _frozen(objs, hit, rig, tag):
+    """Copies of these objects as they stand now, without their simulation. -> {name: [copies]}"""
     dg = bpy.context.evaluated_depsgraph_get()
-    seen = [o for o in drawn if o.type in MESH_TYPES and o.visible_get()
-            and not any(ps.settings.type == "HAIR" and ps.settings.render_type == "PATH" for ps in o.particle_systems)]
-    drops = {c.name for o in seen if o.instance_type in ("VERTS", "FACES") for c in o.children}  # drawn as instances only
-    seen = [o for o in seen if o.name not in drops]
-    names = {o.name for o in seen}
-    names |= {o.name for o in drawn if o.type == "EMPTY" and o.instance_type != "NONE" and o.visible_get()}
-    todo, made = [], {}
+    holder = bpy.data.objects.new(f"hub_still_{tag}", None)
+    rig.append(holder)
+    made, out = {}, {}
 
-    def mesh(ev, key):
+    def put(c, at):
+        """At this matrix, whatever its shear: the parent's inverse can hold any."""
+        rig.append(c)
+        c.delta_location, c.delta_rotation_euler, c.delta_rotation_quaternion, c.delta_scale = (0, 0, 0), (0, 0, 0), (1, 0, 0, 0), (1, 1, 1)
+        c.parent, c.matrix_basis = holder, mathutils.Matrix()
+        c.matrix_parent_inverse = at
+        return c
+
+    def same(o, at):  # the object itself: it keeps its modifiers, materials, lamp or lens
+        c = o.copy()
+        c.name = f"hub_still_{tag}"
+        c.animation_data_clear()
+        c.constraints.clear()
+        for m in _emits(c):
+            c.modifiers.remove(m)
+        return put(c, at)
+
+    def shape(ev, o, at, key):  # its evaluated mesh
         if key not in made:
             made[key] = None
             with contextlib.suppress(RuntimeError):  # nothing to draw
                 made[key] = bpy.data.meshes.new_from_object(ev)
-                rig.append(("mesh", made[key]))
-        return made[key]
-    for o in seen:
-        spreads = o.instance_type != "NONE" or any(ps.settings.type == "EMITTER" for ps in o.particle_systems)
-        if not spreads or o.show_instancer_for_render:
-            ev = o.evaluated_get(dg)
-            todo.append((mesh(ev, o.name_full), o, ev.matrix_world.copy()))
-    for i in _instances(names):
-        ob = i.object
-        if i.show_self and ob.type in MESH_TYPES and ob.display_type not in ("WIRE", "BOUNDS"):
-            todo.append((mesh(ob, (ob.original.name_full, ob.data.as_pointer() if ob.data else 0)), ob.original, i.matrix_world.copy()))
-    out = []
-    for me, o, at in todo:
-        if me is None:
-            continue
-        c = bpy.data.objects.new(f"hub_still_{tag}_{len(out)}", me)
-        rig.append(("object", c))
-        c.matrix_world, c.color = at, o.color
+                rig.append(made[key])
+        if made[key] is None:
+            return None
+        c = bpy.data.objects.new(f"hub_still_{tag}", made[key])
+        c.color = o.color
+        for k in o.keys():
+            with contextlib.suppress(Exception):
+                c[k] = o[k]
         for j, slot in enumerate(o.material_slots):
             if j < len(c.material_slots) and slot.link == "OBJECT":
                 c.material_slots[j].link = "OBJECT"
                 c.material_slots[j].material = slot.material
-        out.append(c)
-    return out, [o for o in drawn if o.name not in names and o.name not in drops]
+        return put(c, at)
+
+    dusty = any(_emits(o) for o in bpy.context.scene.objects)
+
+    def bent(o):  # removing the copy of a rigid body would start the emitters again
+        return hit.get(o.name) or dusty and o.rigid_body or any(m.type in OWN_STATE for m in o.modifiers)
+    spread, drops = set(), {c.name for o in objs if o.instance_type in ("VERTS", "FACES") for c in o.children_recursive}
+    for o in objs:
+        ev, emits = o.evaluated_get(dg), _emits(o)
+        out[o.name] = got = []
+        if o.name in drops or o.type == "ARMATURE":
+            continue
+        if emits or hit[o.name]:
+            spread.add(o.name)
+        if (emits or o.instance_type != "NONE" and hit[o.name]) and not o.show_instancer_for_render or o.type == "EMPTY" and hit[o.name]:
+            continue
+        at = ev.matrix_world.copy()
+        c = shape(ev, o, at, o.name) if o.type in MESH_TYPES and bent(o) else same(o, at)
+        if c is not None:
+            if o.name in spread and c.instance_type != "NONE":
+                c.instance_type = "NONE"
+            got.append(c)
+    many = {}
+    for i in _instances(spread):
+        ob = i.object
+        if i.show_self and ob.type in MESH_TYPES | DRAWN_TYPES | {"LIGHT"} and ob.display_type not in ("WIRE", "BOUNDS"):
+            own = ob.original.name == i.parent.original.name  # a piece of geometry made by its nodes
+            many.setdefault((i.parent.original.name, ob.original.name, ob.data.as_pointer() if own and ob.data else 0), []).append(i.matrix_world.copy())
+            key = (ob.original.name, ob.data.as_pointer() if own and ob.data else 0)
+            if (own or bent(ob.original)) and ob.type in MESH_TYPES and key not in made:
+                shape(ob, ob.original, mathutils.Matrix(), key)
+    for (user, name, ptr), ats in many.items():
+        o, key = bpy.data.objects[name], (name, ptr)
+
+        def one(at):
+            return shape(None, o, at, key) if key in made else same(o, at)
+        if len(ats) > 24:
+            src = one(mathutils.Matrix())
+            got = [_spread(src, ats, rig, tag)] if src is not None else []
+        else:
+            got = [one(at) for at in ats]
+        for c in got:
+            if c is not None:
+                c.hide_render = c.hide_viewport = False
+                if c.type in MESH_TYPES and c.instance_type != "NONE":
+                    c.instance_type = "NONE"
+                out[user].append(c)
+    return out
+
+
+def _spread(src, ats, rig, tag):
+    """One object that instances `src` at these matrices: thousands of particles cost what one object costs."""
+    me = bpy.data.meshes.new(f"hub_still_{tag}")
+    ng = bpy.data.node_groups.new(f"hub_still_{tag}", "GeometryNodeTree")
+    rig += [me, ng]
+    parts = [at.decompose() for at in ats]
+    me.vertices.add(len(ats))
+    me.vertices.foreach_set("co", [x for loc, _, _ in parts for x in loc])
+    me.attributes.new("hub_rot", "QUATERNION", "POINT").data.foreach_set("value", [x for _, q, _ in parts for x in q])
+    me.attributes.new("hub_size", "FLOAT_VECTOR", "POINT").data.foreach_set("vector", [x for _, _, v in parts for x in v])
+    ng.interface.new_socket("Geometry", in_out="INPUT", socket_type="NodeSocketGeometry")
+    ng.interface.new_socket("Geometry", in_out="OUTPUT", socket_type="NodeSocketGeometry")
+    a, b, info, inst, rot, big = [ng.nodes.new(k) for k in (
+        "NodeGroupInput", "NodeGroupOutput", "GeometryNodeObjectInfo", "GeometryNodeInstanceOnPoints",
+        "GeometryNodeInputNamedAttribute", "GeometryNodeInputNamedAttribute")]
+    info.inputs["Object"].default_value = src
+    info.inputs["As Instance"].default_value = True
+    rot.data_type, big.data_type = "QUATERNION", "FLOAT_VECTOR"
+    rot.inputs["Name"].default_value, big.inputs["Name"].default_value = "hub_rot", "hub_size"
+    out = lambda n: next(q for q in n.outputs if q.enabled)
+    ng.links.new(a.outputs[0], inst.inputs["Points"])
+    ng.links.new(info.outputs["Geometry"], inst.inputs["Instance"])
+    ng.links.new(out(rot), inst.inputs["Rotation"])
+    ng.links.new(out(big), inst.inputs["Scale"])
+    ng.links.new(inst.outputs[0], b.inputs[0])
+    c = bpy.data.objects.new(f"hub_still_{tag}", me)
+    rig.append(c)
+    c.color = src.color
+    c.modifiers.new("spread", "NODES").node_group = ng
+    return c
 
 
 def _drop_wires(wires, rig):
@@ -2641,7 +2795,11 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
 def _shown_later(o, layer):
     """Hidden now by its own animated flags alone (a muzzle flash, broken pieces): a frame of the timeline may show it."""
     ad = o.animation_data
-    if not ad or o.name not in layer.objects or o.hide_get() or not any(not c.hide_render and not c.hide_viewport for c in o.users_collection):
+    if o.name not in layer.objects or o.hide_get() or not any(not c.hide_render and not c.hide_viewport for c in o.users_collection):
+        return False
+    if _foreign_handlers():  # a script may show it
+        return True
+    if not ad:
         return False
     acts = [ad.action] if ad.action else []
     acts += [st.action for tr in ad.nla_tracks for st in tr.strips if st.action]
@@ -2674,11 +2832,12 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
     if not isolate:  # and the rest of the scene, as it is seen (at some frame of a timeline)
         drawn = drawn + [o for o in home.objects if o not in drawn and o.display_type not in ("WIRE", "BOUNDS")
                          and (o.visible_get() and not o.hide_render or timeline and _shown_later(o, layer))]
-    drawn = drawn + [c for o in drawn if o.instance_type in ("VERTS", "FACES") for c in o.children if c not in drawn]
+    drawn = drawn + [c for o in drawn if o.instance_type in ("VERTS", "FACES") for c in o.children_recursive if c not in drawn]
     anim_vals = _animated_values()  # evaluating a frame plays the fcurves: keep unkeyed edits
     frame0, subframe0 = home.frame_current, home.frame_subframe
     saved = []  # (object, flag, value)
     still = []  # copies of what a simulation has moved
+    lost = []  # hidden, so what the simulation did to it is not known
     readers = []  # drivers that read the scene, which must read the one that plays
     sc = home.copy()  # the picture is taken in a scene of its own: the agent's keeps its settings, collections and selection
 
@@ -2687,11 +2846,19 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             home.frame_set(f, subframe=sub)
         sc.frame_set(f, subframe=sub)
     try:
-        if not timeline and _moved_by_sims():
-            rest = [o for o in drawn if o not in obs and o not in also]
-            obs, also = _frozen(obs + also, still, tag)
-            others, left = _frozen(rest, still, tag) if rest else ([], [])
-            drawn = obs + also + others + left
+        hit = {} if timeline else _moved_by_sims()
+        if hit:
+            cam = [home.camera] if scene_cam and home.camera and home.camera not in drawn else []
+            blind = [o for o in drawn if o.name in hit and (o.name not in layer.objects or not o.visible_get() and (hit[o.name] or _emits(o)))]
+            lost = [o.name for o in blind]
+            new = _frozen([o for o in drawn + cam if o.name in hit and o not in blind], hit, still, tag)
+            instead = lambda some: [c for o in some for c in new.get(o.name, [o])]
+            if scene_cam and home.camera and new.get(home.camera.name):
+                sc.camera = new[home.camera.name][0]
+            mine, drawn = instead(obs + also), instead(drawn)
+            obs, also = [o for o in mine if o.type in MESH_TYPES], [o for o in mine if o.type in DRAWN_TYPES | {"EMPTY"}]
+            if sc.rigidbody_world:
+                sc.rigidbody_world.enabled = False
         if timeline:
             readers = _scene_readers(home)
             for x in readers:
@@ -2726,14 +2893,17 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 setattr(obj, attr, val)
         with contextlib.suppress(Exception):
             bpy.data.scenes.remove(sc)
-        for kind, idb in sorted(still, key=lambda x: x[0] == "mesh"):  # objects before their meshes
-            with contextlib.suppress(Exception):
-                (bpy.data.meshes if kind == "mesh" else bpy.data.objects).remove(idb)
+        for kind in (bpy.types.Object, bpy.types.Mesh, bpy.types.GeometryNodeTree):  # not batch_remove: it starts simulations again
+            for idb in [x for x in still if type(x) is kind or isinstance(x, kind)]:
+                with contextlib.suppress(Exception):
+                    {bpy.types.Object: bpy.data.objects, bpy.types.Mesh: bpy.data.meshes}.get(kind, bpy.data.node_groups).remove(idb)
         if anim_vals and _animated_values() != anim_vals:
             _restore_animated(anim_vals)
         with contextlib.suppress(Exception):
             layer.update()
     out = {"frames": frames, "sheet": sheet, "views": n, "size": size, "shading": shading}
+    if lost:
+        warn = "; ".join(filter(None, [warn, f"hidden and moved by a simulation, drawn as before it: {', '.join(lost[:4])}{'...' if len(lost) > 4 else ''}"]))
     if warn:
         out["warning"] = warn
     if timeline:
