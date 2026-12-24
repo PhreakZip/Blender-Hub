@@ -104,6 +104,11 @@ def parse(text, known=()):
         rest = rest[used:].lstrip(" ,\t")
     if not parts:
         raise ValueError("empty move")
+    if all(c for _, c in parts):  # "Wheel mx-0.5, Wheel x20" is one bone that does both
+        whole = {}
+        for n, c in parts:
+            whole.setdefault(n, []).extend(c)
+        parts = list(whole.items())
     if any(not c for _, c in parts) and len(parts) > 1:
         bad = next(n for n, c in parts if not c)
         raise ValueError(f"{bad!r} has no channel: write e.g. \"{bad} x-30..60\" (x y z turn in degrees, mx my mz shift, spin)")
@@ -184,21 +189,34 @@ def _whole(tris, weld):
     return raw, whole
 
 
-def _inner(tris, weld):
-    """The faces two closed solids of one mesh share (the bands of a rod, stacked blocks): they are inside, and one solid stays."""
+def _inner(tris, weld, co):
+    """The faces two closed solids of one mesh share (the bands of a rod, stacked blocks): they are inside. Both must have a face
+    there, one looking against the other: the front of a screen that is flush in its frame only shares its corners."""
     out = np.zeros(len(tris), bool)
     if not len(tris) or _islands(tris, weld).max() == _islands(tris, np.arange(len(weld))).max():
         return out
     raw, whole = _whole(tris, weld)
+    t = co[tris]
+    n = _cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0])
+    first = np.unique(raw, return_index=True)[1]
+    vol = np.zeros(len(whole))
+    np.add.at(vol, raw, np.einsum("ni,ni->n", t[:, 0] - t[first[raw], 0], n))  # which way its normals point
     mine = np.nonzero(whole[raw])[0]
     at, w, own = {}, weld[tris[mine]].tolist(), raw[mine].tolist()
     for q, x in zip(own, w):
         for v in x:
             at.setdefault(v, set()).add(q)
-    out[mine] = [len(at[x] & at[y] & at[z]) > 1 for x, y, z in w]
-    all_in = np.ones(len(whole), bool)
-    np.logical_and.at(all_in, raw, out)
-    return np.zeros(len(tris), bool) if all_in.any() else out  # the same solid twice
+    trees = {}
+    for m, q, (x, y, z) in zip(mine.tolist(), own, w):
+        for o in (at[x] & at[y] & at[z]) - {q}:
+            if o not in trees:
+                f = t[raw == o]
+                trees[o] = BVHTree.FromPolygons(f.reshape(-1, 3).tolist(), np.arange(len(f) * 3).reshape(-1, 3).tolist())
+            hit = trees[o].find_nearest(Vector(t[m].mean(0)))
+            if hit[0] is not None and hit[3] < 1e-4 * float(np.linalg.norm(np.ptp(t[m], axis=0))) and float(n[m] @ np.array(hit[1])) * vol[q] * vol[o] < 0:
+                out[m] = True
+                break
+    return out
 
 
 def _loose(tris, weld):
@@ -334,7 +352,7 @@ class Part:
         self.trees, self.stamp, self.cur = {}, None, None
 
     def prepare(self, co, weld):
-        self.tris = self.tris[~_inner(self.tris, weld)]
+        self.tris = self.tris[~_inner(self.tris, weld, co)]
         self.verts, lt = np.unique(self.tris, return_inverse=True)
         self.lt = lt.reshape(-1, 3)                    # faces as indices into self.verts
         self.home = co[self.verts]                     # vertices at rest
@@ -1022,7 +1040,7 @@ class Judge:
     def at_rest(self, co):
         P, eye = self.m.parts, np.eye(4)
         self.house, self.touch, self.rest_gap = {}, set(), {}
-        self.marks, self.holes, self.slid_in, self.points = {}, {}, {}, {}
+        self.marks, self.holes, self.slid_in, self.points, self.lines = {}, {}, {}, {}, {}
         for i, j in self.pairs(co):
             a, b = P[i], P[j]
             inside = self._housed(a, b)
@@ -1036,6 +1054,7 @@ class Judge:
                 h = len(c[0]) // 2
                 if h:
                     self.marks[(i, j) + k] = (c[0][:h], c[2][:h], c[2][h:])
+                    self.lines[(i, j) + k] = (c[0].min(0) - 2 * self.tol, c[0].max(0) + 2 * self.tol)
                 d = depth_of(c)
                 if d > self.tol and k not in inside:  # faces in the same plane may read as deep: measure again a hair apart
                     if less is None:
@@ -1167,6 +1186,7 @@ class Judge:
             if not mouths:
                 continue
             hole = {"ax": ax, "e": e, "g": g, "len": float(np.ptp(z)), "mouths": [], "in": None}
+            around = cuts  # does the other part go all around it? (a groove, a corner that is cut is no hole)
             for w, lo, hi, sec, rim in mouths:
                 t = min(ANG, key=lambda t: np.ptp(sec @ (math.cos(t), math.sin(t))) * np.ptp(sec @ (-math.sin(t), math.cos(t))))
                 turn = np.array([[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]])
@@ -1174,6 +1194,9 @@ class Judge:
                 mid, half = (a.min(0) + a.max(0)) / 2, np.ptp(a, axis=0) / 2
                 r = float(np.linalg.norm(a - mid, axis=1).max())
                 wide = min(float(((a - mid) @ (math.cos(x), math.sin(x))).max()) for x in np.linspace(0, math.tau, 48, endpoint=False))
+                if around:
+                    all_ = np.sort(np.arctan2(*((a - mid) / np.maximum(half, 1e-30)).T))
+                    around = half.min() > 2 * tol and float(np.diff(np.r_[all_, all_[0] + math.tau]).max()) < 2.6
                 hole["mouths"].append({"out": w, "lo": lo, "hi": hi, "turn": turn, "mid": mid, "half": half, "r": r, "round": wide > 0.85 * r, "width": float(half.min()) * 2,
                                        "rim": float(np.linalg.norm(rim @ turn - mid, axis=1).max())})
             m = hole["mouths"][0]
@@ -1192,14 +1215,15 @@ class Judge:
                         hole["in"] = m["out"]
                     else:
                         hole["need"] = (m["out"], deep, need)
+            hole["through"] = around and {m["out"] for m in hole["mouths"]} == {1, -1}
             out.append(hole)
         self.holes[key] = out
         return out
 
-    def _slide(self, i, j, k, way, Ta, Tb, sure):
+    def _slide(self, i, j, k, way, Ta, Tb, sure, through=False):
         """Does the part only go in and out by the hole it already has (or turn in it)? None: no. Else (the test for points of
         contact that are nothing but that hole, what was pushed in and does not fit it: None or (depth, point at rest, where it went in: a point of the other part at rest)).
-        sure: most of it is inside at rest."""
+        sure: most of it is inside at rest. through: it shows on both sides."""
         P = self.m.parts
         rel = _inv(Tb) @ Ta if way == 1 else _inv(Ta) @ Tb
         R = rel[:3, :3] / max(abs(np.linalg.det(rel[:3, :3])), 1e-30) ** (1 / 3)
@@ -1207,14 +1231,14 @@ class Judge:
         src, dst, si, di = (P[i], P[j], *k) if way == 1 else (P[j], P[i], k[1], k[0])
         best = None
         for h in self._hole(i, j, k, way):
-            if not sure and h["in"] is None and "need" not in h:
+            if through and (not h["through"] or turned and not all(m["round"] for m in h["mouths"])) or not through and not sure and h["in"] is None and "need" not in h:
                 continue
             t = _apply(rel, h["c"][None])[0] - h["c"]
             far = float(np.linalg.norm(t))
             lean = math.acos(min(1.0, max(-1.0, float(h["ax"] @ R @ h["ax"]))))
             along = 1.0 if far <= self.tol else abs(float(t @ h["ax"])) / far
             if lean < 0.035 and along > 0.985:
-                if not sure and h["in"] is None:  # too little of it is inside to tell a slide from a part that is pushed in
+                if not sure and h["in"] is None and not through:  # too little of it is inside to tell a slide from a part that is pushed in
                     if float(t @ h["ax"]) * h["need"][0] < -self.tol:
                         self.shallow[f"{src.name} into {dst.name}"] = h["need"][1:]
                 elif best is None or along > best[0]:
@@ -1288,7 +1312,7 @@ class Judge:
                             stuck = (d, x[n], out)
             if sure and (z0 * w).max() > m["hi"] + 2 * self.tol and (z1 * w).max() < low - 2 * self.tol:
                 gone = max(gone, float(-(t @ h["ax"]) * w))  # nothing of it is left outside
-        into = gone if sure else -float(t @ h["ax"]) * h["in"]
+        into = gone if sure else -float(t @ h["ax"]) * (h["in"] or 0)
         if into > 2 * self.tol and not stuck:
             n = f"{src.name} into {dst.name}"
             self.slid_in[n] = max(self.slid_in.get(n, 0.0), into)
@@ -1410,8 +1434,8 @@ class Judge:
             return s[0], _apply(own, s[1][None])[0], _apply(other, s[2][None])[0]
 
         def hole(k):
-            """None: the part does not slide in a hole of its own. Else (what tells that hole from real contact, is most of the part
-            inside at rest?, what was pushed in and does not fit)"""
+            """None: the part does not slide in a hole of its own. Else (what tells that hole from real contact, does only its
+            section count?, what was pushed in and does not fit)"""
             if k not in holes:
                 holes[k] = None
                 if Ta is not None and Tb is not None:
@@ -1419,10 +1443,10 @@ class Judge:
                         test = self._slide(i, j, k, housed[k], Ta, Tb, True)
                         holes[k] = test and (test[0], housed[k], test[1] and pushed(test[1], housed[k]))
                     elif (i, j) + k in self.marks:
-                        for way, part, x in ((1, b, k[1]), (2, a, k[0])):
-                            test = part.closed[x] and self._slide(i, j, k, way, Ta, Tb, False)
+                        for way, part, x, through in ((1, b, k[1], False), (2, a, k[0], False), (1, b, k[1], True), (2, a, k[0], True)):
+                            test = part.closed[x] and self._slide(i, j, k, way, Ta, Tb, False, through)
                             if test:
-                                holes[k] = (test[0], 0, test[1] and pushed(test[1], way))
+                                holes[k] = (test[0], way if through else 0, test[1] and pushed(test[1], way))
                                 break
             return holes[k]
 
@@ -1457,6 +1481,16 @@ class Judge:
             else:  # where they already met at rest
                 pa, pb = back(p, Ta, a), back(p, Tb, b)
                 in_a, in_b = ((pa >= lo) & (pa <= hi)).all(1), ((pb >= lo) & (pb <= hi)).all(1)
+                if n and not slides and (i, j) + k in self.lines:  # what was sunk in it may come out by another side as it turns
+                    lo, hi = self.lines[(i, j) + k]
+                    lean = np.zeros(n, bool)  # a lever that leans is cut by the surface at its pivot in a longer section
+                    if near is not None:
+                        q = p[:n] - near[0]
+                        if near[1] is not None:
+                            q = q - (q @ near[1])[:, None] * near[1]
+                        lean = np.linalg.norm(q, axis=1) < 0.5 * small / max(math.cos(near[2]), 0.2) + 2 * tol
+                    in_a[:n] &= lean | ((pa[:n] >= lo) & (pa[:n] <= hi)).all(1)
+                    in_b[:n] &= lean | ((pb[:n] >= lo) & (pb[:n] <= hi)).all(1)
                 new = ~(in_a | in_b)
                 edge = past(k, c, h, in_a, in_b) & free
             most_new, limit = max(tol - less, 0.25 * tol), max((tol if d0 is None else d0 + 2 * tol) - less, 0.25 * tol)

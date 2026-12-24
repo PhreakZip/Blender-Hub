@@ -575,6 +575,12 @@ for k in ('cut', 'math'):
 nt, p, out, new, link = mat('solid'); n = new('ShaderNodeTexNoise'); r = ramp(new, (.4, .5)); link(n.outputs[0], r.inputs[0]); link(r.outputs[0], p.inputs['Alpha'])
 nt, p, out, new, link = mat('eye'); v = new('ShaderNodeValue'); v.outputs[0].default_value = 5; p.inputs['Emission Color'].default_value = (1, .5, 0, 1); link(v.outputs[0], p.inputs['Emission Strength'])
 nt, p, out, new, link = mat('panel'); x = new('ShaderNodeTexImage'); x.image = im; v = new('ShaderNodeMath'); v.operation = 'MULTIPLY'; v.inputs[1].default_value = 5; p.inputs['Emission Color'].default_value = (0, 1, 1, 1); link(x.outputs[0], v.inputs[0]); link(v.outputs[0], p.inputs['Emission Strength'])
+nt, p, out, new, link = mat('painted'); x = new('ShaderNodeTexImage'); x.image = im; a = new('ShaderNodeMix'); a.data_type = 'RGBA'; a.inputs[6].default_value = (.02, .12, .45, 1); a.inputs[7].default_value = (.3, .08, .01, 1); link(x.outputs[0], a.inputs[0])
+c = new('ShaderNodeMix'); c.data_type = 'RGBA'; c.blend_type = 'MULTIPLY'; c.inputs[0].default_value = .8; link(a.outputs[2], c.inputs[6]); link(new('ShaderNodeAmbientOcclusion').outputs['Color'], c.inputs[7]); link(c.outputs[2], p.inputs['Base Color'])
+for k, op, slot in (('minus', 'SUBTRACT', 1), ('less', 'LESS_THAN', 0)):
+    nt, p, out, new, link = mat(k); x = new('ShaderNodeTexImage'); x.image = im; v = new('ShaderNodeMath'); v.operation = op; v.inputs[1 - slot].default_value = 1; link(x.outputs[0], v.inputs[slot]); link(v.outputs[0], p.inputs['Alpha'])
+nt, p, out, new, link = mat('flip'); x = new('ShaderNodeTexImage'); x.image = im; r = ramp(new, (0, 1)); r.color_ramp.elements[0].color, r.color_ramp.elements[1].color = (1, 1, 1, 1), (0, 0, 0, 1); link(x.outputs[0], r.inputs[0]); link(r.outputs[0], p.inputs['Alpha'])
+nt, p, out, new, link = mat('five'); v = new('ShaderNodeValue'); v.outputs[0].default_value = 1; q = new('ShaderNodeMath'); q.operation = 'MULTIPLY'; q.inputs[1].default_value = 5; p.inputs['Emission Color'].default_value = (0, 1, 1, 1); link(v.outputs[0], q.inputs[0]); link(q.outputs[0], p.inputs['Emission Strength'])
 nt, p, out, new, link = mat('lamp'); e = new('ShaderNodeEmission'); e.inputs[0].default_value = (1, 1, .5, 1); e.inputs[1].default_value = 4; x = new('ShaderNodeMixShader'); x.inputs[0].default_value = 1; link(p.outputs[0], x.inputs[1]); link(e.outputs[0], x.inputs[2]); link(x.outputs[0], out.inputs[0])""")
     time.sleep(1)
     v = {x["name"][2:]: x for x in ask(hub, w, cmd="live_watch", level="full", since=0)["manifest"]["mats"].values() if x["name"].startswith("w_")}
@@ -582,6 +588,10 @@ nt, p, out, new, link = mat('lamp'); e = new('ShaderNodeEmission'); e.inputs[0].
     check("paint with rust spots under a tint keeps the colour of the paint", c[2] > .3 and c[0] < .1, v["worn"])
     check("a mask through a ramp or math still cuts the leaf; noise does not make a solid part see-through", all('"tex"' in json.dumps(v[k].get("alpha")) for k in ("cut", "math")) and '"tex"' not in json.dumps(v["solid"].get("alpha")) and .55 > 0 and "c" in json.dumps(v["solid"].get("alpha", "c")), {k: v[k].get("alpha") for k in ("cut", "math", "solid")})
     check("a glow whose strength comes from a node, or mixed over a surface, is exported", v["eye"].get("emit", {}).get("s") == 5 and '"tex"' in json.dumps(v["panel"].get("emit")) and v["lamp"].get("emit", {}).get("s") == 4, {k: v[k].get("emit") for k in ("eye", "panel", "lamp")})
+    c = v["painted"]["base"]
+    check("a painted mask under a tint keeps its two colours and the mask", c.get("op") == "mix" and '"tex"' in json.dumps(c["f"]) and c["a"]["c"][2] > .3 and c["b"]["c"][0] > .2, c)
+    check("a mask that is turned over on its way into alpha is turned over", all(v[k]["alpha"].get("inv") for k in ("minus", "less", "flip")) and not v["cut"]["alpha"].get("inv"), {k: v[k].get("alpha") for k in ("minus", "less", "flip", "cut")})
+    check("a glow by a sum of values glows, and a glow mixed over a surface covers it", v["five"].get("emit", {}).get("s") == 5 and v["lamp"]["base"].get("b", {}).get("c", [1])[:3] == [0, 0, 0], {k: (v[k].get("emit"), v[k]["base"]) for k in ("five", "lamp")})
     run(H, "l1", t, "for o in [o for o in bpy.data.objects if o.name.startswith('w_')]:\n    me = o.data; mt = me.materials[0]; bpy.data.objects.remove(o); bpy.data.meshes.remove(me); bpy.data.materials.remove(mt)")
     run(H, "l1", t, "for k in ('ramp', 'hue', 'gamma', 'curves'):\n    o = bpy.data.objects['q_' + k]; me = o.data; bpy.data.objects.remove(o); bpy.data.meshes.remove(me); bpy.data.materials.remove(bpy.data.materials['q_' + k])")
     time.sleep(1)
@@ -1361,6 +1371,15 @@ JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), 
     ('a clevis swallowed by a cylinder that is flush with its plate', UNION + 'r = rig([("P", None, (0, 0, 0)), ("C", "P", (0, 0, 1)), ("R", "C", (0, 0, 1))]); m = cyl("m", .06, .9, (0, 0, 1.15), "R"); joined(m, box("eye", (.3, .3, .2), (0, 0, 1.65)), g="R"); skin(r, box("plate", (1.4, 1.4, .4), (0, 0, .8), "P"), cyl("cyl", .2, 1, (0, 0, .5), "C"), m)', {}, ['R mz-0.8..0'], ['+', 'R>C'], None),
     *[(f"a sliding door whose knob at {z} goes into the wall", UNION + 'r = rig([("W", None, (0, 0, 0)), ("D", "W", (0, 0, 1))]); m = box("door", (1, .1, 2), (0, 0, 1), "D"); joined(m, box("knob", (.08, .08, .08), (.2, -.08, args["z"])), g="D"); skin(r, box("wall", (1.4, .3, 2.4), (-1.1, 0, 1.2), "W"), m)', {"z": z}, ['D mx-0.8..0'], ['D>W'], (-.62, -.5)) for z in (1.05, .5)],
     ('a rod of three bands', 'r = rig([("B", None, (0, 0, 0)), ("R", "B", (0, 0, 1.2))]); obs = [cyl(f"r{i}", .06, h, (0, 0, z)) for i, (h, z) in enumerate(((.8, 1), (.3, 1.55), (.3, 1.85)))]; [o.select_set(o in obs) for o in bpy.context.scene.objects]; bpy.context.view_layer.objects.active = obs[0]; bpy.ops.object.join(); obs[0].vertex_groups.new(name="R").add(range(len(obs[0].data.vertices)), 1, "REPLACE"); skin(r, cyl("house", .2, 1.2, (0, 0, .6), "B"), obs[0])', {}, ['R mz-0.4..0'], None, None),
+    ('a fist into a screen that is flush in its frame', 'r = rig([("T", None, (0, 0, 0)), ("A", "T", (0, -1, 1))]); skin(r, box("l", (.4, .3, 1.4), (-.8, 0, 1), "T"), box("r", (.4, .3, 1.4), (.8, 0, 1), "T"), box("u", (1.2, .3, .2), (0, 0, 1.6), "T"), box("d", (1.2, .3, .2), (0, 0, .4), "T"), box("core", (1.2, .6, 1), (0, .15, 1), "T"), box("fist", (.3, .8, .3), (0, -1, 1), "A"))', {}, ['A my0..0.8'], ['T>A'], (.42, .5)),
+    ('a fist into a screen set in one ring', 'r = rig([("T", None, (0, 0, 0)), ("A", "T", (0, -1, 1))]); bpy.ops.mesh.primitive_plane_add(size=1); o = bpy.context.object; o.name = "ring"; q = [(sx * a, y, 1 + sz * b) for y in (-.15, .15) for a, b in ((1, .7), (.6, .5)) for sx, sz in ((-1, -1), (1, -1), (1, 1), (-1, 1))]; F = []; [F.extend([(i, j, 4 + j, 4 + i), (8 + j, 8 + i, 12 + i, 12 + j), (j, i, 8 + i, 8 + j), (4 + i, 4 + j, 12 + j, 12 + i)]) for i, j in ((0, 1), (1, 2), (2, 3), (3, 0))]; o.data.clear_geometry(); o.data.from_pydata(q, [], F); o.data.update(); o.vertex_groups.new(name="T").add(range(16), 1, "REPLACE"); skin(r, o, box("core", (1.2, .6, 1), (0, .15, 1), "T"), box("fist", (.3, .8, .3), (0, -1, 1), "A"))', {}, ['A my0..0.8'], ['T>A'], (.42, .5)),
+    ('a lever sunk in a box comes out through its side', 'r = rig([("B", None, (0, 0, 0)), ("P", "B", (0, 0, 1.31))]); skin(r, box("b", (.51, .76, 1.31), (0, 0, .655), "B"), box("lever", (.18, .29, 1.16), (0, 0, 1.26), "P"))', {}, ['P x0..60'], ['B>P'], (15, 35)),
+    ('a lever on the top of a box leans far over', 'r = rig([("B", None, (0, 0, 0)), ("P", "B", (0, 0, .9))]); skin(r, box("b", (1.2, .6, .9), (0, 0, .45), "B"), box("lever", (.1, .1, .65), (0, 0, .975), "P"))', {}, ['P y-60..60'], None, None),
+    ('a rod in two stacked boxes comes out through their side', 'r = rig([("B", None, (0, 0, 0)), ("P", "B", (0, 0, .85))]); skin(r, box("b", (.4, .55, .7), (0, 0, .35), "B"), box("b2", (.4, .55, .7), (0, 0, 1.05), "B"), box("rod", (.1, .3, 1.25), (0, 0, 1.475), "P"))', {}, ['P y0..30'], ['B>P'], None),
+    ('a barrel whose rear end comes out of the roof', 'r = rig([("Tu", None, (0, 0, 0)), ("G", "Tu", (0, -1, 1.2))]); skin(r, box("turret", (1.6, 2, .5), (0, 0, 1.2), "Tu"), cyl("gun", .08, 2, (0, -1, 1.2), "G", (math.pi / 2, 0, 0)))', {}, ['G x-25..0'], ['Tu>G'], None),
+    ('a stubby pin that shows on both sides of its plate', 'r = rig([("Ba", None, (0, 0, 0)), ("A", "Ba", (0, 0, .5))]); skin(r, box("plate", (1.4, 1.4, .3), (0, 0, .95), "Ba"), cyl("a", .23, .9, (0, 0, .95), "A"))', {}, ['A mz0..0.7'], None, None),
+    ('a stubby pin whose head is pushed into its plate', UNION + 'r = rig([("Ba", None, (0, 0, 0)), ("A", "Ba", (0, 0, .5))]); m = cyl("a", .23, .9, (0, 0, .95), "A"); joined(m, cyl("head", .4, .1, (0, 0, 1.45)), g="A"); skin(r, box("plate", (1.4, 1.4, .3), (0, 0, .95), "Ba"), m)', {}, ['A mz-0.6..0'], ['Ba>A'], (-.35, -.27)),
+    ('one bone named twice in a move', 'r = rig([("Ba", None, (0, 0, 0)), ("Wh", "Ba", (1.3, 0, .5))]); skin(r, box("body", (1.8, 3.6, .6), (0, 0, .5), "Ba"), cyl("w", .4, .3, (1.3, 0, .5), "Wh", (0, math.pi / 2, 0)))', {}, ['Wh mx-0.5, Wh x20'], ['Ba>Wh'], None),
     ('a rod through a housing of three stacked blocks', 'r = rig([("Fr", None, (0, 0, 0)), ("P", "Fr", (0, 0, 1))]); obs = [box(f"b{i}", (.4, .4, .5), (0, 0, .25 + i * .5)) for i in range(3)]; [o.select_set(o in obs) for o in bpy.context.scene.objects]; bpy.context.view_layer.objects.active = obs[0]; bpy.ops.object.join(); obs[0].vertex_groups.new(name="Fr").add(range(len(obs[0].data.vertices)), 1, "REPLACE"); skin(r, obs[0], cyl("rod", .05, 1.2, (0, 0, 1.2), "P"))', {}, ['P mz-0.5..0'], None, None),
     ('a magazine that shows at both ends of its grip', 'r = rig([("Fr", None, (0, 0, 0)), ("Mag", "Fr", (0, 0, 0))]); skin(r, box("grip", (.1, .2, .4), (0, 0, 0), "Fr"), box("mag", (.07, .14, .42), (0, 0, 0), "Mag"))', {}, ['Mag mz-0.4..0'], None, None),
     ('a pin with short stubs', 'r = rig([("Fr", None, (0, 0, 0)), ("Pin", "Fr", (0, 0, 0))]); skin(r, box("block", (.3, .3, .4), (0, 0, 0), "Fr"), cyl("pin", .05, .44, (0, 0, 0), "Pin"))', {}, ['Pin mz-0.6..0'], None, None),
@@ -1871,6 +1890,46 @@ for p in args["files"]:
     new(KIT_TOOLS + "a = group('M', True); c = cube('crate', 1, (0, 0, 0), (1, 0, 0), a); ps = [cube('p%d' % i, .4, (i * 2 - 3, 0, 0), (0, 0, 1), a) for i in range(4)]\nfor o, first in [(c, False)] + [(p, True) for p in ps]:\n    for fr, h in ((1, first), (5, not first)):\n        o.hide_viewport = o.hide_render = h; o.keyframe_insert('hide_viewport', frame=fr); o.keyframe_insert('hide_render', frame=fr)\nbpy.context.scene.frame_set(1)")
     f = [H._call("p1", "turntable", token=t, agent="A", timeline=[1, 6], size=128, sheet=False, force=True, **kw)["result"]["frames"] for kw in ({}, dict(collection="M"))]
     check("a timeline without a target shows what appears later", all(same(x, y) for x, y in zip(*f)) and not same(f[0][0], f[0][1]), f)
+    w = [H._call("p1", "turntable", token=t, agent="A", timeline=[1, 6], size=128, shading="wireframe", sheet=False, force=True, collection="M")["result"]["frames"]][0]
+    run(H, "p1", t, "for o in bpy.data.objects:\n    o.animation_data_clear(); h = o.name != 'crate'; o.hide_viewport = o.hide_render = h")
+    still = H._call("p1", "turntable", token=t, agent="A", timeline=[1], size=128, shading="wireframe", sheet=False, force=True, collection=None)["result"]["frames"][0]
+    share = run(H, "p1", t, """
+import numpy as np
+result = []
+for p in args["files"]:
+    i = bpy.data.images.load(p); a = np.empty(len(i.pixels), np.float32); i.pixels.foreach_get(a); w, h = i.size; bpy.data.images.remove(i); a = a.reshape(h, w, 4)
+    d = abs(a - a[0, 0]).max(2) > .05; result.append([float(d.mean()), bool((a[..., 0] - a[..., 2] > .08).any()), bool((a[..., 2] - a[..., 0] > .12).any())])
+""", args={"files": [*w, still]})
+    check("wireframe draws only wires, and only of what is there at each frame", all(0 < x[0] < .2 for x in share) and [x[1:] for x in share] == [[True, False], [False, True], [True, False]], (share, w, still))
+    new(KIT_TOOLS + "a = group('M', True); cube('base', 1, (0, 0, 0), (.3, .3, .3), a); cube('piston', .3, (0, 0, .8), (0, 0, 1), a); b = group('Old', True); o = cube('v1', 1.4, (0, 0, .4), (1, 0, 0), b); o.hide_viewport = o.hide_render = True\ndef bh_test_h(sc, *a):\n    bpy.data.objects['piston'].location.z = .8 + .1 * bpy.context.scene.frame_current\nbpy.app.handlers.frame_change_post.append(bh_test_h)")
+    f = [H._call("p1", "turntable", token=t, agent="A", timeline=[1, 6], size=128, sheet=False, force=True, **kw)["result"]["frames"] for kw in ({}, dict(collection="M"))]
+    run(H, "p1", t, "l = bpy.app.handlers.frame_change_post; [l.remove(x) for x in list(l) if x.__name__ == 'bh_test_h']")
+    check("a script in the scene does not bring back a hidden old version", all(same(x, y) for x, y in zip(*f)), f)
+    f = []
+    for how in ("hide('M')", "[setattr(c, k, True) for c in (a, k_, q) for k in ('hide_viewport', 'hide_render')]"):
+        new(KIT_TOOLS + "a = group('M', True); k_ = group('Kit', True); bpy.context.scene.collection.children.unlink(k_); a.children.link(k_); w = cube('wall', 1, (0, 0, .5), (1, .8, .5), k_); q = bpy.data.collections.new('Cutters'); k_.children.link(q); c = cube('hole', .5, (.5, 0, .3), (0, 1, 0), q); m = w.modifiers.new('m', 'BOOLEAN'); m.object = c; m.solver = 'EXACT'; q.hide_viewport = q.hide_render = True; put(k_, -2, a); put(k_, 2, a); bpy.context.view_layer.update(); " + how)
+        f.append([H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, shading=sh, sheet=False, force=True)["result"]["frames"][0] for sh in ("solid", "wireframe")])
+    check("the cutters of a kit are not drawn when the whole model is hidden by its collections", all(same(x, y) for x, y in zip(*f)), f)
+    posts = """
+s = cube('post', .06, (3, 0, 0), (1, .6, 0), group('Src', True)); hide('Src')
+cu = bpy.data.curves.new('path', 'CURVE'); cu.dimensions = '3D'; sp = cu.splines.new('POLY'); sp.points.add(2)
+for p, x in zip(sp.points, (-.3, 0, .3)): p.co = (x, 0, 0, 1)
+o = bpy.data.objects.new('path', cu); a.objects.link(o); g = bpy.data.node_groups.new('g', 'GeometryNodeTree'); N, L = g.nodes.new, g.links.new
+g.interface.new_socket('G', in_out='INPUT', socket_type='NodeSocketGeometry'); g.interface.new_socket('G', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+i, u, c, p, b = N('NodeGroupInput'), N('NodeGroupOutput'), N('GeometryNodeCurveToPoints'), N('GeometryNodeInstanceOnPoints'), N('GeometryNodeObjectInfo')
+b.inputs[0].default_value = s; b.inputs[1].default_value = True; L(i.outputs[0], c.inputs[0]); L(c.outputs[0], p.inputs[0]); L(b.outputs['Geometry'], p.inputs['Instance']); L(p.outputs[0], u.inputs[0]); o.modifiers.new('g', 'NODES').node_group = g
+"""
+    new(KIT_TOOLS + "a = group('M', True)\n" + posts)
+    r = [H._call("p1", "turntable", token=t, agent="A", views=1, size=128, sheet=False, force=True, **kw) for kw in ({}, dict(collection="M"), dict(shading="wireframe"), dict(timeline=[1]))] + [H._call("p1", "view", token=t, collection="M")]
+    f = [x["result"]["frames"][0] for x in r[:4] if x["ok"]]
+    wide = run(H, "p1", t, """
+import numpy as np
+result = []
+for p in args["files"]:
+    i = bpy.data.images.load(p); a = np.empty(len(i.pixels), np.float32); i.pixels.foreach_get(a); w, h = i.size; bpy.data.images.remove(i); a = a.reshape(h, w, 4)
+    x = np.nonzero(abs(a - a[0, 0]).max(2) > .05)[1]; result.append(int(np.ptp(x)) if len(x) else 0)
+""", args={"files": f})
+    check("a fence whose path only places its posts is drawn and framed", all(x["ok"] for x in r) and len(f) == 4 and min(wide) > 50, (wide, [x.get("error") for x in r]))
     lamp = "a = group('M', True); cube('foot', .1, (0, 0, .05), (1, 0, 0), a); cube('head', .08, (.1, 0, .3), (0, 0, 1), a); bpy.ops.curve.primitive_bezier_curve_add(radius=.1, location=(0, 0, .2)); c = bpy.context.object; c.data.bevel_depth = .012; [x.objects.unlink(c) for x in c.users_collection]; a.objects.link(c); "
     f = []
     for more in ("", "bpy.ops.object.select_all(action='DESELECT'); c.select_set(True); bpy.context.view_layer.objects.active = c; bpy.ops.object.convert(target='MESH')"):

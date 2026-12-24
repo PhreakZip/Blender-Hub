@@ -612,7 +612,7 @@ def _targets(req):
     also = [o for o in every if o.type in DRAWN_TYPES or o.type == "EMPTY" and o.instance_type != "NONE"]
     obs = [o for o in every if o.type in MESH_TYPES]
     if not names and not coll_name and any(o.visible_get() for o in obs + also):  # what the scene shows, not last week's version under it
-        look = lambda o: o.visible_get() or req.get("timeline") and _shown_later(o, bpy.context.view_layer)
+        look = lambda o: o.visible_get() or req.get("timeline") and _shown_later(o, bpy.context.view_layer, False)
         obs, also = [o for o in obs if look(o)], [o for o in also if look(o)]
     elif not names and not coll_name and (obs or also):
         req["_told"] = "nothing is visible: everything hidden is drawn; name a collection or objects="
@@ -678,6 +678,9 @@ def _open_kits(users):
             for p in parts:
                 if whole and p not in cuts:
                     put(p, "hide_render")
+                elif whole and not p.hide_render:
+                    saved.append((p, "hide_render", False))
+                    p.hide_render = True
                 if not p.hide_render:
                     put(p, "hide_viewport")
                 todo.append((p, whole))
@@ -791,8 +794,10 @@ def _box(ob, known=None):
     out = [tuple(c) for c in ob.bound_box]
     with contextlib.suppress(RuntimeError):
         me = ob.to_mesh()
-        pts = [v.co.copy() for v in me.vertices]
+        pts = [v.co.copy() for v in me.vertices] if me else []
         ob.to_mesh_clear()
+        if me is None:  # its nodes only instance things: nothing of its own
+            out = []
         if pts:
             lo, hi = [[f(p[i] for p in pts) for i in range(3)] for f in (min, max)]
             out = [((lo, hi)[x & 1][0], (lo, hi)[x >> 1 & 1][1], (lo, hi)[x >> 2 & 1][2]) for x in range(8)]
@@ -835,14 +840,11 @@ def _scene_bounds(obs, seen=None):
     return (mathutils.Vector([min(v[i] for v in pts) for i in range(3)]), mathutils.Vector([max(v[i] for v in pts) for i in range(3)]))
 
 
-WIRED = set()  # hidden by the hub itself while their wires are drawn
-
-
 def _instances(names):
     """What the named objects instance (Geometry Nodes, collections, particles): the live depsgraph entries."""
     for inst in bpy.context.evaluated_depsgraph_get().object_instances:
         if inst.is_instance and inst.parent and inst.parent.original.name in names \
-                and not (inst.object.original.hide_render and inst.object.original.name not in WIRED and inst.parent.instance_type == "COLLECTION"):  # as Blender draws them
+                and not (inst.object.original.hide_render and inst.parent.instance_type == "COLLECTION"):  # as Blender draws them
             yield inst
 
 
@@ -867,7 +869,11 @@ def _instance_corners(names):
             ob = inst.object
             if inst.show_self and ob.type in MESH_TYPES | DRAWN_TYPES and ob.display_type not in ("WIRE", "BOUNDS"):
                 M.append([x for row in inst.matrix_world for x in row])
-                B.append([x for c in _box(ob, known) for x in c])
+                q = _box(ob, known)
+                if not q:
+                    M.pop()
+                    continue
+                B.append([x for c in q for x in c])
     if not M:
         return np.zeros((0, 3))
     M, B = np.array(M).reshape(-1, 4, 4), np.array(B).reshape(-1, 8, 3)
@@ -2633,8 +2639,9 @@ def _points(obs, most=20_000):
         ev = o.evaluated_get(dg)
         try:
             me = ev.to_mesh()
-            co = np.empty(len(me.vertices) * 3, np.float32)
-            me.vertices.foreach_get("co", co)
+            co = np.empty(len(me.vertices) * 3 if me else 0, np.float32)
+            if me:
+                me.vertices.foreach_get("co", co)
             ev.to_mesh_clear()
         except RuntimeError:
             co = np.empty(0, np.float32)
@@ -2720,7 +2727,7 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
     ee = getattr(sc, "eevee", None)
     frames, sheet, cam, cam_data = [], None, None, None
     rig = []  # temporary lights/world/wire copies, removed in finally
-    warn = None
+    warn = off = None
     try:
         for obj, attr, v in neutral:
             with contextlib.suppress(Exception):
@@ -2795,11 +2802,15 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
             if shading == "wireframe":  # Workbench ignores display_type WIRE: wire copies of the evaluated meshes
                 inst, warn = _wire_instances({o.name for o in obs + also})
                 for o in obs + [*spread] + [o for o in also if o.type == "EMPTY"]:
-                    if not o.hide_render:
-                        saved.append((o, "hide_render", False))
-                        o.hide_render = True
-                        WIRED.add(o.name)
-                wires = _wire_copies(obs, tag, size, rig, scene_cam, inst)
+                    if o.name in sc.collection.objects:
+                        if off is None:
+                            off = bpy.data.collections.new(f"hub_off_{tag}")
+                            sc.collection.children.link(off)
+                            off.hide_render = True
+                        off.objects.link(o)
+                        sc.collection.objects.unlink(o)
+                vl.update()
+                wires = _wire_copies([o for o in obs if not o.hide_render], tag, size, rig, scene_cam, inst)
         r.resolution_x, r.resolution_y = tile_w, tile_h
         r.resolution_percentage = 100
         r.image_settings.file_format = "PNG"
@@ -2853,7 +2864,8 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
                 play(timeline[i])
                 if shading == "wireframe":  # the copies are meshes of one pose: rebuild them for this frame
                     _drop_wires(wires, rig)
-                    wires = _wire_copies(obs, tag, size, rig, scene_cam, _wire_instances({o.name for o in obs + also})[0])
+                    on = [o for o in obs + also if not o.hide_render]
+                    wires = _wire_copies([o for o in obs if o in on], tag, size, rig, scene_cam, _wire_instances({o.name for o in on})[0])
             if cam is not None:
                 if fixed:
                     az, el = math.radians(fixed["az"]), math.radians(fixed["el"])
@@ -2889,7 +2901,8 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
             with contextlib.suppress(Exception):
                 bpy.data.cameras.remove(cam_data)
         _drop_wires(wires, rig)
-        WIRED.clear()
+        if off is not None:
+            bpy.data.collections.remove(off)
         for want in ("object", "light", "mesh", "world"):  # objects before the data they use
             for kind, idb in rig:
                 if kind == want:
@@ -2899,12 +2912,12 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
     return frames, sheet, warn
 
 
-def _shown_later(o, layer):
+def _shown_later(o, layer, scripts=True):
     """Hidden now by its own animated flags alone (a muzzle flash, broken pieces): a frame of the timeline may show it."""
     ad = o.animation_data
     if o.name not in layer.objects or o.hide_get() or not any(not c.hide_render and not c.hide_viewport for c in o.users_collection):
         return False
-    if _foreign_handlers():  # a script may show it
+    if scripts and _foreign_handlers():  # a script may show it
         return True
     if not ad:
         return False

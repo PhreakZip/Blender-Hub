@@ -366,24 +366,33 @@ class _Mat:
             if "c" in r:
                 f = nd.inputs[0].default_value
                 return self.const([x * (1 - f) + (1 - x) * f for x in r["c"][:3]])
+            if nd.inputs[0].default_value > 0.99:
+                return dict(r, inv=not r.get("inv"))
         self.miss(nd)
         if sock.type == "VALUE" and t in ("ShaderNodeValToRGB", "ShaderNodeMath", "ShaderNodeMapRange", "ShaderNodeClamp"):
             for i in nd.inputs:
                 if i.is_linked:
                     x = self.leaf(i)
                     if x.get("tex") or "vc" in x:
-                        return x
+                        op = getattr(nd, "operation", "")
+                        flip = op == "SUBTRACT" and i == nd.inputs[1] or op == "LESS_THAN" and i == nd.inputs[0] or op == "GREATER_THAN" and i == nd.inputs[1] \
+                            or t == "ShaderNodeValToRGB" and nd.color_ramp.evaluate(0)[0] > nd.color_ramp.evaluate(1)[0] \
+                            or t == "ShaderNodeMapRange" and nd.inputs["To Min"].default_value > nd.inputs["To Max"].default_value
+                        return dict(x, inv=not x.get("inv")) if flip else x
             if sock.name == "Alpha":
                 return self.const(1.0)
+            if t == "ShaderNodeMath" and nd.operation in ("MULTIPLY", "ADD", "SUBTRACT", "DIVIDE"):
+                p, q = (self.leaf(i).get("c", [1.0])[0] for i in nd.inputs[:2])
+                return self.const({"MULTIPLY": p * q, "ADD": p + q, "SUBTRACT": p - q, "DIVIDE": p / (q or 1)}[nd.operation])
         if t == "ShaderNodeValToRGB":  # the mean colour of the ramp
             f = self.source(nd.inputs[0])
-            lo, hi = (.35, .65) if f and f[0].bl_idname == "ShaderNodeTexNoise" else (0, 1)  # where a noise really is
+            lo, hi = (.35, .65) if f and f[0].bl_idname == "ShaderNodeTexNoise" else (.45, .55) if f and f[1].name == "Pointiness" else (0, 1)  # where it really is
             c = [nd.color_ramp.evaluate(lo + (hi - lo) * i / 8) for i in range(9)]
             return self.const([sum(x[k] for x in c) / 9 for k in range(3)])
         if t in ("ShaderNodeMix", "ShaderNodeMixRGB") and (t == "ShaderNodeMixRGB" or nd.data_type == "RGBA"):
             x = self.color(sock)  # a mix inside a mix: one leaf for both
             a, b, f = x["a"], x["b"], x["f"]
-            w = f["c"][0] if "c" in f else 0.5
+            w = f["c"][0] if "c" in f else 0.0  # a painted mask: the surface is mostly what is under it
             if "c" in a and "c" in b and x["op"] in ("mix", "multiply"):
                 return self.const([p + (q - p) * w if x["op"] == "mix" else p * (1 - w + w * q) for p, q in zip(a["c"][:3], b["c"][:3])])
             if x["op"] == "mix":
@@ -399,7 +408,7 @@ class _Mat:
         for i in nd.inputs:  # something close: the first colour of the node we cannot compute
             if i.type == "RGBA" and not i.is_linked:
                 return i.default_value
-        return getattr(sock, "default_value", 0.8)
+        return 1.0 if sock.name == "Emission Strength" else getattr(sock, "default_value", 0.8)  # something drives it: it is not dark
 
     def color(self, sock):
         """A leaf, or one mix of two leaves: {"a","b","op","f"}."""
@@ -418,7 +427,16 @@ class _Mat:
                   "SUBTRACT": "subtract", "LIGHTEN": "lighten", "DARKEN": "darken"}.get(nd.blend_type)
             if op is None:
                 self.miss(nd)
-            return {"a": self.leaf(a), "b": self.leaf(b), "op": op or "mix", "f": self.leaf(fac)}
+            f, lb = self.leaf(fac), self.leaf(b)
+            under = self.source(a)
+            if op == "multiply" and "c" in lb and "c" in f and under and under[0].bl_idname in ("ShaderNodeMix", "ShaderNodeMixRGB") and not under[0].mute:
+                x = self.color(a)
+                if x.get("op") == "mix":
+                    k = [1 - f["c"][0] + f["c"][0] * v for v in lb["c"][:3]]
+                    if any("c" not in x[i] for i in "ab") and min(k) < 0.98:
+                        self.miss(under[0])
+                    return dict(x, **{i: self.const([p * q for p, q in zip(x[i]["c"][:3], k)]) for i in "ab" if "c" in x[i]})
+            return {"a": self.leaf(a), "b": lb, "op": op or "mix", "f": f}
         return {"a": self.leaf(sock)}
 
     def glow(self, color, strength):
@@ -488,6 +506,8 @@ class _Mat:
                     if "b" not in e["emit"]:
                         f = fac if e is y else (dict(fac, inv=True) if "c" not in fac else {"c": [1 - fac["c"][0]] * 3 + [1.0]})
                         out["emit"] = {"a": e["emit"]["a"], "b": f, "op": "multiply", "f": {"c": [1.0] * 4}, "s": e["emit"]["s"]}
+                        if "b" not in out.get("base", {"b": 1}):
+                            out["base"] = {"a": out["base"]["a"], "b": {"c": [0, 0, 0, 1]}, "op": "mix", "f": f}
                     else:
                         out["emit"] = e["emit"]
                 else:
