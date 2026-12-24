@@ -114,7 +114,7 @@ void main(){
     vec3 base=leafBA().rgb; if((uFlags&4)!=0) base=toLin(vCol.rgb);
     if(uBop>=0) base=blend(uBop,base,leafBB().rgb,clamp(leafBF().r,0.,1.));
     vec3 em=vec3(0); if((uFlags&1)!=0){ em=leafEA().rgb; if(uEop>=0) em=blend(uEop,em,leafEB().rgb,clamp(leafEF().r,0.,1.)); em=max(em,0.)*uEs; }
-    if(uMode==0){ float k=clamp(cam*.5+.5,0.,1.); float top=.5+.5*n.z; col=(uFlags&8)!=0 ? base : base*(.5+.42*k*k+.12*top); }
+    if(uMode==0){ float k=clamp(cam*.5+.5,0.,1.); float top=.5+.5*n.z; col=(uFlags&8)!=0 ? base : base*(.5+.42*k*k+.12*top); col=col*.975+.024; } // black parts stay visible on the dark stage
     else if(uMode==4){ col=base*.05*(.4+.6*max(cam,0.))+em; }
     else {
       float met=clamp(leafME().r,0.,1.), rgh=clamp(leafRO().r,0.,1.);
@@ -300,12 +300,6 @@ export class Renderer {
 
   /* model: {nodes, mats, key}; view: {eye, dir, fov, near, far}; opt: {mode, unlit, through, hidden, only, tint, selected, bg, w, h}
      Returns true when everything it needed was there (false: still loading, will call onReady). */
-  // a small picture of the model, for its brightness; null: not all of it is here yet
-  sample(model, view, bounds) {
-    const w = 96, h = 72, gl = this.gl;
-    if (!this.draw(model, view, { mode: 0, w, h, bg: [1, 0, 1], bounds })) return null;
-    const d = new Uint8Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, d); return d;
-  }
   draw(model, view, opt) {
     const gl = this.gl, u = this.u, w = opt.w, h = opt.h, { mode } = opt;
     if (gl.isContextLost()) return false;

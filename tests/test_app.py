@@ -1492,6 +1492,10 @@ KITS = {
     "only instances, the kit elsewhere": "a = group('House', True); k = group('Kit', True); cube('wall', 1, (0, 0, 0), (1, 1, 0), k); hide('Kit'); put(k, 1, a); put(k, -1, a)",
     "a hidden source given to the modifier": "s = cube('s', .5, (0, 0, 5), (1, 0, 0)); g = plane(); ng = bpy.data.node_groups.new('g', 'GeometryNodeTree'); ng.interface.new_socket('G', in_out='OUTPUT', socket_type='NodeSocketGeometry'); k = ng.interface.new_socket('What', in_out='INPUT', socket_type='NodeSocketObject'); a, b, c, d = (ng.nodes.new(x) for x in ('NodeGroupInput', 'GeometryNodeObjectInfo', 'NodeGroupOutput', 'GeometryNodeTransform')); ng.links.new(a.outputs[0], b.inputs[0]); ng.links.new(next(x for x in b.outputs if x.name == 'Geometry'), d.inputs[0]); ng.links.new(d.outputs[0], c.inputs[0]); m = g.modifiers.new('n', 'NODES'); m.node_group = ng\nif hasattr(m, 'properties'): getattr(m.properties.inputs, k.identifier).value = s\nelse: m[k.identifier] = s\ns.hide_set(True); cube('t', .5, (0, 1, 1), (0, 0, 1))",
     "a kit part with a cutter": "k = group('Kit', True); w = cube('wall', 1, (0, 0, 0), (1, 1, 0), k); c = cube('cut', .4, (.4, -.4, 0), (1, 0, 0), k); c.scale.x = 3; c.display_type = 'WIRE'; c.hide_set(True); b = w.modifiers.new('b', 'BOOLEAN'); b.object = c; b.solver = 'EXACT'; hide('Kit'); plane(); put(k, 1); put(k, -1)",
+    "a child on every vertex": "g = plane(); c = cube('c', .4, (0, 0, .4), (1, 0, 0)); c.parent = g; g.instance_type = 'VERTS'",
+    "a child on every face": "g = plane(); c = cube('c', .4, (0, 0, .4), (1, 0, 0)); c.parent = g; g.instance_type = 'FACES'",
+    "rubble that has fallen": "bpy.ops.rigidbody.world_add(); g = plane(); g.scale = (3, 3, 1); bpy.ops.rigidbody.object_add(type='PASSIVE'); g.rigid_body.collision_shape = 'BOX'\nfor i in range(5): r = cube(f'r{i}', .6, (i * .7 - 1.4, 0, 2 + i), (1, i / 5, 0)); bpy.ops.rigidbody.object_add(); r.material_slots[0].link = 'OBJECT'; r.material_slots[0].material = r.data.materials[0] or flat('own', (0, 1, 0))\nk = group('Kit', True); cube('wall', .5, (0, 0, 0), (0, 0, 1), k); hide('Kit'); put(k, 2)\nfor f in range(1, 70): bpy.context.scene.frame_set(f)",
+    "particles in the air": "s = cube('s', .3, (0, 0, -9), (0, 1, 0)); s.hide_set(True); g = plane(); ps = g.modifiers.new('p', 'PARTICLE_SYSTEM').particle_system.settings; ps.count = 40; ps.frame_end = 5; ps.render_type = 'OBJECT'; ps.instance_object = s; ps.particle_size = 1\nfor f in range(1, 21): bpy.context.scene.frame_set(f)",
 }
 KIT_TOOLS = SCATTER[:SCATTER.index("col = bpy")] + """
 root = bpy.context.scene.collection
@@ -1518,7 +1522,7 @@ MADE_REAL = """
 dg = bpy.context.evaluated_depsgraph_get(); made = []
 for i in dg.object_instances:
     o = i.object
-    if o.type in {"MESH", "CURVE", "FONT"} and i.show_self and o.display_type != "WIRE" and (i.is_instance or o.original.visible_get()): made.append((bpy.data.meshes.new_from_object(o), i.matrix_world.copy()))
+    if o.type in {"MESH", "CURVE", "FONT"} and i.show_self and o.display_type != "WIRE" and (i.is_instance or o.original.visible_get() and not (o.parent and o.parent.instance_type in ("VERTS", "FACES"))): made.append((bpy.data.meshes.new_from_object(o), i.matrix_world.copy()))
 for o in list(bpy.data.objects): bpy.data.objects.remove(o)
 for me, m in made:
     o = bpy.data.objects.new("real", me); o.matrix_world = m; bpy.context.scene.collection.objects.link(o)
@@ -1553,6 +1557,42 @@ def px(f):
 a, b = px(args["a"]), px(args["b"]); result = [float((abs(a - b).max(2) > .1).mean()), float((abs(b - b[0, 0]).max(2) > .02).mean())]
 """, args={"a": f, "b": shots[k[:2] + (True,)]}) for k, f in shots.items() if not k[2]}
         check(f"like the same pieces made real: {name}", all(v[0] < .004 and v[1] > .02 for v in off.values()), off)
+    # targets that are all hidden together are all drawn, whatever they are made with
+    whole = "a = group('Robot', True); b = cube('body', 1, (0, 0, 0), (1, 1, 0), a); h = cube('head', .5, (0, 0, .9), (1, 0, 0), a); "
+    for name, code in (("mirrored about the body", "r = cube('arm', .4, (1, 0, 0), (0, 0, 1), a); m = r.modifiers.new('m', 'MIRROR'); m.mirror_object = b"),
+                       ("wrapped around the body", "r = cube('plate', 1.4, (0, 0, 0), (0, 0, 1), a); m = r.modifiers.new('m', 'SHRINKWRAP'); m.target = b; m.offset = .1; r.location.x = .6"),
+                       ("an armour cut by the body", "r = cube('armour', 1.2, (.3, 0, 0), (0, 0, 1), a); m = r.modifiers.new('m', 'BOOLEAN'); m.object = b; m.solver = 'EXACT'")):
+        for sh in ("solid", "wireframe"):
+            new(KIT_TOOLS + whole + code)
+            kw = dict(token=t, agent="A", collection="Robot", views=1, size=192, shading=sh, sheet=False, force=True)
+            a = H._call("p1", "turntable", **kw)["result"]["frames"][0]
+            run(H, "p1", t, KIT_TOOLS + "hide('Robot')")
+            b = H._call("p1", "turntable", **kw)["result"]["frames"][0]
+            check(f"a hidden collection looks as when it is seen: {name}, {sh}", same(a, b), (a, b))
+    # pictures do not start a simulation again
+    sim = "dg = bpy.context.evaluated_depsgraph_get(); result = [len(bpy.data.objects), len(bpy.data.meshes), len(bpy.data.scenes)] + [round(x, 3) for i in dg.object_instances if i.is_instance or i.object.rigid_body for x in i.matrix_world.translation]"
+    for name in ("rubble that has fallen", "particles in the air"):
+        new(KIT_TOOLS + "\nif bpy.context.scene.rigidbody_world: bpy.ops.rigidbody.world_remove()\n" + KITS[name])
+        was = run(H, "p1", t, sim)
+        for cmd, kw in (("screenshot", {}), ("turntable", dict(agent="A", views=1, size=64, force=True)), ("turntable", dict(agent="A", objects=["ground"], isolate=False, views=1, size=64, force=True, shading="wireframe"))):
+            H._call("p1", cmd, token=t, **kw)
+        check(f"the simulation stays where it was: {name}", run(H, "p1", t, sim) == was and len(was) > 12, was[:12])
+    # a timeline plays what reads the scene, and what appears on the way
+    ball = KIT_TOOLS + "plane(); a = cube('a', .5, (0, 0, .5), (1, 0, 0)); sc = bpy.context.scene; bpy.app.handlers.frame_change_post.clear()\ndef drive(path):\n    f = a.driver_add('location', 0); f.driver.type = 'SUM'; v = f.driver.variables.new(); v.targets[0].id_type = 'SCENE'; v.targets[0].id = sc; v.targets[0].data_path = path; (f.modifiers[0] if len(f.modifiers) else f.modifiers.new('GENERATOR')).coefficients = (-1.2, .1)\n"
+    on = "def h(s, dg=None): %s\nbpy.app.handlers.frame_change_post.append(h)"
+    for name, code in (("a driver on the frame", "drive('frame_current')"), ("a driver on a property of the scene", "sc['go'] = 1.0; sc.keyframe_insert('[\"go\"]', frame=1); sc['go'] = 24.0; sc.keyframe_insert('[\"go\"]', frame=24); drive('[\"go\"]')"),
+                       ("a script that names the scene", on % "bpy.data.objects['a'].location.x = bpy.data.scenes['Scene'].frame_current * .1 - 1.2"),
+                       ("a script with a control object", "c = bpy.data.objects.new('ctrl', None); root.objects.link(c)\n" + on % "s.objects['ctrl'].location.x = s.frame_current * .1 - 1.2; bpy.data.objects['a'].location.x = s.objects['ctrl'].location.x")):
+        new(ball + code + "\nsc.frame_set(1)")
+        was = run(H, "p1", t, "result = [list(bpy.data.objects['a'].location), sc.frame_current, [d.driver.variables[0].targets[0].id.name for d in (bpy.data.objects['a'].animation_data.drivers if bpy.data.objects['a'].animation_data else [])]]".replace("sc.", "bpy.context.scene."))
+        r = H._call("p1", "turntable", token=t, agent="A", objects=["ground", "a"], timeline=[1, 12, 24], size=128, force=True)
+        now = run(H, "p1", t, "result = [list(bpy.data.objects['a'].location), sc.frame_current, [d.driver.variables[0].targets[0].id.name for d in (bpy.data.objects['a'].animation_data.drivers if bpy.data.objects['a'].animation_data else [])]]".replace("sc.", "bpy.context.scene."))
+        f = r["result"]["frames"] if r["ok"] else []
+        check(f"a timeline shows {name}", len(f) == 3 and not same(f[0], f[1]) and not same(f[1], f[2]) and now == was, (r.get("error"), was, now))
+    run(H, "p1", t, "bpy.app.handlers.frame_change_post.clear()")
+    new(ball + "b = cube('flash', .6, (.9, .9, .5), (1, 1, 0))\nfor k in ('hide_render', 'hide_viewport'):\n    for v, f in ((True, 1), (False, 12)): setattr(b, k, v); b.keyframe_insert(k, frame=f)\nsc.frame_set(1)")
+    r = H._call("p1", "turntable", token=t, agent="A", objects=["ground", "a"], isolate=False, timeline=[1, 5, 20], size=128, force=True)["result"]["frames"]
+    check("a timeline shows what appears on the way", same(r[0], r[1]) and not same(r[1], r[2]) and run(H, "p1", t, "o = bpy.data.objects['flash']; result = [o.hide_render, o.hide_viewport]") == [True, True], r)
     new(KIT_TOOLS + "bpy.ops.rigidbody.world_add(); s = cube('s', 1, (0, 0, 3), (1, 0, 0)); bpy.ops.rigidbody.object_add(); s.rigid_body.mass = 7; s.keyframe_insert('location', frame=1); s.location.x = 2; bpy.context.scene.timeline_markers.new('m', frame=3)")
     now = "s = bpy.data.objects['s']; w = bpy.context.scene.rigidbody_world; bpy.context.view_layer.update(); result = [s.rigid_body.mass, [o.name for o in w.collection.objects], list(s.location), [round(v, 3) for v in s.matrix_world.translation], len(bpy.context.scene.timeline_markers), len(bpy.data.scenes)]"
     was = run(H, "p1", t, now)

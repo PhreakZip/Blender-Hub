@@ -623,18 +623,24 @@ def _targets(req):
 
 
 def _sources(obs):
-    """Names of the objects these ones are made from: what they instance or scatter, cutters, guides."""
+    """Names of the objects drawn only through these ones: what they instance or scatter, and their cutters."""
     out, seen, todo = set(), set(), []
 
-    def use(v):
+    def rank(o):  # 0 seen, 1 hidden with its collection, 2 hidden itself
+        own = o.hide_viewport
+        with contextlib.suppress(Exception):
+            own = own or o.hide_get()
+        return 2 if own else 0 if o.visible_get() else 1
+
+    def use(v, user=None):
         if isinstance(v, bpy.types.Object):
-            if v.name not in out:
+            if v.name not in out and (user is None or rank(v) > rank(user)):
                 out.add(v.name)
                 todo.append(v)
         elif isinstance(v, bpy.types.Collection) and v not in seen:
             seen.add(v)
             for o in v.all_objects:
-                use(o)
+                use(o, user)
 
     def pointers(x):
         for p in x.bl_rna.properties:
@@ -646,10 +652,12 @@ def _sources(obs):
         o = todo.pop()
         if o.instance_type == "COLLECTION":
             use(o.instance_collection)
-        for m in o.modifiers:
-            if m.type != "ARMATURE":
-                pointers(m)
+        for m in o.modifiers:  # a mirror's centre, the target of a shrinkwrap, a joined part: models of their own
+            if m.type == "BOOLEAN" and m.operation != "UNION":
+                use(m.object, o)  # a body may cut its armour: it is a cutter when it is hidden and the armour is not
+                use(m.collection, o)
             if m.type == "NODES":
+                pointers(m)
                 with contextlib.suppress(Exception):  # the values of its inputs: 5.x, then 4.x
                     if hasattr(m, "properties"):
                         for k in m.properties.inputs.bl_rna.properties.keys():
@@ -2172,6 +2180,60 @@ def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=()):
     return out
 
 
+def _moved_by_sims():
+    """Names of what an unbaked rigid body world or emitter has moved: a scene of its own would start it again."""
+    sc = bpy.context.scene
+    out = {o.name for o in sc.objects for ps in getattr(o, "particle_systems", [])
+           if ps.settings.type == "EMITTER" and not ps.point_cache.is_baked}
+    rbw = sc.rigidbody_world
+    if rbw is not None and rbw.enabled and rbw.collection and not (rbw.point_cache and rbw.point_cache.is_baked):
+        out |= {o.name for o in rbw.collection.objects}
+    return out
+
+
+def _frozen(drawn, rig, tag):
+    """The visible objects as they stand now, instances included, for a scene without their simulation.
+    -> (copies, what is left to be drawn as it is)"""
+    dg = bpy.context.evaluated_depsgraph_get()
+    seen = [o for o in drawn if o.type in MESH_TYPES and o.visible_get()
+            and not any(ps.settings.type == "HAIR" and ps.settings.render_type == "PATH" for ps in o.particle_systems)]
+    drops = {c.name for o in seen if o.instance_type in ("VERTS", "FACES") for c in o.children}  # drawn as instances only
+    seen = [o for o in seen if o.name not in drops]
+    names = {o.name for o in seen}
+    names |= {o.name for o in drawn if o.type == "EMPTY" and o.instance_type != "NONE" and o.visible_get()}
+    todo, made = [], {}
+
+    def mesh(ev, key):
+        if key not in made:
+            made[key] = None
+            with contextlib.suppress(RuntimeError):  # nothing to draw
+                made[key] = bpy.data.meshes.new_from_object(ev)
+                rig.append(("mesh", made[key]))
+        return made[key]
+    for o in seen:
+        spreads = o.instance_type != "NONE" or any(ps.settings.type == "EMITTER" for ps in o.particle_systems)
+        if not spreads or o.show_instancer_for_render:
+            ev = o.evaluated_get(dg)
+            todo.append((mesh(ev, o.name_full), o, ev.matrix_world.copy()))
+    for i in _instances(names):
+        ob = i.object
+        if i.show_self and ob.type in MESH_TYPES and ob.display_type not in ("WIRE", "BOUNDS"):
+            todo.append((mesh(ob, (ob.original.name_full, ob.data.as_pointer() if ob.data else 0)), ob.original, i.matrix_world.copy()))
+    out = []
+    for me, o, at in todo:
+        if me is None:
+            continue
+        c = bpy.data.objects.new(f"hub_still_{tag}_{len(out)}", me)
+        rig.append(("object", c))
+        c.matrix_world, c.color = at, o.color
+        for j, slot in enumerate(o.material_slots):
+            if j < len(c.material_slots) and slot.link == "OBJECT":
+                c.material_slots[j].link = "OBJECT"
+                c.material_slots[j].material = slot.material
+        out.append(c)
+    return out, [o for o in drawn if o.name not in names and o.name not in drops]
+
+
 def _drop_wires(wires, rig):
     for wo, me in wires:
         with contextlib.suppress(Exception):
@@ -2367,7 +2429,7 @@ def _motion_view(track, tips, center, dist, angle):
     return best, mathutils.Vector((right * cx + up * cy + v * cz).tolist()), max(far, 1e-3) * 1.08
 
 
-def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir, saved):
+def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir, saved, play):
     """Renders the n views in the context's scene, which exists only for this. -> files, sheet, warning"""
     sc, vl = bpy.context.scene, bpy.context.view_layer
     isolate = req.get("isolate", True)
@@ -2496,7 +2558,7 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
             if timeline:  # frame the whole motion, not only the current pose
                 lo, hi, track, tips = None, None, [], []
                 for f in timeline:
-                    sc.frame_set(f)
+                    play(f)
                     if np is not None:
                         for x, y in zip((track, tips), _points(obs + also)):
                             x.append(y)
@@ -2528,7 +2590,7 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
         for i in range(n):
             LIVE["progress"] = f"{'timeline' if timeline else 'turntable'} {i + 1}/{n}"
             if timeline:
-                sc.frame_set(timeline[i])
+                play(timeline[i])
                 if shading == "wireframe":  # the copies are meshes of one pose: rebuild them for this frame
                     _drop_wires(wires, rig)
                     wires = _wire_copies(obs, tag, size, rig, scene_cam, _wire_instances({o.name for o in obs + also})[0])
@@ -2576,6 +2638,31 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
     return frames, sheet, warn
 
 
+def _shown_later(o, layer):
+    """Hidden now by its own animated flags alone (a muzzle flash, broken pieces): a frame of the timeline may show it."""
+    ad = o.animation_data
+    if not ad or o.name not in layer.objects or o.hide_get() or not any(not c.hide_render and not c.hide_viewport for c in o.users_collection):
+        return False
+    acts = [ad.action] if ad.action else []
+    acts += [st.action for tr in ad.nla_tracks for st in tr.strips if st.action]
+    paths = {fc.data_path for a in acts for fc in _fcurves(a)} | {d.data_path for d in ad.drivers}
+    return bool(paths & {"hide_render", "hide_viewport"})
+
+
+def _scene_readers(home):
+    """The driver targets that read a property of this scene (its frame, a custom property)."""
+    trees = [d.node_tree for cn in ("materials", "worlds", "lights", "scenes") for d in getattr(bpy.data, cn)
+             if getattr(d, "node_tree", None)]
+    out = []
+    for idb in [d for cn in _ANIM_COLLS for d in getattr(bpy.data, cn, []) or []] + trees:
+        ad = getattr(idb, "animation_data", None)
+        for d in ad.drivers if ad else ():
+            for v in d.driver.variables:
+                if v.type == "SINGLE_PROP":
+                    out += [g for g in v.targets if g.id == home]
+    return out
+
+
 def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_cam=False):
     out_dir = req.get("out_dir") or os.path.join(ARGS["state"], "renders", ARGS["name"])
     os.makedirs(out_dir, exist_ok=True)
@@ -2584,14 +2671,31 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
     home, layer = bpy.context.scene, bpy.context.view_layer
     also = [o for o in (bpy.data.objects.get(n_) for n_ in req.get("also") or ()) if o is not None]
     drawn = obs + also
-    if not isolate:  # and the rest of the scene, as it is seen
-        drawn = drawn + [o for o in home.objects if o not in drawn and o.visible_get() and not o.hide_render
-                         and o.display_type not in ("WIRE", "BOUNDS")]
+    if not isolate:  # and the rest of the scene, as it is seen (at some frame of a timeline)
+        drawn = drawn + [o for o in home.objects if o not in drawn and o.display_type not in ("WIRE", "BOUNDS")
+                         and (o.visible_get() and not o.hide_render or timeline and _shown_later(o, layer))]
+    drawn = drawn + [c for o in drawn if o.instance_type in ("VERTS", "FACES") for c in o.children if c not in drawn]
     anim_vals = _animated_values()  # evaluating a frame plays the fcurves: keep unkeyed edits
     frame0, subframe0 = home.frame_current, home.frame_subframe
     saved = []  # (object, flag, value)
+    still = []  # copies of what a simulation has moved
+    readers = []  # drivers that read the scene, which must read the one that plays
     sc = home.copy()  # the picture is taken in a scene of its own: the agent's keeps its settings, collections and selection
+
+    def play(f, sub=0.0):
+        if _foreign_handlers():  # a script may read its own scene by name, or objects that are not in the picture
+            home.frame_set(f, subframe=sub)
+        sc.frame_set(f, subframe=sub)
     try:
+        if not timeline and _moved_by_sims():
+            rest = [o for o in drawn if o not in obs and o not in also]
+            obs, also = _frozen(obs + also, still, tag)
+            others, left = _frozen(rest, still, tag) if rest else ([], [])
+            drawn = obs + also + others + left
+        if timeline:
+            readers = _scene_readers(home)
+            for x in readers:
+                x.id = sc
         sc.name = f"hub_{tag}"
         for vl in [v for v in sc.view_layers if v.name != layer.name]:
             sc.view_layers.remove(vl)
@@ -2600,24 +2704,31 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             sc.collection.children.unlink(c)
         for o in list(sc.collection.objects):
             sc.collection.objects.unlink(o)
+        shown = {o.name for o in obs + also}
         for o in drawn:  # hidden targets are shown; what is only the source of an instance is not here at all
             sc.collection.objects.link(o)
             for k in ("hide_render", "hide_viewport"):
-                if getattr(o, k):
+                if getattr(o, k) and o.name in shown:
                     saved.append((o, k, True))
                     setattr(o, k, False)
         with bpy.context.temp_override(scene=sc, view_layer=vl):
-            frames, sheet, warn = _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir, saved)
+            frames, sheet, warn = _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir, saved, play)
     finally:
         LIVE["progress"] = None
         if timeline:
             with contextlib.suppress(Exception):  # what moved goes back to its place, hidden targets too
-                sc.frame_set(frame0, subframe=subframe0)
+                play(frame0, subframe0)
+        for x in readers:
+            with contextlib.suppress(Exception):
+                x.id = home
         for obj, attr, val in reversed(saved):
             with contextlib.suppress(Exception):
                 setattr(obj, attr, val)
         with contextlib.suppress(Exception):
             bpy.data.scenes.remove(sc)
+        for kind, idb in sorted(still, key=lambda x: x[0] == "mesh"):  # objects before their meshes
+            with contextlib.suppress(Exception):
+                (bpy.data.meshes if kind == "mesh" else bpy.data.objects).remove(idb)
         if anim_vals and _animated_values() != anim_vals:
             _restore_animated(anim_vals)
         with contextlib.suppress(Exception):
