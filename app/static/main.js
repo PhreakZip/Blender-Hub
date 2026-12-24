@@ -163,7 +163,7 @@ function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel
 
 function hint() {
   const m = models.get(S.open), j = jobOf(S.open);
-  put($('#hint'), !m ? (j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t('noemit') : '');
+  put($('#hint'), !m ? (j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
   if (!m) { put($('#note'), ''); $('#note').dataset.k = ''; return; }
   const used = new Set(m.nodes.flatMap(n => n.mats)), bad = Object.entries(m.mats).filter(([k, x]) => used.has(k) && x.approx), list = [...new Set(bad.flatMap(([, x]) => x.approx))].slice(0, 4);
   let why = list.join(', ');
@@ -207,7 +207,7 @@ async function photo(j) {
     if (photoUrl) URL.revokeObjectURL(photoUrl); photoUrl = url;
     const img = el('img', { src: url, alt: t('photo') }); img.onclick = () => { $('#big img').src = url; $('#big').showModal(); };
     box.replaceChildren(el('h2', { textContent: t('photo') }), img);
-  } catch { if (photoKey === key) box.replaceChildren(el('h2', { textContent: t('photo') }), el('p', { textContent: t('nophoto') })); }
+  } catch { if (photoKey === key) box.replaceChildren(el('h2', { textContent: t('photo') }), el('p', { textContent: t('gonephoto') })); }
 }
 
 function parts(m) {

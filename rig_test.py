@@ -169,8 +169,14 @@ def _islands(tris, weld):
     return np.unique(lab[w[:, 0]], return_inverse=True)[1].reshape(-1)
 
 
+SPREAD = np.random.default_rng(1).dirichlet((1, 1, 1), 64)  # places in a triangle
+_a = np.arccos(1 - 2 * (np.arange(120) + 0.5) / 120), np.pi * (1 + 5 ** 0.5) * np.arange(120)
+AROUND = np.stack([np.sin(_a[0]) * np.cos(_a[1]), np.sin(_a[0]) * np.sin(_a[1]), np.cos(_a[0])], 1)  # directions all around
+
+
 def _loose(tris, weld):
-    """Loose part of each triangle; closed solids that only meet at corners or edges (a frame of three boxes) are parts of their own."""
+    """Loose part of each triangle; closed solids that only meet at corners or edges (a frame of three boxes) are parts of their own.
+    Those that share a face (the bands of a rod) are one."""
     isl = _islands(tris, weld)
     raw = _islands(tris, np.arange(len(weld)))
     if not len(raw) or raw.max() == isl.max():
@@ -179,6 +185,15 @@ def _loose(tris, weld):
     keys, n = np.unique(np.c_[np.tile(raw, 3), e], axis=0, return_counts=True)
     whole = np.ones(int(raw.max()) + 1, bool)
     whole[keys[n % 2 == 1, 0]] = False
+    mine = np.nonzero(whole[raw])[0]
+    at = {}
+    for q, x in zip(raw[mine].tolist(), weld[tris[mine]].tolist()):
+        for v in x:
+            at.setdefault(v, set()).add(q)
+    for q, (x, y, z) in zip(raw[mine].tolist(), weld[tris[mine]].tolist()):
+        both = at[x] & at[y] & at[z]
+        if len(both) > 1:
+            whole[list(both)] = False
     return np.unique(np.where(whole[raw], raw + int(isl.max()) + 1, isl), return_inverse=True)[1].reshape(-1)
 
 
@@ -1049,7 +1064,9 @@ class Judge:
                     continue
                 faces = np.nonzero(src.isl == x)[0]
                 t = src.home[src.lt[faces]]
-                q = np.concatenate([t[:: max(1, len(t) // 24)].mean(1), src.home[src.isl_verts[x]][:: max(1, len(src.isl_verts[x]) // 24)]])
+                area = np.cumsum(np.linalg.norm(_cross(t[:, 1] - t[:, 0], t[:, 2] - t[:, 0]), axis=1))
+                on = np.searchsorted(area / max(area[-1], 1e-30), (np.arange(64) + 0.5) / 64).clip(0, len(t) - 1)  # evenly over the surface
+                q = np.einsum("nk,nkd->nd", SPREAD, t[on])
                 tree, reach, n, m = dst.tree(int(y), dst.home, True), float(np.linalg.norm(dh[y] - dl[y])) * 2 + 1.0, 0, 0
                 for l in q.tolist():
                     l = Vector(l)
@@ -1234,7 +1251,7 @@ class Judge:
                 y = _apply(rel, x)
                 deep = low - seen(y)[1] * w
                 bad = np.nonzero((seen(x)[1] * w > low - self.tol) & (deep > self.tol))[0]
-                into = []
+                into, fine = [], []
                 for n in bad[np.argsort(-deep[bad])][:: max(1, len(bad) // 40)]:
                     if not _inside(solid, Vector(y[n]), far):
                         continue
@@ -1246,10 +1263,12 @@ class Judge:
                     d = float(min(max(d, off(out, w, slack + deep[n])[0]), deep[n])) if d else 0.0
                     if d > self.tol and not (turned and fits(m, seen(out)[0], True)[0] <= slack):
                         into.append((d, n, out[0]))
+                    elif not d:
+                        fine.append((round(float(seen(x[n][None])[1][0]) / self.tol), out[0]))
                 level = np.round(np.array([seen(x[n][None])[1][0] for _, n, _ in into]) / self.tol)
                 for z in np.unique(level):  # what went in at the same moment, at one angle: a screw turns as it goes, a disc fits at none
                     some = [q_ for q_, y_ in zip(into, level) if y_ == z]
-                    if not twisted(np.array([q_[2] for q_ in some]), w):
+                    if not twisted(np.array([q_[2] for q_ in some] + [o_ for y_, o_ in fine if y_ == z]), w):  # the whole section, not only what does not fit
                         d, n, out = max(some, key=lambda q_: q_[0])
                         if stuck is None or d > stuck[0]:
                             stuck = (d, x[n], out)
@@ -1273,10 +1292,11 @@ class Judge:
                     ok |= at & (fits(m, x) <= slack)
                 elif turned:
                     ok |= at & (fits(m, x, True) <= slack)
+                every = np.nonzero(at)[0]
                 at = np.nonzero(at & ~ok)[0]
                 ok[at] = off(p[at], w) <= 0
                 rest = at[~ok[at]]
-                if len(rest) and twisted(p[rest], w):
+                if len(rest) and twisted(p[every], w):
                     ok[rest] = True
             return ok
         return ours, stuck
@@ -1519,37 +1539,70 @@ class Judge:
 
     def _cover(self, i, j, k, pts, F):
         """The name of what hides these points, or None. A loose solid hides where two others meet when one of them touches it at
-        rest from outside, or goes through its surface. A shell around the model (a room, a canopy, a helmet) and glass do not."""
+        rest from outside, or goes through its surface. A shell around the model (a room, a canopy, a helmet) and glass do not.
+        A place on the very surface of what hides it is only hidden if nothing is open there."""
         P = self.m.parts
         if "near" not in self.samples:
             self.samples["near"] = self._touching()
         near, two = self.samples["near"], ((i, k[0]), (j, k[1]))
         some = set().union(*(near.get(x, set()) | self._own(x) for x in two)) - set(two)
+        skin, alone = np.zeros(len(pts), bool), len(pts) == 1
+        left, every = np.arange(len(pts)), pts
         for part in sorted({x for x, _ in some}):
             p = P[part]
             if part in self.gone or F[part] is None:
                 continue
             (lo, hi), back = self._boxes(p), _inv(F[part])
-            q = _apply(back, pts)
+            q = _apply(back, every[left])
             for x in np.nonzero(((q.min(0) <= hi + self.tol) & (q.max(0) >= lo - self.tol)).all(1) & p.closed)[0].tolist():
                 if (part, x) not in some:
                     continue
                 out = ~((q >= lo[x] - self.tol) & (q <= hi[x] + self.tol)).all(1)
                 if out.all():
                     continue
-                tree = p.tree(x, p.home, True)
+                tree, thin = p.tree(x, p.home, True), np.zeros(len(q), bool)
                 for n in np.nonzero(~out)[0]:
-                    out[n] = (tree.find_nearest(q[n].tolist())[3] or 0.0) > self.tol and not _inside(tree, Vector(q[n].tolist()), 1e3 * self.m.diag + 1)
+                    thin[n] = (tree.find_nearest(q[n].tolist())[3] or 0.0) <= self.tol
+                    out[n] = not thin[n] and not _inside(tree, Vector(q[n].tolist()), 1e3 * self.m.diag + 1)
                 if out.all():
                     continue
                 g = part, x
                 if (g, two) not in self.samples:
                     self.samples[g, two] = self._hides(g, two, near)
                 if self.samples[g, two]:
-                    pts, q = pts[out], q[out]
-                    if not len(pts):
-                        return p.name
+                    skin[left[~out & thin]] = True
+                    left, q = left[out], q[out]
+                    if not len(left):
+                        seen = every[skin]
+                        return None if len(seen) and (self._open(seen[::8], F, alone) or self._open(seen, F, alone)) else p.name
         return None
+
+    def _open(self, pts, F, any_way):
+        """Can one of these places, on the surface of a solid, be seen? Only if there is room around it in a corner between two of
+        them: where the surfaces run on flat (sides that are flush) nothing goes into anything."""
+        if not any_way and len(pts):  # a rough look first: most places are shut all around
+            pts = pts[self._room(pts, AROUND[::4], F) > 0]
+        part = self._room(pts, AROUND, F)
+        return bool((part > 0.02).any() if any_way else ((part > 0.02) & (part < 0.3)).any())  # a flat surface leaves a third
+
+    def _room(self, pts, around, F):
+        """The part of these directions with nothing solid right next to each point."""
+        tol, far, n = self.tol, 1e3 * self.m.diag + 1, len(around)
+        free = (pts[:, None] + around[None] * 3 * tol).reshape(-1, 3)
+        of = np.repeat(np.arange(len(pts)), n)
+        for i, p in enumerate(self.m.parts):
+            if i in self.gone or F[i] is None or not len(free):
+                continue
+            (lo, hi), q = self._boxes(p), _apply(_inv(F[i]), free)
+            shut = np.zeros(len(q), bool)
+            for x in np.nonzero(((q.min(0) <= hi + tol) & (q.max(0) >= lo - tol)).all(1) & p.closed)[0].tolist():
+                at = np.nonzero(~shut & ((q >= lo[x] - tol) & (q <= hi[x] + tol)).all(1))[0]
+                if len(at) and self.m.glass[p.verts[p.isl_verts[x]]].mean() <= 0.5:
+                    tree = p.tree(x, p.home, True)
+                    for y, z in zip(at.tolist(), map(Vector, q[at].tolist())):
+                        shut[y] = (tree.find_nearest(z, tol)[0] is not None) or _inside(tree, z, far)
+            free, of = free[~shut], of[~shut]
+        return np.bincount(of, minlength=len(pts)) / n
 
     def _hides(self, g, two, near):
         P = self.m.parts
@@ -1561,16 +1614,18 @@ class Judge:
         for x, other in (two, two[::-1]):
             q = P[x[0]].home[P[x[0]].isl_verts[x[1]]]
             size = np.maximum(q.max(0) - q.min(0), 1e-12)
-            if not ((np.minimum(q.max(0), hi) - np.maximum(q.min(0), lo)) / size >= 0.9).all():
+            m = self.marks.get((min(x[0], g[0]), max(x[0], g[0])) + ((x[1], g[1]) if x[0] < g[0] else (g[1], x[1])))
+            share = (np.minimum(q.max(0), hi) - np.maximum(q.min(0), lo)) / size
+            if m is not None and (share >= 0.5).all():  # most of it inside, and it comes out only where it is sunk in the other one: a canopy let into its hull
+                p, at = P[other[0]], m[0][:: max(1, len(m[0]) // 40)]
+                trees = [p.tree(int(y), p.home, True) for y in np.nonzero(((self._boxes(p)[0] <= at.max(0) + 2 * self.tol) & (self._boxes(p)[1] >= at.min(0) - 2 * self.tol)).all(1) & p.closed)[0]]
+                if all(any((y.find_nearest(z)[3] or 0.0) <= 2 * self.tol or _inside(y, Vector(z), 1e3 * self.m.diag + 1) for y in trees) for z in at.tolist()):
+                    return False
+            if not (share >= 0.9).all():
                 ok |= g in near.get(x, ()) or g in self._own(x)
                 continue
-            full += 1  # nearly all of it is inside: only if it comes out somewhere that is not sunk in the other one
-            m = self.marks.get((min(x[0], g[0]), max(x[0], g[0])) + ((x[1], g[1]) if x[0] < g[0] else (g[1], x[1])))
+            full += 1  # nearly all of it is inside: only if it comes out
             if m is None or not P[other[0]].closed[other[1]]:
-                return False
-            tree = P[other[0]].tree(other[1], P[other[0]].home, True)
-            at = m[0][:: max(1, len(m[0]) // 40)]
-            if all(_inside(tree, Vector(z), 1e3 * self.m.diag + 1) or (tree.find_nearest(z)[3] or 0.0) <= 2 * self.tol for z in at.tolist()):
                 return False
             ok = True
         return ok and full < 2

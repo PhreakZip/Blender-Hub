@@ -367,9 +367,28 @@ class _Mat:
                 f = nd.inputs[0].default_value
                 return self.const([x * (1 - f) + (1 - x) * f for x in r["c"][:3]])
         self.miss(nd)
+        if sock.type == "VALUE" and t in ("ShaderNodeValToRGB", "ShaderNodeMath", "ShaderNodeMapRange", "ShaderNodeClamp"):
+            for i in nd.inputs:
+                if i.is_linked:
+                    x = self.leaf(i)
+                    if x.get("tex") or "vc" in x:
+                        return x
+            if sock.name == "Alpha":
+                return self.const(1.0)
         if t == "ShaderNodeValToRGB":  # the mean colour of the ramp
-            c = [nd.color_ramp.evaluate(i / 8) for i in range(9)]
+            f = self.source(nd.inputs[0])
+            lo, hi = (.35, .65) if f and f[0].bl_idname == "ShaderNodeTexNoise" else (0, 1)  # where a noise really is
+            c = [nd.color_ramp.evaluate(lo + (hi - lo) * i / 8) for i in range(9)]
             return self.const([sum(x[k] for x in c) / 9 for k in range(3)])
+        if t in ("ShaderNodeMix", "ShaderNodeMixRGB") and (t == "ShaderNodeMixRGB" or nd.data_type == "RGBA"):
+            x = self.color(sock)  # a mix inside a mix: one leaf for both
+            a, b, f = x["a"], x["b"], x["f"]
+            w = f["c"][0] if "c" in f else 0.5
+            if "c" in a and "c" in b and x["op"] in ("mix", "multiply"):
+                return self.const([p + (q - p) * w if x["op"] == "mix" else p * (1 - w + w * q) for p, q in zip(a["c"][:3], b["c"][:3])])
+            if x["op"] == "mix":
+                return b if w > 0.5 else a
+            return a if "c" not in a else b
         into = next((i for i in nd.inputs if i.type == "RGBA" and i.is_linked), None)
         if into is not None:  # Hue/Saturation, Curves, Gamma: what goes in is close to what comes out
             return self.leaf(into)
@@ -402,6 +421,16 @@ class _Mat:
             return {"a": self.leaf(a), "b": self.leaf(b), "op": op or "mix", "f": self.leaf(fac)}
         return {"a": self.leaf(sock)}
 
+    def glow(self, color, strength):
+        """(colour, strength) of an emission; a strength that is an image or an attribute cuts the colour."""
+        em, st = self.color(color), self.leaf(strength)
+        if "c" in st:
+            return em, _f(st["c"][0], 4)
+        if "b" in em:
+            self.miss("Emission Strength")
+            return em, 1.0
+        return {"a": em["a"], "b": st, "op": "multiply", "f": {"c": [1.0] * 4}}, 1.0
+
     def shader(self, sock, out, depth=0):
         src = self.source(sock)
         if src is None or depth > 3:
@@ -412,10 +441,7 @@ class _Mat:
             out["base"] = self.color(nd.inputs["Base Color"])
             out["metal"], out["rough"] = self.leaf(nd.inputs["Metallic"]), self.leaf(nd.inputs["Roughness"])
             out["alpha"] = self.leaf(nd.inputs["Alpha"])
-            if nd.inputs["Emission Strength"].is_linked:
-                self.miss(self.source(nd.inputs["Emission Strength"])[0])
-            st = _f(nd.inputs["Emission Strength"].default_value, 4)
-            em = self.color(nd.inputs["Emission Color"])
+            em, st = self.glow(nd.inputs["Emission Color"], nd.inputs["Emission Strength"])
             if st > 0 and not (len(em) == 1 and em["a"].get("c", [1])[:3] == [0.0, 0.0, 0.0]):
                 out["emit"] = dict(em, s=round(st, 4))
             nm = self.source(nd.inputs["Normal"])
@@ -432,10 +458,8 @@ class _Mat:
                 if i is not None and (i.is_linked or i.default_value > 0.01):
                     self.approx.add(k.replace(" Weight", ""))
         elif t == "ShaderNodeEmission":
-            st = nd.inputs["Strength"]
-            if st.is_linked:
-                self.miss(self.source(st)[0])
-            out["emit"] = dict(self.color(nd.inputs["Color"]), s=_f(st.default_value, 4))
+            em, st = self.glow(nd.inputs["Color"], nd.inputs["Strength"])
+            out["emit"] = dict(em, s=st)
             out.setdefault("base", {"a": {"c": [0, 0, 0, 1]}})
             out["glow"] = True
         elif t in ("ShaderNodeBsdfDiffuse", "ShaderNodeBsdfAnisotropic", "ShaderNodeBsdfGlossy"):
@@ -454,7 +478,20 @@ class _Mat:
                 out["alpha"] = fac if ta else ({"c": [1 - fac["c"][0]] * 3 + [1.0]} if "c" in fac else dict(fac, inv=True))
             else:
                 self.miss(nd)
-                self.shader(nd.inputs[1], out, depth + 1)
+                x, y = {}, {}
+                self.shader(nd.inputs[1], x, depth + 1)
+                self.shader(nd.inputs[2], y, depth + 1)
+                heavy = "c" in fac and fac["c"][0] > 0.5
+                if y.get("glow") and not x.get("glow") or x.get("glow") and not y.get("glow"):  # a glow painted over a surface
+                    e, o = (y, x) if y.get("glow") else (x, y)
+                    out.update(o)
+                    if "b" not in e["emit"]:
+                        f = fac if e is y else (dict(fac, inv=True) if "c" not in fac else {"c": [1 - fac["c"][0]] * 3 + [1.0]})
+                        out["emit"] = {"a": e["emit"]["a"], "b": f, "op": "multiply", "f": {"c": [1.0] * 4}, "s": e["emit"]["s"]}
+                    else:
+                        out["emit"] = e["emit"]
+                else:
+                    out.update(y if heavy else x)
         elif t == "ShaderNodeAddShader":
             self.shader(nd.inputs[0], out, depth + 1)
             em = {}

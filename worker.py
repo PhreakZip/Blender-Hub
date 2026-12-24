@@ -608,11 +608,14 @@ def _targets(req):
             raise ValueError(f"collection does not exist: {coll_name}")
         every = list(coll.all_objects)
     else:
-        every = [o for o in bpy.context.scene.objects if o.type not in MESH_TYPES or o.type == "MESH"]
+        every = list(bpy.context.scene.objects)
     also = [o for o in every if o.type in DRAWN_TYPES or o.type == "EMPTY" and o.instance_type != "NONE"]
     obs = [o for o in every if o.type in MESH_TYPES]
     if not names and not coll_name and any(o.visible_get() for o in obs + also):  # what the scene shows, not last week's version under it
-        obs, also = [o for o in obs if o.visible_get()], [o for o in also if o.visible_get()]
+        look = lambda o: o.visible_get() or req.get("timeline") and _shown_later(o, bpy.context.view_layer)
+        obs, also = [o for o in obs if look(o)], [o for o in also if look(o)]
+    elif not names and not coll_name and (obs or also):
+        req["_told"] = "nothing is visible: everything hidden is drawn; name a collection or objects="
     if not names:  # not asked for by name: no cutters, and hidden parts of a kit only where they are used
         obs = [o for o in obs if o.display_type not in ("WIRE", "BOUNDS") and not _bare(o)] or obs
         hidden = {o.name for o in obs if not o.visible_get()}
@@ -625,7 +628,7 @@ def _targets(req):
             if cut:
                 told.append(f"left out as cutters: {few(cut)}; name them in objects= to draw them")
             if told:
-                req["_told"] = "; ".join(told)
+                req["_told"] = "; ".join([x for x in (req.get("_told"),) if x] + told)
             if doubt & hidden - parts:
                 parts |= _seen_through(obs + also, doubt)
             obs = [o for o in obs if o.name not in hidden or o.name not in parts]
@@ -637,14 +640,14 @@ def _targets(req):
 def _bare(o):
     """A curve that draws nothing: the path of a rope, of a camera."""
     c = o.data
-    return o.type == "CURVE" and not o.modifiers and not c.bevel_depth and not c.extrude and c.bevel_object is None \
+    return o.type == "CURVE" and all(m.type in ("HOOK", "SOFT_BODY") for m in o.modifiers) and not c.bevel_depth and not c.extrude and c.bevel_object is None \
         and (c.dimensions == "3D" or c.fill_mode == "NONE") and not (c.bevel_mode == "OBJECT" and c.bevel_object)
 
 
 def _open_kits(users):
     """What renders draw of the collections these objects instance is drawn in the viewport too, which measures and makes the wires;
     and flags set on everything of a hidden model, its kit included, do not empty it. -> [(object or collection, flag, value)]"""
-    saved, seen, todo = [], set(), [(o, o.hide_render) for o in users]
+    saved, seen, todo = [], set(), [(o, o.hide_render or bool(o.users_collection) and all(c.hide_render for c in o.users_collection)) for o in users]
 
     def put(x, k):
         if getattr(x, k):
@@ -652,6 +655,10 @@ def _open_kits(users):
             setattr(x, k, False)
     while todo:
         o, off = todo.pop()
+        if o.instance_type in ("VERTS", "FACES"):
+            for c in o.children_recursive:
+                if not c.hide_render:
+                    put(c, "hide_viewport")
         kits = [o.instance_collection] if o.instance_type == "COLLECTION" else []
         kits += [v for m in o.modifiers if m.type == "NODES" for v in _uses(m) if isinstance(v, bpy.types.Collection)]
         kits += [ps.settings.instance_collection for ps in o.particle_systems]
@@ -662,8 +669,10 @@ def _open_kits(users):
             parts = list(kit.all_objects)
             solid = [p for p in parts if p.type in MESH_TYPES or p.instance_type != "NONE"]
             cuts = {v for p in parts for m in p.modifiers if m.type == "BOOLEAN" and m.operation != "UNION" for v in _uses(m)}
-            whole = off and all(p.hide_render for p in solid)
-            for c in kit.children_recursive:
+            whole = off and all(p.hide_render or all(c.hide_render for c in p.users_collection) for p in solid)
+            for c in [kit, *kit.children_recursive]:
+                if whole:
+                    put(c, "hide_render")
                 if not c.hide_render:
                     put(c, "hide_viewport")
             for p in parts:
@@ -772,11 +781,31 @@ def _seen_through(obs, names):
             setattr(o, k, v)
 
 
+def _box(ob, known=None):
+    """Corners of what is drawn: Blender adds the point radius (1 m) around every curve that was not made a mesh yet."""
+    if ob.type != "CURVE":
+        return [tuple(c) for c in ob.bound_box]
+    key = ob.original.name_full
+    if known is not None and key in known:
+        return known[key]
+    out = [tuple(c) for c in ob.bound_box]
+    with contextlib.suppress(RuntimeError):
+        me = ob.to_mesh()
+        pts = [v.co.copy() for v in me.vertices]
+        ob.to_mesh_clear()
+        if pts:
+            lo, hi = [[f(p[i] for p in pts) for i in range(3)] for f in (min, max)]
+            out = [((lo, hi)[x & 1][0], (lo, hi)[x >> 1 & 1][1], (lo, hi)[x >> 2 & 1][2]) for x in range(8)]
+    if known is not None:
+        known[key] = out
+    return out
+
+
 def _bbox(obs):
     lo = mathutils.Vector((1e18,) * 3)
     hi = mathutils.Vector((-1e18,) * 3)
     for ob in obs:
-        for c in ob.bound_box:
+        for c in _box(ob):
             w = ob.matrix_world @ mathutils.Vector(c)
             lo = mathutils.Vector(map(min, lo, w))
             hi = mathutils.Vector(map(max, hi, w))
@@ -786,31 +815,34 @@ def _bbox(obs):
 DRAWN_TYPES = {"CURVES", "POINTCLOUD", "VOLUME", "GPENCIL", "GREASEPENCIL"}  # visible, but not a mesh the hub can measure
 
 
-def _scene_bounds(obs):
+def _scene_bounds(obs, seen=None):
     """Everything drawn: the objects plus what they instance (collections, Geometry Nodes, particles)."""
-    pts = []
+    pts, known = [], {}
     with contextlib.suppress(Exception):
         for inst in bpy.context.evaluated_depsgraph_get().object_instances:
             ob = inst.object
             if not inst.show_self or ob.type not in MESH_TYPES | DRAWN_TYPES or ob.display_type in ("WIRE", "BOUNDS"):
                 continue
-            if not inst.is_instance and (not ob.original.visible_get() or _bare(ob.original)):
+            if not inst.is_instance and (not (ob.original.visible_get() if seen is None else ob.original in seen) or _bare(ob.original)):
                 continue  # evaluated because something instances it, but not drawn here
             if inst.is_instance and ob.original.hide_render and inst.parent and inst.parent.instance_type == "COLLECTION":
                 continue
             m = inst.matrix_world.copy()
-            pts += [m @ mathutils.Vector(c) for c in ob.bound_box]
+            pts += [m @ mathutils.Vector(c) for c in _box(ob, known)]
     pts = [v for v in pts if all(math.isfinite(x) for x in v)]
     if not pts:
         return _bbox(obs) if obs else (mathutils.Vector((-1, -1, -1)), mathutils.Vector((1, 1, 1)))
     return (mathutils.Vector([min(v[i] for v in pts) for i in range(3)]), mathutils.Vector([max(v[i] for v in pts) for i in range(3)]))
 
 
+WIRED = set()  # hidden by the hub itself while their wires are drawn
+
+
 def _instances(names):
     """What the named objects instance (Geometry Nodes, collections, particles): the live depsgraph entries."""
     for inst in bpy.context.evaluated_depsgraph_get().object_instances:
         if inst.is_instance and inst.parent and inst.parent.original.name in names \
-                and not (inst.object.original.hide_render and inst.parent.instance_type == "COLLECTION"):  # as Blender draws them
+                and not (inst.object.original.hide_render and inst.object.original.name not in WIRED and inst.parent.instance_type == "COLLECTION"):  # as Blender draws them
             yield inst
 
 
@@ -829,13 +861,13 @@ def _bounds(obs):
 
 def _instance_corners(names):
     """World corners of the boxes of everything the named objects instance."""
-    M, B = [], []
+    M, B, known = [], [], {}
     with contextlib.suppress(Exception):
         for inst in _instances(names):
             ob = inst.object
             if inst.show_self and ob.type in MESH_TYPES | DRAWN_TYPES and ob.display_type not in ("WIRE", "BOUNDS"):
                 M.append([x for row in inst.matrix_world for x in row])
-                B.append([x for c in ob.bound_box for x in c])
+                B.append([x for c in _box(ob, known) for x in c])
     if not M:
         return np.zeros((0, 3))
     M, B = np.array(M).reshape(-1, 4, 4), np.array(B).reshape(-1, 8, 3)
@@ -1152,7 +1184,12 @@ def cmd_view(req):
     if bpy.app.background:
         bpy.context.view_layer.update()
         obs = [o for some in _targets(req) for o in some]
-        lo, hi = _bounds(obs)
+        off = _open_kits(obs)
+        try:
+            lo, hi = _bounds(obs)
+        finally:
+            for o, k, v in reversed(off):
+                setattr(o, k, v)
         VIEW.update(center=[round(v, 5) for v in (lo + hi) / 2], radius=max((hi - lo).length / 2, 1e-3),
                     names=[o.name for o in obs], seq=VIEW.get("seq", 0) + 1, at=time.time())
         if req.get("shading"):
@@ -1265,7 +1302,7 @@ def _photo_prepare(req):
         raise ValueError("nothing visible in the scene yet")
     off = _open_kits(obs + also)
     try:
-        lo, hi = _scene_bounds(obs)
+        lo, hi = _scene_bounds(obs, set(shown))
     finally:
         for o, k, v in reversed(off):
             setattr(o, k, v)
@@ -2235,8 +2272,8 @@ def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=()):
     """World-space copies of the evaluated meshes with a Wireframe modifier about 1.5 px thick at this tile size."""
     dg = bpy.context.evaluated_depsgraph_get()
     lo, hi = _bounds(obs)
-    if not obs:
-        pts = np.concatenate([x[0] for x in instances]) if instances else np.zeros((1, 3))
+    if instances or not obs:
+        pts = np.concatenate([x[0] for x in instances] + ([np.array([lo, hi])] if obs else [])) if instances else np.zeros((1, 3))
         lo, hi = mathutils.Vector(pts.min(0).tolist()), mathutils.Vector(pts.max(0).tolist())
     thick = max((hi - lo).length, 1e-3) * 1.08 * 1.5 / size  # orbit: the target fills the tile
     cam = bpy.context.scene.camera if scene_cam else None
@@ -2761,6 +2798,7 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
                     if not o.hide_render:
                         saved.append((o, "hide_render", False))
                         o.hide_render = True
+                        WIRED.add(o.name)
                 wires = _wire_copies(obs, tag, size, rig, scene_cam, inst)
         r.resolution_x, r.resolution_y = tile_w, tile_h
         r.resolution_percentage = 100
@@ -2851,6 +2889,7 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
             with contextlib.suppress(Exception):
                 bpy.data.cameras.remove(cam_data)
         _drop_wires(wires, rig)
+        WIRED.clear()
         for want in ("object", "light", "mesh", "world"):  # objects before the data they use
             for kind, idb in rig:
                 if kind == want:
@@ -2914,6 +2953,7 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             home.frame_set(f, subframe=sub)
         sc.frame_set(f, subframe=sub)
     try:
+        saved += _open_kits(drawn)
         hit = {} if timeline else _moved_by_sims()
         if hit:
             cam = [home.camera] if scene_cam and home.camera and home.camera not in drawn else []
@@ -2943,7 +2983,6 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
         vl.update()  # it forgets the closed eyes that came with the copy
         shown = {o.name for o in obs + also}
         shown |= {c.name for o in obs + also if o.instance_type in ("VERTS", "FACES") and (o.hide_render or o.hide_viewport) for c in o.children_recursive}
-        saved += _open_kits(drawn)
         for o in drawn:  # hidden targets are shown; what is only the source of an instance is not here at all
             sc.collection.objects.link(o)
             for k in ("hide_render", "hide_viewport"):
