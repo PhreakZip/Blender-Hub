@@ -123,13 +123,13 @@ def _blob_path(bid):
     return os.path.join(CACHE, "blobs", bid[2:4], bid)
 
 
-FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?![ (])(?:(?!\.[A-Za-z]\w{1,5}[\s,;.)]| \((?![^()\\/]*\)[^\\/]*[\\/]))[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
+FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?![ (])(?:(?!\.[A-Za-z]\w{1,5}[\s,;.)]| \((?![^()\\/]*\)[\\/]))[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
 
 
 def _no_folders(text):
     """Error messages and notes may quote files: only the last name of a path goes to the page."""
     last = lambda m: re.split(r"[\\/]+", m.group(0))[-2] + "/" if m.group(1) is not None else ""  # it ends in a folder
-    return re.sub(r"\b[A-Za-z]:[\\/]+", "", FOLDER_RE.sub(last, text)) if isinstance(text, str) else text
+    return re.sub(r"\b[A-Za-z]:[\\/]+(?=\S)", "", FOLDER_RE.sub(last, text)) if isinstance(text, str) else text
 
 
 def _public(name, st):
@@ -245,6 +245,12 @@ class Bench:
             _store(self._job_file(jid), {"pub": j["pub"], "manifest": j["manifest"], "sheet": j.get("sheet"),
                                          "end": j.get("end"), "born": j.get("born"), "label": j.get("label")})
 
+    def keep(self):
+        """The jobs that changed, on disk: the app may close long before their Blender does."""
+        for jid, j in list(self.jobs.items()):
+            if j.pop("unsaved", None):
+                self._save(jid)
+
     def bump(self):
         with self.cv:
             self.rev += 1
@@ -300,6 +306,7 @@ class Bench:
                 if state == "closed" and j["state"] != "closed":
                     j["end"] = time.time()
                 j["pub"], j["state"], changed = pub, state, True
+                j["unsaved"] = True
                 if state == "on" and jid in self.hidden and not self._is_hidden(jid, j):
                     self.hide(jid, None)  # somebody works there again
         for jid, j in list(self.jobs.items()):
@@ -420,7 +427,7 @@ class Bench:
         return out
 
     def loop(self, stop):
-        t0 = last = time.time()
+        t0 = last = saved = time.time()
         while True:
             now = time.time()
             if now - last > 10:  # the PC slept: the page gets its time to answer again
@@ -431,11 +438,15 @@ class Bench:
                     self._prune()
             if self.had_client and now - self.client_at > 40 or not self.had_client and now - t0 > 120:
                 self.stopping = True
+                self.keep()
                 stop()
                 return
             if now < self.visible_until:
                 with contextlib.suppress(Exception):
                     self.poll()
+                if now - saved > 3:
+                    saved = now
+                    self.keep()
                 time.sleep(1.0)
             else:
                 time.sleep(0.5)

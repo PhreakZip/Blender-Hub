@@ -146,7 +146,7 @@ function open(id) {
   $('#bench').hidden = true; $('#model').hidden = false; $('#back').hidden = false; partsKey = actKey = photoKey = null;
   modes(); render(); poke(); $('#gl').focus({ preventScroll: true }); redraw();
 }
-function close() { S.open = null; cam.enabled = false; $('#bench').hidden = false; $('#model').hidden = true; $('#back').hidden = true; for (const c of cards.values()) c.drawn = null; render(); poke(); thumbs(); }
+function close() { S.open = null; cam.enabled = false; $('#bench').hidden = false; $('#model').hidden = true; $('#back').hidden = true; for (const c of cards.values()) c.drawn = null; render(); sync(); poke(); thumbs(); }
 
 function modes() {
   $('#stage').classList.toggle('light', S.mode === 3); $('#stage').classList.toggle('mid', S.mode === 0);
@@ -207,7 +207,7 @@ async function photo(j) {
     if (photoUrl) URL.revokeObjectURL(photoUrl); photoUrl = url;
     const img = el('img', { src: url, alt: t('photo') }); img.onclick = () => { $('#big img').src = url; $('#big').showModal(); };
     box.replaceChildren(el('h2', { textContent: t('photo') }), img);
-  } catch { photoKey = null; }
+  } catch { if (photoKey === key) box.replaceChildren(el('h2', { textContent: t('photo') }), el('p', { textContent: t('nophoto') })); }
 }
 
 function parts(m) {

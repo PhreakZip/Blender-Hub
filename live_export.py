@@ -367,6 +367,12 @@ class _Mat:
                 f = nd.inputs[0].default_value
                 return self.const([x * (1 - f) + (1 - x) * f for x in r["c"][:3]])
         self.miss(nd)
+        if t == "ShaderNodeValToRGB":  # the mean colour of the ramp
+            c = [nd.color_ramp.evaluate(i / 8) for i in range(9)]
+            return self.const([sum(x[k] for x in c) / 9 for k in range(3)])
+        into = next((i for i in nd.inputs if i.type == "RGBA" and i.is_linked), None)
+        if into is not None:  # Hue/Saturation, Curves, Gamma: what goes in is close to what comes out
+            return self.leaf(into)
         return self.const(self.guess(nd, sock))
 
     @staticmethod

@@ -611,20 +611,68 @@ def _targets(req):
         every = [o for o in bpy.context.scene.objects if o.type not in MESH_TYPES or o.type == "MESH"]
     also = [o for o in every if o.type in DRAWN_TYPES or o.type == "EMPTY" and o.instance_type != "NONE"]
     obs = [o for o in every if o.type in MESH_TYPES]
+    if not names and not coll_name and any(o.visible_get() for o in obs + also):  # what the scene shows, not last week's version under it
+        obs, also = [o for o in obs if o.visible_get()], [o for o in also if o.visible_get()]
     if not names:  # not asked for by name: no cutters, and hidden parts of a kit only where they are used
-        obs = [o for o in obs if o.display_type not in ("WIRE", "BOUNDS")] or obs
+        obs = [o for o in obs if o.display_type not in ("WIRE", "BOUNDS") and not _bare(o)] or obs
         hidden = {o.name for o in obs if not o.visible_get()}
         if hidden:
-            parts, doubt, both = _sources(obs + also)
-            both = sorted(both & hidden - parts)
+            parts, doubt, both, cut = _sources(obs + also)
+            few = lambda some: ", ".join(sorted(some)[:4]) + ("..." if len(some) > 4 else "")
+            both, cut, told = both & hidden - parts, cut & hidden & parts, []
             if both:
-                req["_told"] = f"drawn, though they also cut something here: {', '.join(both[:4])}{'...' if len(both) > 4 else ''}; name the parts in objects= to leave them out"
+                told.append(f"drawn, though they also cut something here: {few(both)}; name the parts in objects= to leave them out")
+            if cut:
+                told.append(f"left out as cutters: {few(cut)}; name them in objects= to draw them")
+            if told:
+                req["_told"] = "; ".join(told)
             if doubt & hidden - parts:
                 parts |= _seen_through(obs + also, doubt)
             obs = [o for o in obs if o.name not in hidden or o.name not in parts]
     if not obs and not also:
         raise ValueError("no mesh objects in target")
     return obs, also
+
+
+def _bare(o):
+    """A curve that draws nothing: the path of a rope, of a camera."""
+    c = o.data
+    return o.type == "CURVE" and not o.modifiers and not c.bevel_depth and not c.extrude and c.bevel_object is None \
+        and (c.dimensions == "3D" or c.fill_mode == "NONE") and not (c.bevel_mode == "OBJECT" and c.bevel_object)
+
+
+def _open_kits(users):
+    """What renders draw of the collections these objects instance is drawn in the viewport too, which measures and makes the wires;
+    and flags set on everything of a hidden model, its kit included, do not empty it. -> [(object or collection, flag, value)]"""
+    saved, seen, todo = [], set(), [(o, o.hide_render) for o in users]
+
+    def put(x, k):
+        if getattr(x, k):
+            saved.append((x, k, True))
+            setattr(x, k, False)
+    while todo:
+        o, off = todo.pop()
+        kits = [o.instance_collection] if o.instance_type == "COLLECTION" else []
+        kits += [v for m in o.modifiers if m.type == "NODES" for v in _uses(m) if isinstance(v, bpy.types.Collection)]
+        kits += [ps.settings.instance_collection for ps in o.particle_systems]
+        for kit in kits:
+            if kit is None or kit in seen:
+                continue
+            seen.add(kit)
+            parts = list(kit.all_objects)
+            solid = [p for p in parts if p.type in MESH_TYPES or p.instance_type != "NONE"]
+            cuts = {v for p in parts for m in p.modifiers if m.type == "BOOLEAN" and m.operation != "UNION" for v in _uses(m)}
+            whole = off and all(p.hide_render for p in solid)
+            for c in kit.children_recursive:
+                if not c.hide_render:
+                    put(c, "hide_viewport")
+            for p in parts:
+                if whole and p not in cuts:
+                    put(p, "hide_render")
+                if not p.hide_render:
+                    put(p, "hide_viewport")
+                todo.append((p, whole))
+    return saved
 
 
 def _uses(x):
@@ -648,8 +696,9 @@ def _uses(x):
 
 def _sources(obs):
     """-> (names of the objects drawn only through these ones: what they instance or scatter, their cutters and helpers;
-    names their Geometry Nodes read, which are as hidden as they are: sources or models; cutters of which the same is true)"""
-    out, doubt, both, seen = {}, set(), set(), set()  # out: how hidden the model that draws it is
+    names their Geometry Nodes read, which are as hidden as they are: sources or models; cutters of which the same is true;
+    cutters as hidden as what they cut, taken for cutters because they have no material and it has)"""
+    out, doubt, both, cut, seen = {}, set(), set(), set(), set()  # out: how hidden the model that draws it is
 
     def rank(o):  # how hidden: with its collection, by itself, from renders too
         if o.visible_get():
@@ -659,7 +708,7 @@ def _sources(obs):
             off = off or o.hide_get()
         return 1 + bool(off) + bool(o.hide_render or all(c.hide_viewport or c.hide_render for c in o.users_collection))
 
-    def use(v, level, how=""):
+    def use(v, level, how="", plain=False):
         if isinstance(v, bpy.types.Object):
             if out.get(v.name, 9) <= level:
                 return
@@ -668,15 +717,16 @@ def _sources(obs):
                     doubt.add(v.name)
                 if how != "CUT":
                     return
-                if any(m.material for m in v.material_slots):  # ...a cutter has no look
+                if plain or any(m.material for m in v.material_slots):  # ...a cutter has no look
                     both.add(v.name)
                     return
+                cut.add(v.name)
             out[v.name] = level
             todo.append((v, level))
         elif isinstance(v, bpy.types.Collection) and (v, level, how) not in seen:
             seen.add((v, level, how))
             for o in v.all_objects:
-                use(o, level, how)
+                use(o, level, how, plain)
     todo = [(o, rank(o)) for o in obs]
     while todo:
         o, level = todo.pop()
@@ -685,20 +735,29 @@ def _sources(obs):
         for m in o.modifiers:
             if m.type != "ARMATURE":
                 for v in _uses(m):
-                    use(v, level, "CUT" if m.type == "BOOLEAN" and m.operation != "UNION" else m.type)
+                    use(v, level, "CUT" if m.type == "BOOLEAN" and m.operation != "UNION" else m.type, not any(q.material for q in o.material_slots))
         for ps in o.particle_systems:
             for v in _uses(ps.settings):
                 use(v, level)
         if o.instance_type in ("VERTS", "FACES"):
             for c in o.children:
                 use(c, level)
-    return set(out), doubt, both
+    for o in obs:  # what cuts a cutter is one too
+        for m in o.modifiers if o.name in cut else ():
+            more = {v.name for v in _uses(m) if isinstance(v, bpy.types.Object)} & both if m.type == "BOOLEAN" else set()
+            cut, both = cut | more, both - more
+            out.update((n, 0) for n in more)
+    return set(out), doubt, both, cut
 
 
 def _seen_through(obs, names):
     """Which of these names the objects draw as instances (a scatter's tuft, but not the ground it stands on)."""
     sc = bpy.data.scenes.new("hub_look")
+    off = [(o, "hide_viewport", True) for o in obs if o.hide_viewport]
     try:
+        for o, k, _ in off:
+            setattr(o, k, False)
+        off += _open_kits(obs)
         for o in obs:
             sc.collection.objects.link(o)
         vl = sc.view_layers[0]
@@ -709,6 +768,8 @@ def _seen_through(obs, names):
         return {n for n in names if n in objs or n in bpy.data.objects and getattr(bpy.data.objects[n].data, "name", None) in datas}
     finally:
         bpy.data.scenes.remove(sc)
+        for o, k, v in reversed(off):
+            setattr(o, k, v)
 
 
 def _bbox(obs):
@@ -733,7 +794,7 @@ def _scene_bounds(obs):
             ob = inst.object
             if not inst.show_self or ob.type not in MESH_TYPES | DRAWN_TYPES or ob.display_type in ("WIRE", "BOUNDS"):
                 continue
-            if not inst.is_instance and not ob.original.visible_get():
+            if not inst.is_instance and (not ob.original.visible_get() or _bare(ob.original)):
                 continue  # evaluated because something instances it, but not drawn here
             if inst.is_instance and ob.original.hide_render and inst.parent and inst.parent.instance_type == "COLLECTION":
                 continue
@@ -1198,11 +1259,16 @@ def _photo_prepare(req):
         raise ValueError("shading must be solid, material, rendered or wireframe")
     bpy.context.view_layer.update()
     shown = [o for o in bpy.context.scene.objects if o.visible_get() and o.display_type not in ("WIRE", "BOUNDS")]
-    obs = [o for o in shown if o.type in MESH_TYPES]
+    obs = [o for o in shown if o.type in MESH_TYPES and not _bare(o)]
     also = [o for o in shown if o.type in DRAWN_TYPES or o.type == "EMPTY" and o.instance_type != "NONE"]
     if not obs and not also:
         raise ValueError("nothing visible in the scene yet")
-    lo, hi = _scene_bounds(obs)
+    off = _open_kits(obs + also)
+    try:
+        lo, hi = _scene_bounds(obs)
+    finally:
+        for o, k, v in reversed(off):
+            setattr(o, k, v)
     if VIEW.get("center") and any(n in bpy.data.objects for n in VIEW.get("names", ())):
         center, radius = list(VIEW["center"]), VIEW["radius"]
     else:
@@ -2586,6 +2652,8 @@ def _motion_view(track, tips, center, dist, angle):
 def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir, saved, play):
     """Renders the n views in the context's scene, which exists only for this. -> files, sheet, warning"""
     sc, vl = bpy.context.scene, bpy.context.view_layer
+    spread = {c for o in obs + also if o.instance_type in ("VERTS", "FACES") for c in o.children_recursive}
+    obs = [o for o in obs if o not in spread]  # drawn on the carrier only, not where they are modelled
     isolate = req.get("isolate", True)
     r = sc.render
     shd = sc.display.shading
@@ -2689,7 +2757,7 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
                 shd.xray_alpha = 0.35
             if shading == "wireframe":  # Workbench ignores display_type WIRE: wire copies of the evaluated meshes
                 inst, warn = _wire_instances({o.name for o in obs + also})
-                for o in obs + [o for o in also if o.type == "EMPTY"]:
+                for o in obs + [*spread] + [o for o in also if o.type == "EMPTY"]:
                     if not o.hide_render:
                         saved.append((o, "hide_render", False))
                         o.hide_render = True
@@ -2851,7 +2919,8 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             cam = [home.camera] if scene_cam and home.camera and home.camera not in drawn else []
             blind = [o for o in drawn if o.name in hit and (o.name not in layer.objects or not o.visible_get() and (hit[o.name] or _emits(o)))]
             lost = [o.name for o in blind]
-            new = _frozen([o for o in drawn + cam if o.name in hit and o not in blind], hit, still, tag)
+            keep = [o for o in blind if o.name not in layer.objects or not _emits(o)]  # an emitter is never linked elsewhere: it would start again
+            new = _frozen([o for o in drawn + cam if o.name in hit and o not in keep], hit, still, tag)
             instead = lambda some: [c for o in some for c in new.get(o.name, [o])]
             if scene_cam and home.camera and new.get(home.camera.name):
                 sc.camera = new[home.camera.name][0]
@@ -2871,7 +2940,10 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             sc.collection.children.unlink(c)
         for o in list(sc.collection.objects):
             sc.collection.objects.unlink(o)
+        vl.update()  # it forgets the closed eyes that came with the copy
         shown = {o.name for o in obs + also}
+        shown |= {c.name for o in obs + also if o.instance_type in ("VERTS", "FACES") and (o.hide_render or o.hide_viewport) for c in o.children_recursive}
+        saved += _open_kits(drawn)
         for o in drawn:  # hidden targets are shown; what is only the source of an instance is not here at all
             sc.collection.objects.link(o)
             for k in ("hide_render", "hide_viewport"):

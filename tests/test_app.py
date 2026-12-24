@@ -745,7 +745,8 @@ def part_server(hub, H):
                         ("salvo em C:/Users/Someone/Secret Project/", "salvo em Secret Project/"), ("C:/kits/v1.2 final/robo.blend", "robo.blend"),
                         ("salvo em C:/proj/robo.blend. Tampa/base ok", "salvo em robo.blend. Tampa/base ok"), ("kit em C:/kits/novo (torre/muro)", "kit em novo (torre/muro)"), ("C:/a/b/ e depois c/d", "b/ e depois c/d"),
                         ("C:/Program Files (x86)/Tool/x.png", "x.png"),
-                        ("kit em C:/kits (torre/muro)", "kit em kits (torre/muro)"), ("abrindo C:/Projeto Secreto (novo)/robo.blend", "abrindo robo.blend"), ("abrindo C:/Users/Fulano/Modelos (novo)/robo.blend", "abrindo robo.blend")):
+                        ("kit em C:/kits (torre/muro)", "kit em kits (torre/muro)"), ("abrindo C:/Projeto Secreto (novo)/robo.blend", "abrindo robo.blend"), ("abrindo C:/Users/Fulano/Modelos (novo)/robo.blend", "abrindo robo.blend"), ("salvo em C:/kits/robo (v2) e testei perna/pe", "salvo em robo (v2) e testei perna/pe"),
+                        ("textura C:/kits/robo (novo), falta braco/mao", "textura robo (novo), falta braco/mao"), ("unidade D:/ cheia", "unidade D:/ cheia")):
             check(f"a path in a note: {want}", server._no_folders(x) == want, server._no_folders(x))
         for x in plain + ["salvando em C:/Users/Someone/Secret Project/robo.blend"]:
             H.call("s2", "exec", token=t, agent="Ana", code="bpy.ops.mesh.primitive_cube_add()", note=x)
@@ -1704,6 +1705,42 @@ a, b = px(args["f"][0]), px(args["f"][1]); result = [float((abs(a - b) > .1).mea
     run(H, "p1", t, "bpy.data.collections['Kit'].objects.unlink(bpy.data.objects['cut'])")
     f.append(H._call("p1", "screenshot", token=t, size=320, shading="wireframe")["result"]["path"])
     check("the wires of a kit leave out its hidden cutter", same(*f), f)
+    # a model looks the same however it is hidden, its kit included
+    level = "k = group('Kit', True); w = cube('post', .3, (0, 0, .5), (1, .6, 0), k); w.scale.z = 4; a = group('M', True); cube('base', .5, (0, 0, 0), (0, 0, 1), a); [put(k, x, a) for x in (-3, -1, 1, 3)]; hide('Kit'); "
+    spread = "a = group('M', True); g = plane(a); s = cube('tuft', .3, (0, 0, -4), (0, 1, 0), a); s.hide_set(True); q = cube('scatter', .1, (0, 0, 0), (1, 0, 0), a); nodes(q, s); q.modifiers[0].node_group; "
+    rope = "a = group('M', True); s = cube('link', .2, (-1, 0, 0), (1, 0, 0), a); m = s.modifiers.new('a', 'ARRAY'); m.count = 12; bpy.ops.curve.primitive_bezier_curve_add(radius=6); c = bpy.context.object; c.name = 'path'; [x.objects.unlink(c) for x in c.users_collection]; a.objects.link(c); m = s.modifiers.new('c', 'CURVE'); m.object = c; c.hide_set(True); "
+    palm = "a = group('M', True); g = plane(a); g.instance_type = 'VERTS'; c = cube('trunk', .2, (0, 0, .4), (.5, .3, .1), a); c.parent = g; q = cube('leaf', .4, (0, 0, .5), (0, 1, 0), a); q.parent = c; "
+    ways = {"closed eyes": "[o.hide_set(True) for o in a.all_objects]", "hide_viewport": "[setattr(o, 'hide_viewport', True) for o in every]", "both flags": "[setattr(o, k, True) for o in every for k in ('hide_viewport', 'hide_render')]", "excluded": "hide('M')"}
+    for name, code in (("a fence of a kit", level), ("a scatter with its source in it", spread), ("a rope along a hidden path", rope), ("palms on a carrier", palm)):
+        for sh in ("solid", "wireframe"):
+            kw = dict(token=t, agent="A", collection="M", views=1, size=160, shading=sh, sheet=False, force=True)
+            new(KIT_TOOLS + code)
+            f = [H._call("p1", "turntable", **kw)["result"]["frames"][0]]
+            for how in ways.values():
+                new(KIT_TOOLS + code + "\nevery = list(a.all_objects) + (list(bpy.data.collections['Kit'].all_objects) if 'Kit' in bpy.data.collections else [])\n" + how)
+                was = run(H, "p1", t, state)
+                f.append(H._call("p1", "turntable", **kw)["result"]["frames"][0])
+                check(f"{name}, {how[:30]}: the scene keeps its state", run(H, "p1", t, state) == was) if run(H, "p1", t, state) != was else None
+            check(f"however it is hidden: {name}, {sh}", all(same(f[0], x) for x in f[1:]), [n for n, x in zip(ways, f[1:]) if not same(f[0], x)])
+    new(KIT_TOOLS + level + "bpy.data.objects['post'].hide_viewport = True")
+    f = [H._call("p1", "screenshot", token=t, size=320, shading=sh)["result"]["path"] for sh in ("solid", "wireframe")]
+    run(H, "p1", t, "bpy.data.objects['post'].hide_viewport = False")
+    f += [H._call("p1", "screenshot", token=t, size=320, shading=sh)["result"]["path"] for sh in ("solid", "wireframe")]
+    check("a kit part hidden in the viewport is measured, as it is rendered", same(f[0], f[2]) and same(f[1], f[3]), f)
+    new(KIT_TOOLS + "a = group('Old', True); cube('v1', 3, (0, 0, 0), (1, 0, 0), a); cube('v2', 1, (0, 0, 0), (0, 0, 1)); hide('Old')")
+    f = [H._call("p1", "turntable", token=t, agent="A", views=1, size=128, sheet=False, force=True, **kw)["result"]["frames"][0] for kw in ({}, dict(isolate=False), dict(objects=["v2"]))]
+    check("without a target only what is seen is drawn", same(f[0], f[2]) and same(f[1], f[2]), f)
+    new(KIT_TOOLS + "a = group('M', True); w = cube('wall', 2, (0, 0, 1), (1, 1, 1), a); p = cube('pipe', .6, (0, 0, 1), (1, 1, 1), a); p.scale.y = 5; m = w.modifiers.new('b', 'BOOLEAN'); m.object = p; [o.data.materials.clear() for o in (w, p)]")
+    f = [H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, force=True)["result"]]
+    run(H, "p1", t, KIT_TOOLS + "hide('M')")
+    f.append(H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, force=True)["result"])
+    check("a pipe through a wall without materials stays, and is named", same(f[0]["frames"][0], f[1]["frames"][0]) and "pipe" in f[1].get("warning", ""), f)
+    new(KIT_TOOLS + clean + KITS["particles in the air"])
+    was = run(H, "p1", t, sim)
+    run(H, "p1", t, "bpy.data.objects['ground'].hide_set(True)")
+    H._call("p1", "turntable", token=t, agent="A", objects=["ground"], views=1, size=64, force=True)
+    run(H, "p1", t, "bpy.data.objects['ground'].hide_set(False)")
+    check("an emitter with a closed eye keeps its particles", run(H, "p1", t, sim) == was, was[:12])
     # a timeline plays what reads the scene, and what appears on the way
     ball = KIT_TOOLS + "plane(); a = cube('a', .5, (0, 0, .5), (1, 0, 0)); sc = bpy.context.scene; bpy.app.handlers.frame_change_post.clear()\ndef drive(path):\n    f = a.driver_add('location', 0); f.driver.type = 'SUM'; v = f.driver.variables.new(); v.targets[0].id_type = 'SCENE'; v.targets[0].id = sc; v.targets[0].data_path = path; (f.modifiers[0] if len(f.modifiers) else f.modifiers.new('GENERATOR')).coefficients = (-1.2, .1)\n"
     on = "def h(s, dg=None): %s\nbpy.app.handlers.frame_change_post.append(h)"
