@@ -35,6 +35,7 @@ h1,h2,.num{font-family:var(--num);font-weight:600;font-stretch:90%}
 @media (prefers-reduced-motion:reduce){.busy::before{animation:none}}
 .forget{position:absolute;right:8px;top:8px;opacity:0;background:#131416d9;font-size:12px;padding:3px 8px}
 .card:hover .forget,.forget:focus-visible{opacity:1}
+.partial{position:absolute;left:10px;bottom:10px;background:#131416d9;border-radius:3px;padding:3px 9px;font-size:13px;color:var(--accent)}
 .info{padding:12px 14px 13px;display:grid;gap:3px;min-width:0}
 .info b{font:600 17px/1.25 var(--num);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .info p{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -59,6 +60,7 @@ h1,h2,.num{font-family:var(--num);font-weight:600;font-stretch:90%}
 #hint{position:absolute;inset:0;display:grid;place-items:center;color:var(--dim);pointer-events:none;font-size:16px}
 #note{flex:0 1 auto;max-width:55%;margin-left:auto;text-align:right;overflow-wrap:anywhere}
 #note b{color:var(--accent);font-weight:500}
+.mid #foot,.mid #hint{color:#dcdddf}
 .light #foot,.light #note b,.light #hint{color:#1b1c1e}
 #focus{position:absolute;left:50%;bottom:76px;transform:translateX(-50%);background:var(--panel);border:1px solid var(--accent);border-radius:4px;padding:7px 8px 7px 14px;display:flex;gap:12px;align-items:center;max-width:70%}
 #side{border-left:1px solid var(--line);background:var(--panel);display:flex;flex-direction:column;min-height:0;overflow-y:auto}
@@ -92,4 +94,5 @@ h1,h2,.num{font-family:var(--num);font-weight:600;font-stretch:90%}
 #big::backdrop{background:#000c}
 #big img{max-width:94vw;max-height:94vh;display:block;cursor:zoom-out}
 ::-webkit-scrollbar{width:10px;height:10px}::-webkit-scrollbar-thumb{background:#3a3e43;border:3px solid var(--panel);border-radius:6px}
+@media (max-height:760px){#photo img{max-height:90px}}
 @media (max-width:860px){#model{grid-template-columns:1fr;grid-template-rows:62% 38%}#side{border-left:0;border-top:1px solid var(--line);overflow:auto}#side ul,#side ol{overflow:visible}#keys{display:none}#totals{display:none}}

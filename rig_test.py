@@ -969,7 +969,9 @@ class Judge:
             for j in range(i + 1, len(P)):
                 near = self.allow[i, j] and self.m.joint(P[i], P[j], self.m.rest_m)
                 if near:
-                    g = self._gap(P[i], P[j], co, near[0])
+                    r = 2 * min(P[i].size[1], P[j].size[1])
+                    meet = [v for k, v in self.fits.items() if k[:2] == (i, j)]  # they cut each other there: no gap to measure
+                    g = 0.0 if any(np.linalg.norm(np.clip(near[0], lo, hi) - near[0]) < r for _, lo, hi in meet) else self._gap(P[i], P[j], co, near[0])
                     if g is not None and g <= max(2 * self.tol, 0.05 * min(P[i].size[0], P[j].size[0])):
                         self.touch.add((i, j))
                         if P[i].rigid and P[j].rigid:
@@ -1267,8 +1269,8 @@ class Judge:
                             if rel is not None:
                                 old[0].append(rel)
                                 old[1].append(ang)
-                        bad, todo, had = 0, [(a, True) for a in ang], set(ang)
-                        thin = min(P[x].thick.min(), P[y].thick.min()) < 0.04 * R
+                        bad, todo, had, peaks = 0, [(a, True) for a in ang], set(ang), set(ang[:8])
+                        thin = P[x].thick.min() + P[y].thick.min() < 0.05 * R  # together, not wide enough to be sure at whole degrees
                         self.exact = thin
                         for deg, more in todo:  # worst first: three crossings say it all
                             if bad == 3:
@@ -1282,7 +1284,7 @@ class Judge:
                                 side = {(deg + k) % 360 for k in (-5, -2, 2, 5)} - had - {0}
                                 had |= side
                                 todo += [(a, False) for a in sorted(side)]
-                            if thin and more and not any(r[0] == "cross" for r in res):  # narrower than a degree: look between
+                            if thin and deg in peaks and not any(r[0] == "cross" for r in res):  # narrower than a degree: look between
                                 top = (touch, deg, res)
                                 for by in (0.33, 0.66), (0.16, 0.08):
                                     at = top[1]
@@ -1340,8 +1342,9 @@ class Judge:
         h = r / 24
         best, z = np.inf, np.array([0, 0, 1.0])
         enough = 0.0 if rest is None else rest + max(2 * self.tol, 0.6 * h)
-        for x, y, vx, vy in ((a, b, va, vb), (b, a, vb, va)):
-            pts = _cloud(vx[x.lt], h, at, z, r, -r, r, 200_000)
+        near = lambda v: v[np.linalg.norm(v - at, axis=1) <= r]
+        for quick, x, y, vx, vy in ((q,) + s for q in (True, False) for s in ((a, b, va, vb), (b, a, vb, va))):  # corners first: they mostly say it all
+            pts = near(vx) if quick else _cloud(vx[x.lt], h, at, z, r, -r, r, 200_000)
             if pts is None or not len(pts):
                 continue
             pts = pts[np.linalg.norm(pts - at, axis=1) <= r]
@@ -1351,7 +1354,7 @@ class Judge:
                 hit = tree.find_nearest(q)
                 if hit[0] is not None and hit[3] < best:
                     best = hit[3]
-                    if best <= max(enough, 1e-9):
+                    if best <= max(enough, 1e-9 if rest is not None else 0.5 * self.tol):
                         return None if rest is not None else best
         return float(best) if np.isfinite(best) else None
 

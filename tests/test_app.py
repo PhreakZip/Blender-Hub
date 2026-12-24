@@ -735,6 +735,39 @@ def part_server(hub, H):
         a, b = http_(port, "GET", f"/api/manifest/{jid}", tok), http_(port, "GET", "/api/blob/" + ids[0], tok)
         check("finished jobs survive an app restart", a[0] == 200 and b[0] == 200, (a[0], b[0]))
         check("and can be removed", http_(port, "POST", "/api/forget", tok, {"job": jid})[0] == 200 and http_(port, "GET", f"/api/manifest/{jid}", tok)[0] == 404)
+        # a job known only by its label; notes with and without folders; removed for good
+        H.start_worker("s2")
+        t = H.call("s2", "lease", label="Castle walls v2", mode="exclusive")["result"]["token"]
+        plain = ["girar no eixo x: braco/antebraco separados", "fixing part A: lid/hinge", "rotate about x: left/right arms", "lado B: tampa/base ajustada", "feito // ver a/b", "1/2 of http://a.b/c/d"]
+        for x in plain + ["salvando em C:/Users/Someone/Secret Project/robo.blend"]:
+            H.call("s2", "exec", token=t, agent="Ana", code="bpy.ops.mesh.primitive_cube_add()", note=x)
+        seen = {}
+
+        def one(want):
+            def f(js):
+                seen["j"] = js[0] if js else None
+                return want(js)
+            return bench(f)
+        one(lambda js: js and len(js[0]["history"]) >= 7)
+        notes = [e.get("note") for e in seen["j"]["history"]]
+        check("notes keep their slashes, paths lose their folders", notes[-7:-1] == plain and notes[-1] == "salvando em robo.blend" == seen["j"]["agents"][0]["step"], notes)
+        H.call("s2", "release", token=t)
+        ok = one(lambda js: js and not js[0]["labels"])
+        check("a delivered job keeps the name it was given", ok and seen["j"]["label"] == "Castle walls v2", seen["j"])
+        ok = http_(port, "POST", "/api/forget", tok, {"job": seen["j"]["id"]})[0] == 200
+        H.stop_worker("s2")
+        back = []
+        for _ in range(16):
+            back += json.loads(http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1])["jobs"]
+            time.sleep(0.5)
+        p.kill()
+        p.wait()
+        p = subprocess.Popen([sys.executable, os.path.join(ROOT, "app", "server.py"), "--serve", "--state", STATE], stdout=subprocess.PIPE, text=True)
+        p.stdout.readline()
+        for _ in range(4):
+            back += json.loads(http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1])["jobs"]
+            time.sleep(0.5)
+        check("a removed card stays away when its Blender closes and the app restarts", ok and not back, back[:1])
     finally:
         with contextlib.suppress(Exception):
             p.kill()

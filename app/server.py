@@ -123,11 +123,11 @@ def _blob_path(bid):
     return os.path.join(CACHE, "blobs", bid[2:4], bid)
 
 
-FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:|(?<![:/\w])//|\\\\)[\\/]*(?:[^'"<>|*?:\r\n\\/]+[\\/]+)+""")
+FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:[^'"<>|*?:\r\n\\/]+[\\/]+)+""")
 
 
 def _no_folders(text):
-    """Error messages quote files: only the file name goes to the page."""
+    """Error messages and notes may quote files: only the last name of a path goes to the page."""
     return FOLDER_RE.sub("", text) if isinstance(text, str) else text
 
 
@@ -136,14 +136,15 @@ def _public(name, st):
     info = st.get("agents_info") or {}
     last = st.get("agent_last") or {}
     names = sorted(set(st.get("agents") or []) | set(info), key=lambda a: -(last.get(a) or 0))
-    agents = [{"name": a, "task": (info.get(a) or {}).get("task"), "step": (info.get(a) or {}).get("step"),
+    agents = [{"name": a, "task": _no_folders((info.get(a) or {}).get("task")), "step": _no_folders((info.get(a) or {}).get("step")),
                "step_at": (info.get(a) or {}).get("step_at"), "live": a in (st.get("agents") or []),
                "stats": (info.get(a) or {}).get("stats")} for a in names[:12]]
-    parts = [{"label": p["label"], "mode": p["mode"]} for p in st.get("participants") or []]
+    parts = [{"label": _no_folders(p["label"]), "mode": p["mode"]} for p in st.get("participants") or []
+             if p["label"] != "stop"]  # the hub itself, closing a delivered Blender
     file = os.path.basename(st["file"]) if st.get("file") else None
     return {"worker": name, "gui": bool(st.get("gui")), "file": file, "labels": parts, "agents": agents,
             "busy": st.get("busy"), "busy_since": round(st["busy_since"], 1) if st.get("busy_since") else None,
-            "overdue": (st.get("busy_overdue_s") or -1) > 60, "progress": st.get("progress"),
+            "overdue": (st.get("busy_overdue_s") or -1) > 60, "progress": _no_folders(st.get("progress")),
             "rendering": st.get("rendering") or 0, "objects": st.get("objects"),
             "ram": int(round((st.get("rss_mb") or 0) / 20.0) * 20), "ended": st.get("ended"),
             "last_at": round(max([*last.values(), 0]) or st.get("last_activity") or 0, 1),
@@ -189,9 +190,16 @@ class Bench:
             jid = os.path.basename(p)[:-5].replace("~", "@")
             if not d or not d.get("pub") or not JOB_RE.fullmatch(jid):
                 continue
+            if jid in self.hidden:  # removed from the bench
+                self._drop_file(jid)
+                continue
             self.jobs[jid] = {"pub": d["pub"], "manifest": d.get("manifest"), "mseq": 1 if d.get("manifest") else 0,
-                              "state": "closed", "sheet": d.get("sheet"), "end": d.get("end"), "born": d.get("born")}
+                              "state": "closed", "sheet": d.get("sheet"), "end": d.get("end"), "born": d.get("born"), "label": d.get("label")}
         self._prune()
+
+    def _drop_file(self, jid):
+        with contextlib.suppress(OSError):
+            os.remove(self._job_file(jid))
 
     def _prune(self):
         """Disk: versions no model on the bench shows any more go when they are old or the cache is over its size."""
@@ -229,9 +237,11 @@ class Bench:
 
     def _save(self, jid):
         j = self.jobs[jid]
+        if jid in self.hidden:
+            return
         with contextlib.suppress(OSError):
             _store(self._job_file(jid), {"pub": j["pub"], "manifest": j["manifest"], "sheet": j.get("sheet"),
-                                         "end": j.get("end"), "born": j.get("born")})
+                                         "end": j.get("end"), "born": j.get("born"), "label": j.get("label")})
 
     def bump(self):
         with self.cv:
@@ -272,6 +282,7 @@ class Bench:
             if state == "on":
                 j["misses"] = 0
                 j["pub_full"] = pub
+                j["label"] = next((p["label"] for p in pub["labels"] if p["label"]), None) or j.get("label")
                 pic = st.get("picture")
                 if pic and str(pic.get("file", "")).lower().endswith(".png") and pic != j["sheet"]:
                     j["sheet"], changed = {"at": pic["at"], "file": pic["file"]}, True
@@ -296,8 +307,9 @@ class Bench:
                 link = self.links.pop(jid, None)
                 if link:
                     link.close()
-                if self._is_hidden(jid, j):
+                if jid in self.hidden:
                     self.jobs.pop(jid)
+                    self._drop_file(jid)
                     self.hide(jid, None)
                 else:
                     self._save(jid)
@@ -384,7 +396,8 @@ class Bench:
 
     def _is_hidden(self, jid, j):
         p = j["pub"] or {}
-        return jid in self.hidden and not p.get("labels") and not p.get("busy") and (p.get("last_at") or 0) <= self.hidden[jid]
+        return jid in self.hidden and not p.get("labels") and p.get("busy") in (None, "lease", "release", "quit") \
+            and not (p.get("agents") and (p.get("last_at") or 0) > self.hidden[jid])
 
     def hide(self, jid, last_at):
         if last_at is None:
@@ -400,7 +413,7 @@ class Bench:
             if not j["pub"] or self._is_hidden(jid, j):
                 continue
             out.append(dict(j["pub"], id=jid, state=j["state"], mseq=j["mseq"], born=j.get("born"), end=j.get("end"),
-                            sheet=(j["sheet"] or {}).get("at")))
+                            label=j.get("label"), sheet=(j["sheet"] or {}).get("at")))
         out.sort(key=lambda j: j["born"] or 0)
         return out
 
@@ -554,10 +567,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(409, {"error": "still working"})
             if j["state"] == "closed":
                 b.jobs.pop(jid)
-                with contextlib.suppress(OSError):
-                    os.remove(b._job_file(jid))
+                b._drop_file(jid)
             else:  # delivered, but its Blender is still open: comes back if somebody works there again
                 b.hide(jid, j["pub"]["last_at"])
+                b._drop_file(jid)
             b.bump()
             return self._send(200, {})
         if self.path == "/api/bye":

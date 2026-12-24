@@ -3550,6 +3550,7 @@ def _publish(mid=False):
         P["skipped"] = 0
         manifest, blobs, stale = out  # stale: a painted image was read a moment ago, look again soon
         manifest["view"] = dict(VIEW)
+        manifest["posing"] = str(LIVE.get("progress") or "").startswith("testing motion")
         if not fresh and not blobs and P["error"] is None \
                 and {**manifest, "at": 0} == {**P["manifest"], "at": 0}:
             P["pending"] = stale  # the command only looked: nothing new to show
