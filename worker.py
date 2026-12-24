@@ -594,21 +594,74 @@ def _world_bmesh(ob, depsgraph):
 
 
 def _targets(req):
-    names = req.get("objects")
-    coll_name = req.get("collection")
+    """-> (meshes asked for, what else is drawn with them: objects that instance something, hair, volumes)"""
+    names, coll_name = req.get("objects"), req.get("collection")
     if names:
-        obs = [bpy.data.objects[n] for n in names if n in bpy.data.objects]
+        every = [bpy.data.objects[n] for n in names if n in bpy.data.objects]
     elif coll_name:
         coll = bpy.data.collections.get(coll_name)
         if coll is None:
             raise ValueError(f"collection does not exist: {coll_name}")
-        obs = list(coll.all_objects)
+        every = list(coll.all_objects)
     else:
-        obs = [o for o in bpy.context.scene.objects if o.type == "MESH"]
-    obs = [o for o in obs if o.type in MESH_TYPES]
-    if not obs:
+        every = [o for o in bpy.context.scene.objects if o.type not in MESH_TYPES or o.type == "MESH"]
+    also = [o for o in every if o.type in DRAWN_TYPES or o.type == "EMPTY" and o.instance_type != "NONE"]
+    obs = [o for o in every if o.type in MESH_TYPES]
+    if not names:  # not asked for by name: no cutters, and hidden parts of a kit only where they are used
+        obs = [o for o in obs if o.display_type not in ("WIRE", "BOUNDS")] or obs
+        hidden = {o.name for o in obs if not o.visible_get()}
+        if hidden:
+            parts = _sources(obs + also)
+            obs = [o for o in obs if o.name not in hidden or o.name not in parts]
+    if not obs and not also:
         raise ValueError("no mesh objects in target")
-    return obs
+    return obs, also
+
+
+def _sources(obs):
+    """Names of the objects these ones are made from: what they instance or scatter, cutters, guides."""
+    out, seen, todo = set(), set(), []
+
+    def use(v):
+        if isinstance(v, bpy.types.Object):
+            if v.name not in out:
+                out.add(v.name)
+                todo.append(v)
+        elif isinstance(v, bpy.types.Collection) and v not in seen:
+            seen.add(v)
+            for o in v.all_objects:
+                use(o)
+
+    def pointers(x):
+        for p in x.bl_rna.properties:
+            if p.type == "POINTER" and p.identifier not in ("rna_type", "id_data"):
+                with contextlib.suppress(Exception):
+                    use(getattr(x, p.identifier))
+    todo += obs
+    while todo:
+        o = todo.pop()
+        if o.instance_type == "COLLECTION":
+            use(o.instance_collection)
+        for m in o.modifiers:
+            if m.type != "ARMATURE":
+                pointers(m)
+            if m.type == "NODES":
+                with contextlib.suppress(Exception):  # the values of its inputs: 5.x, then 4.x
+                    if hasattr(m, "properties"):
+                        for k in m.properties.inputs.bl_rna.properties.keys():
+                            use(getattr(getattr(m.properties.inputs, k), "value", None))
+                    else:
+                        for k in m.keys():
+                            use(m[k])
+                for n in _all_nodes(m.node_group, set()) if m.node_group else ():
+                    for i in n.inputs:
+                        use(getattr(i, "default_value", None))
+        for ps in o.particle_systems:
+            pointers(ps.settings)
+        if o.instance_type in ("VERTS", "FACES"):
+            for c in o.children:
+                use(c)
+    return out
 
 
 def _bbox(obs):
@@ -650,43 +703,17 @@ def _instances(names):
             yield inst
 
 
-def _instanced(names):
-    """-> (objects that the named ones instance, those that must stay renderable for it: reached through a collection)
-    An object instanced directly is still drawn by its instances when it is hidden from the render itself."""
-    out, kept = set(), set()
-    with contextlib.suppress(Exception):
-        for inst in _instances(names):
-            n = inst.object.original.name
-            out.add(n)
-            if inst.parent.original.instance_type in ("VERTS", "FACES"):
-                kept.add(n)
-        out -= names
-        kept -= names
-        if out:
-            used = [c for c, by in bpy.data.user_map(key_types={"COLLECTION"}, value_types={"OBJECT", "NODETREE", "PARTICLE"}).items() if by]
-            inside, todo = [], list(used)
-            grew = True
-            while grew:  # a collection that instances another one counts too
-                grew = False
-                for c in list(todo):
-                    if any(o.name in out or o.instance_collection in inside for o in c.all_objects):
-                        inside.append(c)
-                        todo.remove(c)
-                        grew = True
-            kept |= {o.name for c in inside for o in c.all_objects} - names
-    return out, kept
-
-
 def _bounds(obs):
-    """_bbox plus everything the objects instance."""
-    lo, hi = _bbox(obs)
+    """Box of the evaluated objects plus everything they instance."""
+    dg = bpy.context.evaluated_depsgraph_get()
+    lo, hi = _bbox([o.evaluated_get(dg) for o in obs if o.type != "EMPTY"])
     if np is None:
         return lo, hi
     q = _instance_corners({o.name for o in obs})
     if len(q):
         lo = mathutils.Vector([float(min(a, b)) for a, b in zip(lo, q.min(0))])
         hi = mathutils.Vector([float(max(a, b)) for a, b in zip(hi, q.max(0))])
-    return lo, hi
+    return (lo, hi) if lo.x <= hi.x else (mathutils.Vector((-1, -1, -1)), mathutils.Vector((1, 1, 1)))
 
 
 def _instance_corners(names):
@@ -1010,9 +1037,9 @@ def cmd_view(req):
     """Frames the target (collection/objects) for whoever is watching: the window's viewport or, without a window,
     the view that hub_screenshot uses and that the Blender Hub app offers to go to."""
     if bpy.app.background:
-        obs = _targets(req)
         bpy.context.view_layer.update()
-        lo, hi = _bbox(obs)
+        obs = [o for some in _targets(req) for o in some]
+        lo, hi = _bounds(obs)
         VIEW.update(center=[round(v, 5) for v in (lo + hi) / 2], radius=max((hi - lo).length / 2, 1e-3),
                     names=[o.name for o in obs], seq=VIEW.get("seq", 0) + 1, at=time.time())
         if req.get("shading"):
@@ -1022,7 +1049,7 @@ def cmd_view(req):
     area, region = _view3d(win)
     if area is None:
         raise RuntimeError("window has no 3D viewport")
-    obs = _targets(req)
+    obs = [o for some in _targets(req) for o in some]
     vl = bpy.context.view_layer
     sel = [o for o in vl.objects if o.select_get()]
     active = vl.objects.active
@@ -1123,10 +1150,6 @@ def _photo_prepare(req):
     also = [o for o in shown if o.type in DRAWN_TYPES or o.type == "EMPTY" and o.instance_type != "NONE"]
     if not obs and not also:
         raise ValueError("nothing visible in the scene yet")
-    names = {o.name for o in shown}
-    kept = _instanced(names)[1]
-    hide = [o.name for o in bpy.context.scene.objects if o.name not in names and o.name not in kept and not o.hide_render
-            and (o.type in MESH_TYPES | DRAWN_TYPES | {"LIGHT"} or o.instance_type != "NONE") and not (o.type == "LIGHT" and o.visible_get())]
     lo, hi = _scene_bounds(obs)
     if VIEW.get("center") and any(n in bpy.data.objects for n in VIEW.get("names", ())):
         center, radius = list(VIEW["center"]), VIEW["radius"]
@@ -1137,7 +1160,6 @@ def _photo_prepare(req):
             "timeline": None, "scene_cam": False, "warning": None, "key": None, "fp": None,
             "req": {"_agent": "view", "sheet": False, "isolate": want != "rendered",
                     "color": VIEW.get("color") or "MATERIAL", "tag": f"screen{int(time.time() * 1000)}", "also": [o.name for o in also],
-                    "hide": hide,
                     "fixed_view": {"lo": list(lo), "hi": list(hi), "center": center, "radius": radius, "az": -60.0, "el": 20.0,
                                    "w": size, "h": max(16, round(size * 9 / 16))}}}
 
@@ -1548,7 +1570,8 @@ def _tt_prepare(req):
 
     If nothing the sheet depends on changed since this agent's last identical turntable, it returns
     {"unchanged": true, ...} without rendering (force=true renders anyway)."""
-    obs = _targets(req)
+    bpy.context.view_layer.update()
+    obs, also = _targets(req)
     n = int(req.get("views", 12))
     if n < 1 or n > 48:
         raise ValueError("views must be between 1 and 48")
@@ -1572,11 +1595,11 @@ def _tt_prepare(req):
     elif scene_cam:
         n = 1
     isolate_req = req.get("isolate", True)
-    key = (req["_agent"], tuple(sorted(o.name for o in obs)), n, size, shading, str(req.get("color", "MATERIAL")),
+    key = (req["_agent"], tuple(sorted(o.name for o in obs + also)), n, size, shading, str(req.get("color", "MATERIAL")),
            str(req.get("elev")), bpy.context.scene.frame_current)
     # no reuse without isolation (other objects show) or with a caller-chosen tag/out_dir (the file may be overwritten)
     # never with the scene camera or a timeline: the fingerprint covers the targets at this frame, from the orbit
-    reusable = isolate_req and not req.get("tag") and not req.get("out_dir") and not scene_cam and not timeline
+    reusable = isolate_req and not req.get("tag") and not req.get("out_dir") and not scene_cam and not timeline and not also
     fp = None
     if reusable:
         try:
@@ -1589,8 +1612,8 @@ def _tt_prepare(req):
         return {"cached": dict(cached[1], unchanged=True)}
     return {"what": "turntable", "names": [o.name for o in obs], "n": n, "size": size, "shading": shading,
             "timeline": timeline, "scene_cam": scene_cam, "warning": warning, "key": key, "fp": fp,
-            "req": {k: req[k] for k in ("_agent", "isolate", "color", "elev", "cols", "sheet", "tag", "out_dir")
-                    if req.get(k) is not None}}
+            "req": dict({k: req[k] for k in ("_agent", "isolate", "color", "elev", "cols", "sheet", "tag", "out_dir")
+                         if req.get(k) is not None}, also=[o.name for o in also])}
 
 
 def cmd_turntable(req):
@@ -1634,7 +1657,7 @@ def _local_reason(p):
         return "unbaked simulation"
     if _foreign_handlers():
         return "Python handlers"
-    if len(bpy.data.libraries):  # edits made in memory on linked data are not in any file
+    if any(lib.users_id for lib in bpy.data.libraries):  # edits made in memory on linked data are not in any file
         return "linked library data"
     for f in bpy.data.fonts:
         if f.filepath and not f.filepath.startswith("<") and f.packed_file is None \
@@ -1748,7 +1771,7 @@ def cmd_render_commit(req):
         return _photo_done(p, result)
     if result is None:
         obs = [bpy.data.objects[n] for n in p["names"] if n in bpy.data.objects]
-        if not obs:
+        if not obs and not p["req"].get("also"):
             raise ValueError("the objects of this sheet no longer exist")
         p["fp"] = None  # the scene may have moved on since the sheet was asked for: never call it unchanged later
         result = _turntable_render(p["req"], obs, p["n"], p["size"], p["shading"], p["timeline"], p["scene_cam"])
@@ -2127,7 +2150,7 @@ def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=()):
         else:
             me, color = bpy.data.meshes.new_from_object(o.evaluated_get(dg)), o.color
             rig.append(("mesh", me))
-            me.transform(o.matrix_world)  # world space: the thickness is in metres whatever the object scale
+            me.transform(o.evaluated_get(dg).matrix_world)  # world space: the thickness is in metres whatever the object scale
         wo = bpy.data.objects.new(f"hub_wire_{tag}_{i}", me)
         rig.append(("object", wo))
         wo.color = color
@@ -2291,7 +2314,7 @@ def _points(obs, most=20_000):
         except RuntimeError:
             co = np.empty(0, np.float32)
         co = co.reshape(-1, 3)
-        co = np.c_[co, np.ones(len(co))] @ np.array(o.matrix_world, np.float64).T[:, :3]
+        co = np.c_[co, np.ones(len(co))] @ np.array(ev.matrix_world, np.float64).T[:, :3]
         step = max(1, len(co) // most)
         if step > 1:
             d = co @ far.T
@@ -2338,16 +2361,13 @@ def _motion_view(track, tips, center, dist, angle):
     return best, mathutils.Vector((right * cx + up * cy + v * cz).tolist()), max(far, 1e-3) * 1.08
 
 
-def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_cam=False):
-    out_dir = req.get("out_dir") or os.path.join(ARGS["state"], "renders", ARGS["name"])
-    os.makedirs(out_dir, exist_ok=True)
-    tag = f"{req['_agent']}_{re.sub(r'[^A-Za-z0-9_-]', '', str(req.get('tag') or int(time.time() * 1000)))}"
+def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir, saved):
+    """Renders the n views in the context's scene, which exists only for this. -> files, sheet, warning"""
+    sc, vl = bpy.context.scene, bpy.context.view_layer
     isolate = req.get("isolate", True)
-    sc = bpy.context.scene
     r = sc.render
     shd = sc.display.shading
     vs = sc.view_settings
-    world = sc.world
     lit = shading in LIT
     # scene camera: tiles keep the render aspect (before resolution and pixel aspect are forced below)
     aspect = (r.resolution_y * r.pixel_aspect_y) / max(r.resolution_x * r.pixel_aspect_x, 1e-6)
@@ -2358,97 +2378,35 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
     fixed = req.get("fixed_view")  # hub_screenshot without a window: one camera, its own aspect
     if fixed:
         tile_w, tile_h = fixed["w"], fixed["h"]
-    frame0, subframe0 = sc.frame_current, sc.frame_subframe
-    anim_vals = _animated_values() if timeline else []  # frame_set below re-evaluates fcurves: keep unkeyed edits
     wires = []
-    saved = [(r, k, getattr(r, k)) for k in ("engine", "resolution_x", "resolution_y", "resolution_percentage",
-                                             "filepath", "film_transparent")]
-    # look first: restored in reverse order, so the look is set back AFTER its view transform
-    saved += [(r.image_settings, "file_format", r.image_settings.file_format), (sc, "camera", sc.camera),
-              (vs, "look", vs.look), (vs, "view_transform", vs.view_transform)]
-    # anything that would make the review differ from the model itself: forced off for the turntable, restored after
+    # anything that would make the review differ from the model itself: forced off
     neutral = [(r, "use_compositing", False), (r, "use_sequencer", False), (r, "use_border", False),
                (r, "pixel_aspect_x", 1.0), (r, "pixel_aspect_y", 1.0), (r, "use_multiview", False),
                (r, "use_freestyle", False), (r, "use_motion_blur", False), (r, "use_simplify", False),
                (vs, "exposure", 0.0), (vs, "gamma", 1.0), (vs, "use_curve_mapping", False),
-               (sc, "background_set", None)]
-    vl = bpy.context.view_layer
+               (sc, "background_set", None), (vl, "use", True)]
     if hasattr(vl, "material_override"):
         neutral.append((vl, "material_override", None))
     if hasattr(vl, "samples"):
         neutral.append((vl, "samples", 0))
-    for obj, attr, _v in neutral:
-        if hasattr(obj, attr):
-            saved.append((obj, attr, getattr(obj, attr)))
-    saved += [(shd, k, getattr(shd, k)) for k in ("light", "color_type", "show_cavity", "show_xray", "xray_alpha")]
     cy = getattr(sc, "cycles", None)
-    if shading == "cycles" and cy is not None:
-        saved += [(cy, k, getattr(cy, k)) for k in ("samples", "use_denoising", "use_adaptive_sampling") if hasattr(cy, k)]
-    if world:
-        saved.append((world, "color", tuple(world.color)))
-    saved.append((sc, "world", world))
     ee = getattr(sc, "eevee", None)
-    if ee is not None and hasattr(ee, "taa_render_samples"):
-        saved.append((ee, "taa_render_samples", ee.taa_render_samples))
     frames, sheet, cam, cam_data = [], None, None, None
     rig = []  # temporary lights/world/wire copies, removed in finally
-    bases = []  # (object, hidden by the eye?, selected?, active?) of collections left out of the picture
     warn = None
     try:
         for obj, attr, v in neutral:
             with contextlib.suppress(Exception):
                 setattr(obj, attr, v)
-        also = [o for o in (bpy.data.objects.get(n_) for n_ in req.get("also") or ()) if o is not None]
-        for o in (bpy.data.objects.get(n_) for n_ in req.get("hide") or ()):
-            if o is not None and not o.hide_render:
+        if not scene_cam:
+            sc.timeline_markers.clear()  # a camera bound to a marker would take over
+        vl.update()
+        cutters = {i.object.original for i in bpy.context.evaluated_depsgraph_get().object_instances
+                   if i.is_instance and i.object.display_type in ("WIRE", "BOUNDS")}
+        for o in cutters:  # inside a kit: drawn as lines, not as a block
+            if not o.hide_render:
                 saved.append((o, "hide_render", False))
                 o.hide_render = True
-        names = {o.name for o in obs + also}
-        source, kept = _instanced(names) if isolate or "hide" in req else (set(), set())
-        wanted = names if isolate else names | {o.name for o in sc.objects if o.visible_get()}
-        if isolate:
-            for o in sc.objects:
-                if o.name not in names and o.name not in kept and not o.hide_render:
-                    saved.append((o, "hide_render", False))
-                    o.hide_render = True
-        def show(x, *attrs):
-            for a_ in attrs:
-                if getattr(x, a_):
-                    saved.append((x, a_, True))
-                    setattr(x, a_, False)
-                    shown.append(x)
-        shown = []
-        for o in obs + also:  # hidden target (object, collection or view layer exclusion): show it during the turntable
-            show(o, "hide_render", "hide_viewport")  # hide_viewport: such an object has no evaluated size or place
-            for c in o.users_collection:
-                show(c, "hide_render", "hide_viewport")
-
-        def walk(lc):
-            yield lc
-            for ch in lc.children:
-                yield from walk(ch)
-        for lc in walk(bpy.context.view_layer.layer_collection):
-            if lc.exclude and any(o.name in names for o in lc.collection.all_objects):
-                saved.append((lc, "exclude", True))
-                lc.exclude = False
-                shown.append(lc)
-        for lc in walk(bpy.context.view_layer.layer_collection):
-            if (lc.hide_viewport or lc.collection.hide_viewport or lc.collection.hide_render) and any(o.name in names for o in lc.collection.all_objects):
-                show(lc, "hide_viewport")
-                show(lc.collection, "hide_viewport", "hide_render")
-        # what is only the source of an instanced collection must stay renderable, but not be drawn in its own place
-        apart = [lc for lc in walk(bpy.context.view_layer.layer_collection)] if kept - wanted else []
-        for lc in apart[1:]:
-            inside = [o for o in lc.collection.all_objects]
-            if lc.exclude or not any(o.name in kept for o in inside) or any(o.name in wanted for o in inside):
-                continue
-            active = vl.objects.active
-            bases += [(o, o.hide_get(), o.select_get(), o == active) for o in inside if o.name in vl.objects]
-            for x in reversed(list(walk(lc))):  # excluding one excludes those under it: put back from the top down
-                saved += [(x, "hide_viewport", x.hide_viewport), (x, "exclude", x.exclude)]
-            lc.exclude = True
-            shown.append(lc)
-        bpy.context.view_layer.update()  # sizes and places as they are drawn, also right after an edit
         if scene_cam:
             cam = None  # the user's camera, untouched
         else:
@@ -2472,9 +2430,7 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 _set_eevee(r)
                 if ee is not None and hasattr(ee, "taa_render_samples"):
                     ee.taa_render_samples = 16  # at <= 1024 px per view more samples change nothing visible
-            no_light = sc.world is None and not any(
-                o.type == "LIGHT" and not o.hide_render and not any(c.hide_render for c in o.users_collection)
-                for o in bpy.context.view_layer.objects)  # lights the render can actually see
+            no_light = sc.world is None and not any(o.type == "LIGHT" for o in sc.objects)
             if isolate or no_light:  # same light for every review: the hub's rig, not whatever the scene has
                 tw = bpy.data.worlds.new(f"hub_world_{tag}")
                 rig.append(("world", tw))
@@ -2510,8 +2466,8 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 shd.show_xray = True
                 shd.xray_alpha = 0.35
             if shading == "wireframe":  # Workbench ignores display_type WIRE: wire copies of the evaluated meshes
-                inst, warn = _wire_instances(names)
-                for o in obs + [o for o in also if o.type == "EMPTY"] + [bpy.data.objects[n_] for n_ in source | kept if n_ in bpy.data.objects]:
+                inst, warn = _wire_instances({o.name for o in obs + also})
+                for o in obs + [o for o in also if o.type == "EMPTY"]:
                     if not o.hide_render:
                         saved.append((o, "hide_render", False))
                         o.hide_render = True
@@ -2525,11 +2481,10 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
         with contextlib.suppress(TypeError):
             vs.look = "None"
         if not lit:
-            if world is None:  # Workbench takes the background from the world: without one the sheet is blank
-                tw = bpy.data.worlds.new(f"hub_world_{tag}")
-                rig.append(("world", tw))
-                sc.world = tw
-            sc.world.color = (0.55, 0.57, 0.6)
+            tw = bpy.data.worlds.new(f"hub_world_{tag}")  # Workbench takes the background from the world
+            rig.append(("world", tw))
+            tw.color = (0.55, 0.57, 0.6)
+            sc.world = tw
         if cam is not None:
             sc.camera = cam
             if timeline:  # frame the whole motion, not only the current pose
@@ -2537,13 +2492,13 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 for f in timeline:
                     sc.frame_set(f)
                     if np is not None:
-                        for x, y in zip((track, tips), _points(obs)):
+                        for x, y in zip((track, tips), _points(obs + also)):
                             x.append(y)
-                    a_, b_ = _bounds(obs)
+                    a_, b_ = _bounds(obs + also)
                     lo = a_ if lo is None else mathutils.Vector(map(min, lo, a_))
                     hi = b_ if hi is None else mathutils.Vector(map(max, hi, b_))
             else:
-                lo, hi = (mathutils.Vector(fixed["lo"]), mathutils.Vector(fixed["hi"])) if fixed else _bounds(obs)
+                lo, hi = (mathutils.Vector(fixed["lo"]), mathutils.Vector(fixed["hi"])) if fixed else _bounds(obs + also)
             center = (lo + hi) / 2
             radius = max((hi - lo).length / 2, 1e-3)
             cam_data.lens_unit = "FOV"
@@ -2570,7 +2525,7 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 sc.frame_set(timeline[i])
                 if shading == "wireframe":  # the copies are meshes of one pose: rebuild them for this frame
                     _drop_wires(wires, rig)
-                    wires = _wire_copies(obs, tag, size, rig, scene_cam, _wire_instances(names)[0])
+                    wires = _wire_copies(obs, tag, size, rig, scene_cam, _wire_instances({o.name for o in obs + also})[0])
             if cam is not None:
                 if fixed:
                     az, el = math.radians(fixed["az"]), math.radians(fixed["el"])
@@ -2605,25 +2560,6 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
         if cam_data is not None:
             with contextlib.suppress(Exception):
                 bpy.data.cameras.remove(cam_data)
-        LIVE["progress"] = None
-        if timeline or sc.frame_current != frame0 or sc.frame_subframe != subframe0:
-            with contextlib.suppress(Exception):  # while hidden targets are still evaluated: they go back to their place too
-                sc.frame_set(frame0, subframe=subframe0)
-            _restore_animated(anim_vals)
-            with contextlib.suppress(Exception):
-                vl.update()
-        for obj, attr, val in reversed(saved):  # field by field, in reverse order
-            with contextlib.suppress(Exception):
-                setattr(obj, attr, val)
-        if bases:
-            with contextlib.suppress(Exception):
-                vl.update()
-            for o, hidden, selected, active in bases:
-                with contextlib.suppress(Exception):
-                    o.select_set(selected)
-                    if active:
-                        vl.objects.active = o
-                    o.hide_set(hidden)
         _drop_wires(wires, rig)
         for want in ("object", "light", "mesh", "world"):  # objects before the data they use
             for kind, idb in rig:
@@ -2631,6 +2567,55 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                     with contextlib.suppress(Exception):
                         {"object": bpy.data.objects, "light": bpy.data.lights, "world": bpy.data.worlds,
                          "mesh": bpy.data.meshes}[kind].remove(idb)
+    return frames, sheet, warn
+
+
+def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_cam=False):
+    out_dir = req.get("out_dir") or os.path.join(ARGS["state"], "renders", ARGS["name"])
+    os.makedirs(out_dir, exist_ok=True)
+    tag = f"{req['_agent']}_{re.sub(r'[^A-Za-z0-9_-]', '', str(req.get('tag') or int(time.time() * 1000)))}"
+    isolate = req.get("isolate", True)
+    home, layer = bpy.context.scene, bpy.context.view_layer
+    also = [o for o in (bpy.data.objects.get(n_) for n_ in req.get("also") or ()) if o is not None]
+    drawn = obs + also
+    if not isolate:  # and the rest of the scene, as it is seen
+        drawn = drawn + [o for o in home.objects if o not in drawn and o.visible_get() and not o.hide_render
+                         and o.display_type not in ("WIRE", "BOUNDS")]
+    anim_vals = _animated_values()  # evaluating a frame plays the fcurves: keep unkeyed edits
+    frame0, subframe0 = home.frame_current, home.frame_subframe
+    saved = []  # (object, flag, value)
+    sc = home.copy()  # the picture is taken in a scene of its own: the agent's keeps its settings, collections and selection
+    try:
+        sc.name = f"hub_{tag}"
+        for vl in [v for v in sc.view_layers if v.name != layer.name]:
+            sc.view_layers.remove(vl)
+        vl = sc.view_layers[0]
+        for c in list(sc.collection.children):
+            sc.collection.children.unlink(c)
+        for o in list(sc.collection.objects):
+            sc.collection.objects.unlink(o)
+        for o in drawn:  # hidden targets are shown; what is only the source of an instance is not here at all
+            sc.collection.objects.link(o)
+            for k in ("hide_render", "hide_viewport"):
+                if getattr(o, k):
+                    saved.append((o, k, True))
+                    setattr(o, k, False)
+        with bpy.context.temp_override(scene=sc, view_layer=vl):
+            frames, sheet, warn = _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir, saved)
+    finally:
+        LIVE["progress"] = None
+        if timeline:
+            with contextlib.suppress(Exception):  # what moved goes back to its place, hidden targets too
+                sc.frame_set(frame0, subframe=subframe0)
+        for obj, attr, val in reversed(saved):
+            with contextlib.suppress(Exception):
+                setattr(obj, attr, val)
+        with contextlib.suppress(Exception):
+            bpy.data.scenes.remove(sc)
+        if anim_vals and _animated_values() != anim_vals:
+            _restore_animated(anim_vals)
+        with contextlib.suppress(Exception):
+            layer.update()
     out = {"frames": frames, "sheet": sheet, "views": n, "size": size, "shading": shading}
     if warn:
         out["warning"] = warn

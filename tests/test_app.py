@@ -22,9 +22,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -52,7 +52,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -1428,6 +1428,85 @@ def part_sources(hub, H):
             check(f"the scene keeps its state ({kind}, {how})", run(H, "p1", t, now) == was, was)
         bad = [k for k, f in shots.items() if not same(f, shots[k[:2] + ("excluded", True)])]
         check(f"a hidden source is drawn only where it is instanced: {kind}", not bad, bad)
+
+
+KITS = {
+    "a tree with leaves, scattered": "leaf = cube('leaf', .3, (0, 0, -9), (0, 1, 0)); leaf.hide_set(True); tree = cube('tree', .5, (0, 0, 6), (1, 0, 0)); nodes(tree, leaf); tree.hide_set(True); nodes(plane(), tree)",
+    "a tree with particles for leaves": "leaf = cube('leaf', .3, (0, 0, -9), (0, 1, 0)); leaf.hide_set(True); tree = cube('tree', .5, (0, 0, 6), (1, 0, 0)); ps = tree.modifiers.new('p', 'PARTICLE_SYSTEM').particle_system.settings; ps.count = 9; ps.type = 'HAIR'; ps.use_advanced_hair = True; ps.render_type = 'OBJECT'; ps.instance_object = leaf; ps.particle_size = 1; tree.hide_set(True); nodes(plane(), tree)",
+    "a bent pipe, scattered": "bpy.ops.curve.primitive_bezier_circle_add(radius=.4, location=(0, 0, 5)); s = bpy.context.object; s.data.bevel_depth = .1; s.data.materials.append(flat('red', (1, 0, 0))); s.hide_set(True); nodes(plane(), s)",
+    "a text, scattered": "bpy.ops.object.text_add(location=(0, 0, 5)); s = bpy.context.object; s.data.extrude = .1; s.data.materials.append(flat('red', (1, 0, 0))); s.hide_set(True); nodes(plane(), s)",
+    "a part left in the scene collection": "k = group('Kit'); s = cube('s', 1, (0, 0, 5), (1, 0, 0)); k.objects.link(s); s.hide_set(True); plane(); put(k, 1); put(k, -1)",
+    "a hidden part beside a visible one": "k = group('Kit', True); s = cube('s', 1, (0, 0, 5), (1, 0, 0), k); s.hide_set(True); cube('v', .5, (0, 1, 5), (0, 0, 1), k); plane(); put(k, 1); put(k, -1)",
+    "two houses made of a kit": "a = group('House', True); k = group('Kit', a); cube('wall', 1, (0, 0, 0), (1, 1, 0), k); cube('roof', .6, (0, 0, .8), (1, 0, 0), k); hide('Kit'); plane(a); put(k, 1, a); put(k, -1, a)",
+    "only instances, the kit elsewhere": "a = group('House', True); k = group('Kit', True); cube('wall', 1, (0, 0, 0), (1, 1, 0), k); hide('Kit'); put(k, 1, a); put(k, -1, a)",
+    "a hidden source given to the modifier": "s = cube('s', .5, (0, 0, 5), (1, 0, 0)); g = plane(); ng = bpy.data.node_groups.new('g', 'GeometryNodeTree'); ng.interface.new_socket('G', in_out='OUTPUT', socket_type='NodeSocketGeometry'); k = ng.interface.new_socket('What', in_out='INPUT', socket_type='NodeSocketObject'); a, b, c, d = (ng.nodes.new(x) for x in ('NodeGroupInput', 'GeometryNodeObjectInfo', 'NodeGroupOutput', 'GeometryNodeTransform')); ng.links.new(a.outputs[0], b.inputs[0]); ng.links.new(next(x for x in b.outputs if x.name == 'Geometry'), d.inputs[0]); ng.links.new(d.outputs[0], c.inputs[0]); m = g.modifiers.new('n', 'NODES'); m.node_group = ng\nif hasattr(m, 'properties'): getattr(m.properties.inputs, k.identifier).value = s\nelse: m[k.identifier] = s\ns.hide_set(True); cube('t', .5, (0, 1, 1), (0, 0, 1))",
+    "a kit part with a cutter": "k = group('Kit', True); w = cube('wall', 1, (0, 0, 0), (1, 1, 0), k); c = cube('cut', .4, (.4, -.4, 0), (1, 0, 0), k); c.scale.x = 3; c.display_type = 'WIRE'; c.hide_set(True); b = w.modifiers.new('b', 'BOOLEAN'); b.object = c; b.solver = 'EXACT'; hide('Kit'); plane(); put(k, 1); put(k, -1)",
+}
+KIT_TOOLS = SCATTER[:SCATTER.index("col = bpy")] + """
+root = bpy.context.scene.collection
+def cube(name, size, at, rgb, to=None):
+    bpy.ops.mesh.primitive_cube_add(size=size, location=at); o = bpy.context.object; o.name = name; o.data.materials.append(flat(name, rgb))
+    if to: [c.objects.unlink(o) for c in o.users_collection]; to.objects.link(o)
+    return o
+def plane(to=None):
+    bpy.ops.mesh.primitive_grid_add(x_subdivisions=2, y_subdivisions=2, size=3); o = bpy.context.object; o.name = "ground"
+    if to: [c.objects.unlink(o) for c in o.users_collection]; to.objects.link(o)
+    return o
+def group(name, to=None):
+    c = bpy.data.collections.new(name)
+    if to: (root if to is True else to).children.link(c)
+    return c
+def put(k, x, to=None):
+    e = bpy.data.objects.new("e", None); e.instance_type = "COLLECTION"; e.instance_collection = k; e.location = (x, 0, .5); (to or root).objects.link(e)
+def walk(l):
+    yield l
+    for c in l.children: yield from walk(c)
+def hide(name): next(l for l in walk(bpy.context.view_layer.layer_collection) if l.name == name).exclude = True
+"""
+MADE_REAL = """
+dg = bpy.context.evaluated_depsgraph_get(); made = []
+for i in dg.object_instances:
+    o = i.object
+    if o.type in {"MESH", "CURVE", "FONT"} and i.show_self and o.display_type != "WIRE" and (i.is_instance or o.original.visible_get()): made.append((bpy.data.meshes.new_from_object(o), i.matrix_world.copy()))
+for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+for me, m in made:
+    o = bpy.data.objects.new("real", me); o.matrix_world = m; bpy.context.scene.collection.objects.link(o)
+"""
+
+
+def part_kits(hub, H):
+    """What a model instances looks exactly like the same pieces made real, and nothing else is in the picture."""
+    t, look, new, pair = photo_tools(H)
+    state = "vl = bpy.context.view_layer; result = [len(bpy.data.scenes), len(bpy.data.worlds), len(bpy.data.objects), sorted([o.name, o.visible_get(), o.hide_render, o.hide_viewport, o.select_get()] for o in vl.objects), vl.active_layer_collection.name, vl.objects.active.name if vl.objects.active else None]"
+    calls = {"turntable": dict(views=1, size=192, sheet=False, force=True), "screenshot": dict(size=320)}
+    calls["the collection"] = dict(calls["turntable"], collection="House")
+    for name, code in KITS.items():
+        shots = {}
+        new(KIT_TOOLS + code)
+        was = run(H, "p1", t, state)
+        for real in (False, True):
+            if real:
+                run(H, "p1", t, MADE_REAL)
+            for cmd, call in calls.items():
+                if cmd == "the collection" and "House" not in code:
+                    continue
+                for sh in ("solid", "rendered"):
+                    r = H._call("p1", "screenshot" if cmd == "screenshot" else "turntable", token=t, agent="A", shading=sh, **{k: v for k, v in call.items() if not real or k != "collection"})
+                    shots[(cmd, sh, real)] = (r["result"].get("path") or r["result"]["frames"][0]) if r["ok"] else r["error"]
+            if not real:
+                check(f"the scene keeps its state: {name}", run(H, "p1", t, state) == was, was)
+        off = {k[:2]: run(H, "p1", t, """
+import numpy as np
+def px(f):
+    i = bpy.data.images.load(f); a = np.empty(len(i.pixels), np.float32); i.pixels.foreach_get(a); s = tuple(i.size); bpy.data.images.remove(i); return a.reshape(s[1], s[0], 4)
+a, b = px(args["a"]), px(args["b"]); result = [float((abs(a - b).max(2) > .1).mean()), float((abs(b - b[0, 0]).max(2) > .02).mean())]
+""", args={"a": f, "b": shots[k[:2] + (True,)]}) for k, f in shots.items() if not k[2]}
+        check(f"like the same pieces made real: {name}", all(v[0] < .004 and v[1] > .02 for v in off.values()), off)
+    new(KIT_TOOLS + "bpy.ops.rigidbody.world_add(); s = cube('s', 1, (0, 0, 3), (1, 0, 0)); bpy.ops.rigidbody.object_add(); s.rigid_body.mass = 7; s.keyframe_insert('location', frame=1); s.location.x = 2; bpy.context.scene.timeline_markers.new('m', frame=3)")
+    now = "s = bpy.data.objects['s']; w = bpy.context.scene.rigidbody_world; bpy.context.view_layer.update(); result = [s.rigid_body.mass, [o.name for o in w.collection.objects], list(s.location), [round(v, 3) for v in s.matrix_world.translation], len(bpy.context.scene.timeline_markers), len(bpy.data.scenes)]"
+    was = run(H, "p1", t, now)
+    H._call("p1", "turntable", token=t, agent="A", views=1, size=96, force=True)
+    check("physics, an unkeyed move and markers stay as they were", run(H, "p1", t, now) == was and was[2][0] == 2, (was, run(H, "p1", t, now)))
 
 
 def part_scatter(hub, H):

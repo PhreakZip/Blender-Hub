@@ -298,7 +298,7 @@ Environment variables (set them in the MCP entry's `env`):
 ## Testing
 ```powershell
 python tests\test_suite.py --max-workers 10 --jobs 20    # add --part core|life|window|mcp to run the parts side by side
-python tests\test_app.py                                  # or render | robust | safe | live | export | server | rig | joints | photo | scatter | sources | images
+python tests\test_app.py                                  # or render | robust | safe | live | export | server | rig | joints | photo | scatter | sources | kits | images
 ```
 `test_app.py` covers working without a window: shared sheets identical to local ones, the render worker killed halfway, unsaved images across a crash, in `hub_save` and through export and merge, hidden and instanced objects, the live model, the app's server and the motion test (known angles and depths, 42 machines and bodies with a known answer, exact restoration of the scene). `test_suite.py` uses its own state folder and ports **9981+**, so it never touches real workers or your Blender. It starts up to 10 Blenders (needs ~3 GB free RAM), briefly opens a few visible Blender windows (window-mode checks), and takes 4 to 8 minutes in one piece. 163 checks: pool, identity, leases, 18 kinds of cross-agent changes, false-alarm cases, watchdog, kill, autosave/restore, measure accuracy, turntable (solid, x-ray, wireframe, EEVEE, Cycles, scene camera, timeline), image capture, scene facts, asset libraries (skipped offline), window mode, MCP stdio protocol. Results go to `tests/results/`.
 
