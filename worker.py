@@ -633,6 +633,8 @@ def _scene_bounds(obs):
             ob = inst.object
             if not inst.show_self or ob.type not in MESH_TYPES | DRAWN_TYPES or ob.display_type in ("WIRE", "BOUNDS"):
                 continue
+            if not inst.is_instance and not ob.original.visible_get():
+                continue  # evaluated because something instances it, but not drawn here
             m = inst.matrix_world.copy()
             pts += [m @ mathutils.Vector(c) for c in ob.bound_box]
     pts = [v for v in pts if all(math.isfinite(x) for x in v)]
@@ -641,14 +643,66 @@ def _scene_bounds(obs):
     return (mathutils.Vector([min(v[i] for v in pts) for i in range(3)]), mathutils.Vector([max(v[i] for v in pts) for i in range(3)]))
 
 
+def _instances(names):
+    """What the named objects instance (Geometry Nodes, collections, particles): the live depsgraph entries."""
+    for inst in bpy.context.evaluated_depsgraph_get().object_instances:
+        if inst.is_instance and inst.parent and inst.parent.original.name in names:
+            yield inst
+
+
 def _instanced(names):
-    """Objects that the named ones instance (Geometry Nodes, collections, particles): hiding them hides the instances."""
-    out = set()
+    """-> (objects that the named ones instance, those that must stay renderable for it: reached through a collection)
+    An object instanced directly is still drawn by its instances when it is hidden from the render itself."""
+    out, kept = set(), set()
     with contextlib.suppress(Exception):
-        for inst in bpy.context.evaluated_depsgraph_get().object_instances:
-            if inst.is_instance and inst.parent and inst.parent.original.name in names:
-                out.add(inst.object.original.name)
-    return out
+        for inst in _instances(names):
+            n = inst.object.original.name
+            out.add(n)
+            if inst.parent.original.instance_type in ("VERTS", "FACES"):
+                kept.add(n)
+        out -= names
+        kept -= names
+        if out:
+            used = [c for c, by in bpy.data.user_map(key_types={"COLLECTION"}, value_types={"OBJECT", "NODETREE", "PARTICLE"}).items() if by]
+            inside, todo = [], list(used)
+            grew = True
+            while grew:  # a collection that instances another one counts too
+                grew = False
+                for c in list(todo):
+                    if any(o.name in out or o.instance_collection in inside for o in c.all_objects):
+                        inside.append(c)
+                        todo.remove(c)
+                        grew = True
+            kept |= {o.name for c in inside for o in c.all_objects} - names
+    return out, kept
+
+
+def _bounds(obs):
+    """_bbox plus everything the objects instance."""
+    lo, hi = _bbox(obs)
+    if np is None:
+        return lo, hi
+    q = _instance_corners({o.name for o in obs})
+    if len(q):
+        lo = mathutils.Vector([float(min(a, b)) for a, b in zip(lo, q.min(0))])
+        hi = mathutils.Vector([float(max(a, b)) for a, b in zip(hi, q.max(0))])
+    return lo, hi
+
+
+def _instance_corners(names):
+    """World corners of the boxes of everything the named objects instance."""
+    M, B = [], []
+    with contextlib.suppress(Exception):
+        for inst in _instances(names):
+            ob = inst.object
+            if inst.show_self and ob.type in MESH_TYPES | DRAWN_TYPES and ob.display_type not in ("WIRE", "BOUNDS"):
+                M.append([x for row in inst.matrix_world for x in row])
+                B.append([x for c in ob.bound_box for x in c])
+    if not M:
+        return np.zeros((0, 3))
+    M, B = np.array(M).reshape(-1, 4, 4), np.array(B).reshape(-1, 8, 3)
+    q = (np.einsum("nij,nkj->nki", M[:, :3, :3], B) + M[:, None, :3, 3]).reshape(-1, 3)
+    return q[np.isfinite(q).all(1)]
 
 
 def _set_workbench(render):
@@ -1070,8 +1124,8 @@ def _photo_prepare(req):
     if not obs and not also:
         raise ValueError("nothing visible in the scene yet")
     names = {o.name for o in shown}
-    source = _instanced(names)
-    hide = [o.name for o in bpy.context.scene.objects if o.name not in names and o.name not in source and not o.hide_render
+    kept = _instanced(names)[1]
+    hide = [o.name for o in bpy.context.scene.objects if o.name not in names and o.name not in kept and not o.hide_render
             and (o.type in MESH_TYPES | DRAWN_TYPES | {"LIGHT"} or o.instance_type != "NONE") and not (o.type == "LIGHT" and o.visible_get())]
     lo, hi = _scene_bounds(obs)
     if VIEW.get("center") and any(n in bpy.data.objects for n in VIEW.get("names", ())):
@@ -1093,7 +1147,10 @@ def _photo_done(p, result):
         obs = [bpy.data.objects[n] for n in p["names"] if n in bpy.data.objects]
         result = _turntable_render(p["req"], obs, 1, p["size"], p["shading"])
     fv = p["req"]["fixed_view"]
-    return {"path": result["frames"][0], "size": [fv["w"], fv["h"]], "area": "viewport"}
+    out = {"path": result["frames"][0], "size": [fv["w"], fv["h"]], "area": "viewport"}
+    if result.get("warning"):
+        out["warning"] = result["warning"]
+    return out
 
 
 def _clean_text(v, n=120):
@@ -1389,8 +1446,8 @@ def _tt_fingerprint(obs, color, shading="solid"):
     # mesh/modifiers (curves/text/metaballs with render resolutions, particle hair, Geometry Nodes, modifiers
     # pointing at other objects or collections) always renders. Quality first: never a stale sheet.
     for ob in obs:
-        if ob.type != "MESH" or len(ob.particle_systems):
-            return None
+        if ob.type != "MESH" or len(ob.particle_systems) or not ob.visible_get():
+            return None  # hidden: not evaluated, so its place and shape here may be old
         for m in ob.modifiers:
             if m.type == "NODES":
                 return None
@@ -1549,7 +1606,7 @@ def cmd_turntable(req):
 def _tt_store(p, result):
     key, fp = p["key"], p["fp"]
     if p["warning"]:
-        result["warning"] = p["warning"]
+        result["warning"] = "; ".join(filter(None, [p["warning"], result.get("warning")]))
     if fp and result.get("sheet") and os.path.exists(result["sheet"]):
         TT_CACHE[key] = (fp, result, os.path.getmtime(result["sheet"]))
         while len(TT_CACHE) > TT_CACHE_MAX:
@@ -1843,11 +1900,40 @@ def _images_index(blend):
     return blend + ".images.json"
 
 
-def _save_images(blend, store=None, sub="images"):
+def _clean_images(folder, used):
+    """Removes the pictures of older versions of the same file, and the folder when nothing is left in it."""
+    if not os.path.isdir(folder):
+        return
+    for f in os.listdir(folder):
+        if re.fullmatch(r"[0-9a-f]{32}\.npy", f) and f not in used:
+            with contextlib.suppress(OSError):
+                os.remove(os.path.join(folder, f))
+    with contextlib.suppress(OSError):
+        os.rmdir(folder)  # only when empty
+
+
+def _images_beside(path, names=None):
+    """The images only this process has, kept next to a file the user will open or merge. -> fields of the answer"""
+    sub, out = os.path.basename(path) + ".images", {}
+    try:
+        used, lost = _save_images(path, sub=sub, names=names)
+    except Exception as e:
+        used, lost = set(), [str(e)]
+    if not lost:
+        _clean_images(os.path.join(os.path.dirname(path), sub), used)
+    if used:
+        out["images"] = f"{len(used)} unsaved image(s) kept in {sub} for the hub; to have them inside the .blend: im.pixels[0] = im.pixels[0]; im.pack()"
+    if lost:
+        out["warning"] = "images not saved: " + "; ".join(lost[:4])
+    return out
+
+
+def _save_images(blend, store=None, sub="images", names=None):
     """Writes the pixels only this process has, exactly as they are in memory. Each version is stored once, named by its
     content, in <folder>/images; <file>.images.json says which ones the .blend needs. Call it BEFORE saving the
-    .blend: a .blend on disk then always has its images. -> (file names used, images that could not be written)"""
-    imgs = _memory_images() if np is not None else []
+    .blend: a .blend on disk then always has its images. names: only these images of this file.
+    -> (file names used, images that could not be written)"""
+    imgs = [im for im in _memory_images() if names is None or im.name in names and im.library is None] if np is not None else []
     if not imgs:
         with contextlib.suppress(FileNotFoundError):
             os.remove(_images_index(blend))  # of an older version of the same file
@@ -1881,8 +1967,9 @@ def _save_images(blend, store=None, sub="images"):
     return {e["file"] for e in index}, lost
 
 
-def _load_images(blend):
-    """Puts back what _save_images wrote. Returns what could not be restored (nothing without an index)."""
+def _load_images(blend, into=None):
+    """Puts back what _save_images wrote. Returns what could not be restored (nothing without an index).
+    into: {name in that file: image here}, for a file that was appended (a name that existed already gets a number)."""
     try:
         with open(_images_index(blend), encoding="utf-8") as f:
             data = json.load(f)
@@ -1894,8 +1981,8 @@ def _load_images(blend):
     lost = [f"image {x} was not saved" for x in data.get("lost") or []]
     for e in data["images"]:
         try:
-            im = next((i for i in bpy.data.images if i.name == e["name"]
-                       and (i.library.filepath if i.library else None) == e["lib"]), None)
+            im = into.get(e["name"]) if into is not None else next(
+                (i for i in bpy.data.images if i.name == e["name"] and (i.library.filepath if i.library else None) == e["lib"]), None)
             if im is None:
                 raise RuntimeError("not in the file")
             px = np.load(os.path.join(folder, e["file"]), allow_pickle=False)
@@ -1937,36 +2024,79 @@ def _timeline_frames(v):
     return fr
 
 
-def _wire_instances(names, most=300_000):
-    """World-space meshes of everything the named objects instance -> [(bmesh, materials, colour)]"""
-    out, faces = [], 0
-    for inst in bpy.context.evaluated_depsgraph_get().object_instances:
-        if not inst.is_instance or not inst.show_self or not inst.parent or inst.parent.original.name not in names:
-            continue
+def _wire_instances(names, most=300_000, boxes=40_000):
+    """Everything the named objects instance, in world space, joined into one mesh per look (materials and colour).
+    What would pass `most` faces is drawn as its box, the heaviest first. -> ([(vertices, faces..., materials, colour)], warning)"""
+    kinds, warn = {}, None
+    for inst in _instances(names):
         ob = inst.object
-        if ob.type not in MESH_TYPES or ob.display_type in ("WIRE", "BOUNDS"):
+        if not inst.show_self or ob.type not in MESH_TYPES or ob.display_type in ("WIRE", "BOUNDS"):
             continue
-        with contextlib.suppress(RuntimeError):
-            me = ob.to_mesh()
-            faces += len(me.polygons)
-            if faces > most:
+        key = (ob.original.name_full, ob.data.as_pointer() if ob.data else 0)
+        if key not in kinds:
+            k = kinds[key] = {"name": ob.original.name, "at": [], "faces": 0, "color": tuple(ob.color)}
+            with contextlib.suppress(RuntimeError):
+                me = ob.to_mesh()
+                nv, nf, nl = len(me.vertices), len(me.polygons), len(me.loops)
+                co, vi = np.empty(nv * 3, np.float32), np.empty(nl, np.int32)
+                start, mat = np.empty(nf, np.int32), np.empty(nf, np.int32)
+                me.vertices.foreach_get("co", co)
+                me.loops.foreach_get("vertex_index", vi)
+                me.polygons.foreach_get("loop_start", start)
+                me.polygons.foreach_get("material_index", mat)
+                mats = [m.original if m else None for m in me.materials]
+                if ob.original != inst.parent.original:  # materials linked to the object, not to its mesh
+                    for j, slot in enumerate(ob.original.material_slots):
+                        if slot.link == "OBJECT" and j < len(mats):
+                            mats[j] = slot.material
+                k.update(co=co.reshape(-1, 3), vi=vi, start=start, mat=mat, mats=mats, faces=nf)
                 ob.to_mesh_clear()
-                break
-            bm = bmesh.new()
-            bm.from_mesh(me)
-            bm.transform(inst.matrix_world)
-            out.append((bm, [m.original if m else None for m in me.materials], tuple(ob.color)))
-            ob.to_mesh_clear()
-    return out
+        kinds[key]["at"].append([x for row in inst.matrix_world for x in row])
+    kinds = [k for k in kinds.values() if k["faces"]]
+    total, boxed = sum(k["faces"] * len(k["at"]) for k in kinds), 0
+    for k in sorted(kinds, key=lambda k: -k["faces"] * len(k["at"])):
+        if total <= most:
+            break
+        if k["faces"] <= 6:
+            continue
+        total -= (k["faces"] - 6) * len(k["at"])
+        boxed += len(k["at"])
+        lo, hi = k["co"].min(0), k["co"].max(0)
+        k["co"] = np.array([[(lo, hi)[x >> a & 1][a] for a in range(3)] for x in range(8)], np.float32)
+        k["vi"] = np.array([0, 1, 3, 2, 4, 6, 7, 5, 0, 4, 5, 1, 2, 3, 7, 6, 0, 2, 6, 4, 1, 5, 7, 3], np.int32)
+        k.update(start=np.arange(6, dtype=np.int32) * 4, mat=np.full(6, k["mat"][0] if len(k["mat"]) else 0, np.int32), faces=6)
+    left = max(boxes, most // 6)
+    if boxed:
+        warn = f"wireframe: {boxed} instances drawn as boxes (over {most} faces)"
+    looks = {}
+    for k in kinds:
+        if len(k["at"]) > left:
+            warn = f"wireframe: only {max(boxes, most // 6)} of {sum(len(q['at']) for q in kinds)} instances drawn"
+        at = np.array(k["at"][:left], np.float64).reshape(-1, 4, 4)
+        left -= len(at)
+        if not len(at):
+            continue
+        co = (np.einsum("nij,vj->nvi", at[:, :3, :3], k["co"].astype(np.float64)) + at[:, None, :3, 3]).reshape(-1, 3)
+        n, nv, nl = len(at), len(k["co"]), len(k["vi"])
+        looks.setdefault((tuple(m.name_full if m else None for m in k["mats"]), k["color"]), [k["mats"], []])[1].append(
+            (co, np.tile(k["vi"], n) + np.repeat(np.arange(n, dtype=np.int32) * nv, nl),
+             np.tile(k["start"], n) + np.repeat(np.arange(n, dtype=np.int32) * nl, k["faces"]), np.tile(k["mat"], n)))
+    out = []
+    for (_, color), (mats, bits) in looks.items():
+        v0 = np.cumsum([0] + [len(b[0]) for b in bits])
+        l0 = np.cumsum([0] + [len(b[1]) for b in bits])
+        out.append((np.concatenate([b[0] for b in bits]), np.concatenate([b[1] + v for b, v in zip(bits, v0)]),
+                    np.concatenate([b[2] + v for b, v in zip(bits, l0)]), np.concatenate([b[3] for b in bits]), mats, color))
+    return out, warn
 
 
 def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=()):
     """World-space copies of the evaluated meshes with a Wireframe modifier about 1.5 px thick at this tile size."""
     dg = bpy.context.evaluated_depsgraph_get()
-    lo, hi = _bbox(obs)
+    lo, hi = _bounds(obs)
     if not obs:
-        pts = [v.co for bm, _, _ in instances for v in bm.verts]
-        lo, hi = [mathutils.Vector([f(v[i] for v in pts) for i in range(3)]) if pts else mathutils.Vector((0, 0, 0)) for f in (min, max)]
+        pts = np.concatenate([x[0] for x in instances]) if instances else np.zeros((1, 3))
+        lo, hi = mathutils.Vector(pts.min(0).tolist()), mathutils.Vector(pts.max(0).tolist())
     thick = max((hi - lo).length, 1e-3) * 1.08 * 1.5 / size  # orbit: the target fills the tile
     cam = bpy.context.scene.camera if scene_cam else None
     if cam is not None:  # the user's camera decides how big the model looks
@@ -1981,13 +2111,19 @@ def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=()):
     sc = bpy.context.scene
     for i, o in enumerate(list(obs) + list(instances)):
         if isinstance(o, tuple):
-            bm, mats, color = o
+            co, vi, start, mat, mats, color = o
             me = bpy.data.meshes.new(f"hub_wire_{tag}")
             rig.append(("mesh", me))
-            bm.to_mesh(me)
-            bm.free()
+            me.vertices.add(len(co))
+            me.vertices.foreach_set("co", co.astype(np.float32).ravel())
+            me.loops.add(len(vi))
+            me.loops.foreach_set("vertex_index", vi)
+            me.polygons.add(len(start))
+            me.polygons.foreach_set("loop_start", start)
             for m in mats:
                 me.materials.append(m)
+            me.polygons.foreach_set("material_index", np.clip(mat, 0, max(len(mats) - 1, 0)).astype(np.int32))
+            me.update(calc_edges=True)
         else:
             me, color = bpy.data.meshes.new_from_object(o.evaluated_get(dg)), o.color
             rig.append(("mesh", me))
@@ -2132,9 +2268,19 @@ def _join_tiles(files, cols, tile_w, tile_h, path):
     return path
 
 
+def _directions(n=40):
+    """n directions spread over half a sphere"""
+    k = np.arange(n) + 0.5
+    z, a = 1 - k / n, k * math.pi * (3 - math.sqrt(5))
+    r = np.sqrt(1 - z ** 2)
+    return np.c_[r * np.cos(a), r * np.sin(a), z]
+
+
 def _points(obs, most=20_000):
-    """World positions of the evaluated vertices of each object (every k-th of a dense one)."""
-    dg, out = bpy.context.evaluated_depsgraph_get(), []
+    """World positions of the evaluated vertices of each object (every k-th of a dense one), and the outermost points of
+    everything, instances too: the tip of a horn may be a handful of vertices. -> [points per object], outermost points"""
+    dg, out, tips = bpy.context.evaluated_depsgraph_get(), [], [_instance_corners({o.name for o in obs})]
+    far = _directions()
     for o in obs:
         ev = o.evaluated_get(dg)
         try:
@@ -2144,15 +2290,20 @@ def _points(obs, most=20_000):
             ev.to_mesh_clear()
         except RuntimeError:
             co = np.empty(0, np.float32)
-        co = co.reshape(-1, 3)[:: max(1, len(co) // 3 // most)]
-        out.append(np.c_[co, np.ones(len(co))] @ np.array(o.matrix_world, np.float64).T[:, :3])
-    return out
+        co = co.reshape(-1, 3)
+        co = np.c_[co, np.ones(len(co))] @ np.array(o.matrix_world, np.float64).T[:, :3]
+        step = max(1, len(co) // most)
+        if step > 1:
+            d = co @ far.T
+            tips.append(co[np.unique(np.r_[d.argmin(0), d.argmax(0)])])
+        out.append(co[::step])
+    return out, np.concatenate(tips)
 
 
-def _motion_view(track, center, dist, angle):
+def _motion_view(track, tips, center, dist, angle):
     """Three-quarter view of an animation: of 8 sides, the one where what moves moves across the picture and is not
     behind the model; and as close as everything stays in the picture. -> azimuth, point looked at, distance"""
-    every = np.concatenate([p for f in track for p in f]) if track else np.zeros((0, 3))
+    every = np.concatenate([p for f in track for p in f] + tips) if track else np.zeros((0, 3))
     if not len(every) or not np.isfinite(every).all():
         return 30.0, center, dist
     same = [k for k in range(len(track[0])) if len({len(f[k]) for f in track}) == 1 and len(track[0][k])]
@@ -2241,6 +2392,8 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
         saved.append((ee, "taa_render_samples", ee.taa_render_samples))
     frames, sheet, cam, cam_data = [], None, None, None
     rig = []  # temporary lights/world/wire copies, removed in finally
+    bases = []  # (object, hidden by the eye?, selected?, active?) of collections left out of the picture
+    warn = None
     try:
         for obj, attr, v in neutral:
             with contextlib.suppress(Exception):
@@ -2250,18 +2403,12 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             if o is not None and not o.hide_render:
                 saved.append((o, "hide_render", False))
                 o.hide_render = True
-        source = set()
+        names = {o.name for o in obs + also}
+        source, kept = _instanced(names) if isolate or "hide" in req else (set(), set())
+        wanted = names if isolate else names | {o.name for o in sc.objects if o.visible_get()}
         if isolate:
-            keep = {o.name for o in obs} | {o.name for o in also}
-            source = _instanced(keep)
-            keep |= source
-            todo = [o.instance_collection for o in also if o.instance_collection]
-            while todo:  # hiding the source of an instance would hide the instance
-                inside = [o for o in todo.pop().all_objects if o.name not in keep]
-                keep |= {o.name for o in inside}
-                todo += [o.instance_collection for o in inside if o.instance_collection]
             for o in sc.objects:
-                if o.name not in keep and not o.hide_render:
+                if o.name not in names and o.name not in kept and not o.hide_render:
                     saved.append((o, "hide_render", False))
                     o.hide_render = True
         def show(x, *attrs):
@@ -2280,18 +2427,28 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
             yield lc
             for ch in lc.children:
                 yield from walk(ch)
-        names = {o.name for o in obs}
         for lc in walk(bpy.context.view_layer.layer_collection):
             if lc.exclude and any(o.name in names for o in lc.collection.all_objects):
                 saved.append((lc, "exclude", True))
                 lc.exclude = False
                 shown.append(lc)
         for lc in walk(bpy.context.view_layer.layer_collection):
-            if (lc.hide_viewport or lc.collection.hide_viewport) and any(o.name in names for o in lc.collection.all_objects):
+            if (lc.hide_viewport or lc.collection.hide_viewport or lc.collection.hide_render) and any(o.name in names for o in lc.collection.all_objects):
                 show(lc, "hide_viewport")
-                show(lc.collection, "hide_viewport")
-        if shown:
-            bpy.context.view_layer.update()
+                show(lc.collection, "hide_viewport", "hide_render")
+        # what is only the source of an instanced collection must stay renderable, but not be drawn in its own place
+        apart = [lc for lc in walk(bpy.context.view_layer.layer_collection)] if kept - wanted else []
+        for lc in apart[1:]:
+            inside = [o for o in lc.collection.all_objects]
+            if lc.exclude or not any(o.name in kept for o in inside) or any(o.name in wanted for o in inside):
+                continue
+            active = vl.objects.active
+            bases += [(o, o.hide_get(), o.select_get(), o == active) for o in inside if o.name in vl.objects]
+            for x in reversed(list(walk(lc))):  # excluding one excludes those under it: put back from the top down
+                saved += [(x, "hide_viewport", x.hide_viewport), (x, "exclude", x.exclude)]
+            lc.exclude = True
+            shown.append(lc)
+        bpy.context.view_layer.update()  # sizes and places as they are drawn, also right after an edit
         if scene_cam:
             cam = None  # the user's camera, untouched
         else:
@@ -2353,8 +2510,8 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 shd.show_xray = True
                 shd.xray_alpha = 0.35
             if shading == "wireframe":  # Workbench ignores display_type WIRE: wire copies of the evaluated meshes
-                inst = _wire_instances({o.name for o in obs + also})
-                for o in obs + [o for o in also if o.type == "EMPTY"] + [bpy.data.objects[n_] for n_ in source if n_ in bpy.data.objects]:
+                inst, warn = _wire_instances(names)
+                for o in obs + [o for o in also if o.type == "EMPTY"] + [bpy.data.objects[n_] for n_ in source | kept if n_ in bpy.data.objects]:
                     if not o.hide_render:
                         saved.append((o, "hide_render", False))
                         o.hide_render = True
@@ -2376,23 +2533,24 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
         if cam is not None:
             sc.camera = cam
             if timeline:  # frame the whole motion, not only the current pose
-                lo, hi, track = None, None, []
+                lo, hi, track, tips = None, None, [], []
                 for f in timeline:
                     sc.frame_set(f)
                     if np is not None:
-                        track.append(_points(obs))
-                    a_, b_ = _bbox(obs)
+                        for x, y in zip((track, tips), _points(obs)):
+                            x.append(y)
+                    a_, b_ = _bounds(obs)
                     lo = a_ if lo is None else mathutils.Vector(map(min, lo, a_))
                     hi = b_ if hi is None else mathutils.Vector(map(max, hi, b_))
             else:
-                lo, hi = (mathutils.Vector(fixed["lo"]), mathutils.Vector(fixed["hi"])) if fixed else _bbox(obs)
+                lo, hi = (mathutils.Vector(fixed["lo"]), mathutils.Vector(fixed["hi"])) if fixed else _bounds(obs)
             center = (lo + hi) / 2
             radius = max((hi - lo).length / 2, 1e-3)
             cam_data.lens_unit = "FOV"
             dist = radius / math.sin(cam_data.angle / 2) * 1.08
             tl_az = 30.0
             if timeline and np is not None:
-                tl_az, center, dist = _motion_view(track, center, dist, cam_data.angle)
+                tl_az, center, dist = _motion_view(track, tips, center, dist, cam_data.angle)
             if fixed:
                 lo_all, hi_all = lo, hi
                 center, radius = mathutils.Vector(fixed["center"]), fixed["radius"]
@@ -2412,7 +2570,7 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                 sc.frame_set(timeline[i])
                 if shading == "wireframe":  # the copies are meshes of one pose: rebuild them for this frame
                     _drop_wires(wires, rig)
-                    wires = _wire_copies(obs, tag, size, rig, scene_cam, _wire_instances({o.name for o in obs + also}))
+                    wires = _wire_copies(obs, tag, size, rig, scene_cam, _wire_instances(names)[0])
             if cam is not None:
                 if fixed:
                     az, el = math.radians(fixed["az"]), math.radians(fixed["el"])
@@ -2447,14 +2605,25 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
         if cam_data is not None:
             with contextlib.suppress(Exception):
                 bpy.data.cameras.remove(cam_data)
+        LIVE["progress"] = None
+        if timeline or sc.frame_current != frame0 or sc.frame_subframe != subframe0:
+            with contextlib.suppress(Exception):  # while hidden targets are still evaluated: they go back to their place too
+                sc.frame_set(frame0, subframe=subframe0)
+            _restore_animated(anim_vals)
+            with contextlib.suppress(Exception):
+                vl.update()
         for obj, attr, val in reversed(saved):  # field by field, in reverse order
             with contextlib.suppress(Exception):
                 setattr(obj, attr, val)
-        LIVE["progress"] = None
-        if timeline or sc.frame_current != frame0 or sc.frame_subframe != subframe0:
+        if bases:
             with contextlib.suppress(Exception):
-                sc.frame_set(frame0, subframe=subframe0)
-            _restore_animated(anim_vals)
+                vl.update()
+            for o, hidden, selected, active in bases:
+                with contextlib.suppress(Exception):
+                    o.select_set(selected)
+                    if active:
+                        vl.objects.active = o
+                    o.hide_set(hidden)
         _drop_wires(wires, rig)
         for want in ("object", "light", "mesh", "world"):  # objects before the data they use
             for kind, idb in rig:
@@ -2463,6 +2632,8 @@ def _turntable_render(req, obs, n, size, shading="solid", timeline=None, scene_c
                         {"object": bpy.data.objects, "light": bpy.data.lights, "world": bpy.data.worlds,
                          "mesh": bpy.data.meshes}[kind].remove(idb)
     out = {"frames": frames, "sheet": sheet, "views": n, "size": size, "shading": shading}
+    if warn:
+        out["warning"] = warn
     if timeline:
         out["timeline"] = timeline
     if scene_cam:
@@ -3172,18 +3343,23 @@ def cmd_export_collection(req):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # Never write a Scene datablock (crashed Blender 5.2.3); write the collection only.
     bpy.data.libraries.write(path, {coll}, fake_user=True, path_remap="ABSOLUTE")
-    return {"path": path, "objects": len(coll.all_objects)}
+    with bpy.data.libraries.load(path) as (src, _):
+        names = set(src.images)
+    return dict({"path": path, "objects": len(coll.all_objects)}, **_images_beside(path, names))
 
 
 def cmd_merge(req):
     with LOCK:
         if PARTS.get(req["token"], {}).get("mode") != "exclusive":
             raise PermissionError("merge requires an exclusive lease (it is the step that assembles the final file)")
-    got = []
+    got, lost = [], []
     for path in req["paths"]:
         path = os.path.abspath(path)
         with bpy.data.libraries.load(path, link=False) as (src, dst):
             dst.collections = list(src.collections)
+            names = list(src.images) if os.path.exists(_images_index(path)) else []
+            dst.images = list(names)
+        lost += _load_images(path, dict(zip(names, dst.images)))
         loaded = [c for c in dst.collections if c]
         kids = {ch.name for c in loaded for ch in c.children}
         for c in loaded:
@@ -3193,7 +3369,7 @@ def cmd_merge(req):
                 continue  # child: already comes along with its parent
             bpy.context.scene.collection.children.link(c)
             got.append({"collection": c.name, "objects": len(c.all_objects), "from": path})
-    return {"merged": got}
+    return {"merged": got, **({"warning": "; ".join(lost[:4])} if lost else {})}
 
 
 def cmd_save(req):
@@ -3204,22 +3380,9 @@ def cmd_save(req):
     if not copy and not exclusive:
         raise PermissionError("save without copy changes everyone's file: requires an exclusive lease")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    sub = os.path.basename(path) + ".images"
-    try:
-        used, lost = _save_images(path, sub=sub)
-    except Exception as e:
-        used, lost = set(), [str(e)]
+    kept = _images_beside(path)  # before the file: see _save_images
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=copy)
-    out = {"path": path}
-    for f in glob.glob(os.path.join(glob.escape(os.path.join(os.path.dirname(path), sub)), "*.npy")):
-        if used and os.path.basename(f) not in used:
-            with contextlib.suppress(OSError):
-                os.remove(f)
-    if used:
-        out["images"] = f"{len(used)} unsaved image(s) kept in {sub} for the hub; to have them inside the .blend: im.pixels[0] = im.pixels[0]; im.pack()"
-    if lost:
-        out["warning"] = "images not saved: " + "; ".join(lost[:4])
-    return out
+    return dict({"path": path}, **kept)
 
 
 def cmd_quit(req):

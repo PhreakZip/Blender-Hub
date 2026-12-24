@@ -1,10 +1,10 @@
 """Checks of windowless modeling: shared render worker, unsaved images, live model export, the app's server and the
 motion test of rigs (hub_measure moves=[...]).
 
-    python tests/test_app.py render | robust | safe | live | export | server | rig | joints | photo | images      (independent parts: they can run at the same time)
+    python tests/test_app.py render | robust | safe | live | export | server | rig | joints | photo | scatter | sources | images      (independent parts: they can run at the same time)
     python tests/test_app.py                             (all, one after the other)
 
-Own state folder and ports (temp folder, 9101-12293): never touches a real session. No browser needed.
+Own state folder and ports (temp folder, 9101-12773): never touches a real session. No browser needed.
 """
 import contextlib
 import http.client
@@ -22,9 +22,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -52,7 +52,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -1265,11 +1265,7 @@ def photo_tools(H):
     return t, look, new, pair
 
 
-def part_photo(hub, H):
-    """Pictures without a window of what is hidden, instanced or moving."""
-    t, look, new, pair = photo_tools(H)
-
-    hidden = """
+HIDDEN = """
 old = bpy.data.collections.new("Old"); bpy.context.scene.collection.children.link(old)
 bpy.ops.mesh.primitive_cube_add(location=(5, 3, 1)); t = bpy.context.object; t.name = "t"; t.rotation_euler.z = .4
 m = t.modifiers.new("a", "ARRAY"); m.count = 3
@@ -1277,6 +1273,13 @@ for c in t.users_collection: c.objects.unlink(t)
 old.objects.link(t); bpy.ops.mesh.primitive_cube_add(size=1); bpy.context.object.name = "m"; bpy.context.view_layer.update()
 lc = bpy.context.view_layer.layer_collection.children["Old"]
 """
+
+
+def part_photo(hub, H):
+    """Pictures without a window of what is hidden, instanced or moving."""
+    t, look, new, pair = photo_tools(H)
+
+    hidden = HIDDEN
     for name, code, kw in (("excluded collection", "lc.exclude = True", {}), ("hide_viewport of the object", "t.hide_viewport = True", {}),
                            ("hide_viewport of its collection", "old.hide_viewport = True", {}), ("the eye of its collection", "lc.hide_viewport = True", {}),
                            ("hidden and moved", "lc.exclude = True; t.location.x = -7", {}), ("hidden, wireframe", "t.hide_viewport = True", {"shading": "wireframe"}),
@@ -1340,6 +1343,113 @@ result = float(((a[..., 0] > 2 * a[..., 1]) & (a[..., 0] > .2)).mean())
     check("the motion fills the picture and stays inside", min(side[0], side[2]) > .005 and max(side[1], side[3]) < .995 and max(side[1] - side[0], side[3] - side[2]) > .85, side)
 
 
+
+SCATTER = """
+import math
+def flat(name, rgb):
+    m = bpy.data.materials.new(name); m.diffuse_color = (*rgb, 1); m.use_nodes = True; m.node_tree.nodes["Principled BSDF"].inputs[0].default_value = (*rgb, 1); return m
+def nodes(ob, source, size=1.0):
+    ng = bpy.data.node_groups.new("scatter", "GeometryNodeTree")
+    for d in ("INPUT", "OUTPUT"): ng.interface.new_socket("G", in_out=d, socket_type="NodeSocketGeometry")
+    i, o, p, j = (ng.nodes.new(x) for x in ("NodeGroupInput", "NodeGroupOutput", "GeometryNodeInstanceOnPoints", "GeometryNodeJoinGeometry"))
+    c = ng.nodes.new("GeometryNodeCollectionInfo" if isinstance(source, bpy.types.Collection) else "GeometryNodeObjectInfo"); c.inputs[0].default_value = source
+    p.inputs["Scale"].default_value = (size,) * 3
+    L = ng.links.new; L(i.outputs[0], p.inputs["Points"]); L([x for x in c.outputs if x.name in ("Instances", "Geometry")][0], p.inputs["Instance"]); L(p.outputs[0], j.inputs[0]); L(i.outputs[0], j.inputs[0]); L(j.outputs[0], o.inputs[0])
+    ob.modifiers.new("n", "NODES").node_group = ng
+col = bpy.data.collections.new("Src"); bpy.context.scene.collection.children.link(col); inner = bpy.data.collections.new("Inner"); col.children.link(inner)
+bpy.ops.mesh.primitive_cube_add(size=.5, location=(0, 0, 2.5)); src = bpy.context.object; src.name = "src"; src.data.materials.append(flat("red", (1, 0, 0)))
+for c in src.users_collection: c.objects.unlink(src)
+inner.objects.link(src); lc = bpy.context.view_layer.layer_collection.children["Src"]
+bpy.ops.mesh.primitive_grid_add(x_subdivisions=4, y_subdivisions=4, size=4); g = bpy.context.object; g.name = "ground"; kind = args["kind"]
+if kind == "object": nodes(g, src)
+elif kind == "collection": nodes(g, col)
+elif kind == "empty":
+    e = bpy.data.objects.new("e", None); bpy.context.scene.collection.objects.link(e); e.instance_type = "COLLECTION"; e.instance_collection = col; e.location = (1, 1, -2)
+else:
+    ps = g.modifiers.new("p", "PARTICLE_SYSTEM").particle_system.settings; ps.count = 20; ps.type = "HAIR"; ps.use_advanced_hair = True; ps.render_type = "OBJECT"; ps.instance_object = src; ps.particle_size = .5
+bpy.context.view_layer.update()
+if args["how"] == "excluded": lc.exclude = True
+elif args["how"] == "eye": lc.hide_viewport = True
+elif args["how"] == "hidden": src.hide_set(True)
+bpy.context.view_layer.update()
+"""
+
+
+def part_sources(hub, H):
+    """The hidden source of a scatter is not drawn in its own place."""
+    t, look, new, pair = photo_tools(H)
+    scatter = SCATTER
+    now = "vl = bpy.context.view_layer; a = vl.layer_collection.children['Src']; result = [a.exclude, a.hide_viewport, a.children[0].exclude, [[o.name, o.hide_get(), o.select_get(), o.hide_render, o.hide_viewport] for o in vl.objects], vl.objects.active.name if vl.objects.active else None]"
+    for kind in ("object", "collection", "particles", "empty"):
+        shots = {}
+        for how in ("excluded", "eye", "hidden"):
+            new(scatter, args={"kind": kind, "how": how})
+            was = run(H, "p1", t, now)
+            for sh in ("solid", "rendered"):
+                for cmd, call in (("turntable", dict(objects=["ground"], views=1, size=128, force=True, sheet=False)), ("screenshot", dict(size=256))):
+                    if cmd == "turntable" and kind == "empty":
+                        continue
+                    for who in (H.call, H._call):
+                        r = who("p1", cmd, token=t, agent="A", shading=sh, **call)["result"]
+                        shots[(cmd, sh, how, who == H.call)] = r.get("path") or r["frames"][0]
+            check(f"the scene keeps its state ({kind}, {how})", run(H, "p1", t, now) == was, was)
+        bad = [k for k, f in shots.items() if not same(f, shots[k[:2] + ("excluded", True)])]
+        check(f"a hidden source is drawn only where it is instanced: {kind}", not bad, bad)
+
+
+def part_scatter(hub, H):
+    """Pictures of what is instanced: framing, hidden and nested targets, large wireframes."""
+    t, look, new, pair = photo_tools(H)
+    scatter = SCATTER
+    # the camera sees all of it
+    new("""
+bpy.ops.mesh.primitive_uv_sphere_add(segments=256, ring_count=192, radius=1, location=(0, 0, 1)); b = bpy.context.object; b.name = "beast"
+for x in (-.5, .5):
+    bpy.ops.mesh.primitive_cone_add(vertices=6, radius1=.12, radius2=.01, depth=2, location=(x, 0, 2.8)); h = bpy.context.object; h.select_set(True); b.select_set(True); bpy.context.view_layer.objects.active = b; bpy.ops.object.join()
+b.keyframe_insert("location", frame=1); b.location.x += .3; b.keyframe_insert("location", frame=20)
+""")
+    r = pair("a dense body with thin horns, animated", objects=["beast"], timeline=[1, 10, 20])
+    inside = lambda r: [round(x, 3) for v in look({str(i): f for i, f in enumerate(r["result"]["frames"])}).values() for x in (v[2][0], 1 - v[2][1], v[2][2], 1 - v[2][3])]
+    check("its horns stay in the picture", min(inside(r)) > .005, inside(r))
+    new(scatter + "\nsrc.location = (0, 0, 0); g.scale = (.1, .1, 1); g.location.z = 3; nodes_ = g.modifiers[0].node_group; [setattr(n.inputs['Scale'], 'default_value', (30, 30, 6)) for n in nodes_.nodes if 'Scale' in n.inputs]; lc.exclude = True; g.keyframe_insert('location', frame=1); g.location.x = 1; g.keyframe_insert('location', frame=9); bpy.context.scene.frame_set(1)", args={"kind": "object", "how": "eye"})
+    for name, kw in (("views", dict(views=3)), ("timeline", dict(timeline=[1, 5, 9]))):
+        r = pair(f"what a small mesh instances is in the picture: {name}", objects=["ground"], **kw)
+        check(f"... whole ({name})", min(inside(r)) > .005, inside(r))
+
+    # a hidden target that moved is another picture
+    hidden = HIDDEN
+    for name, code in (("excluded collection", "lc.exclude = True"), ("hide_viewport", "t.hide_viewport = True"), ("its collection", "old.hide_viewport = True")):
+        new(hidden + code)
+        kw = dict(token=t, agent="A", objects=["t", "m"], views=2, size=128)
+        a = H.call("p1", "turntable", **kw)
+        run(H, "p1", t, "bpy.data.objects['t'].location = (0, 0, 2)")
+        b = H.call("p1", "turntable", **kw)
+        check(f"a hidden target that moved is drawn again ({name})", not b["result"].get("unchanged") and not same(a["result"]["sheet"], b["result"]["sheet"]), b)
+    new("""
+a = bpy.data.collections.new("A"); b = bpy.data.collections.new("B"); bpy.context.scene.collection.children.link(a); a.children.link(b)
+bpy.ops.mesh.primitive_cube_add(); t = bpy.context.object; t.name = "t"
+for c in t.users_collection: c.objects.unlink(t)
+b.objects.link(t); a.hide_render = True
+""")
+    pair("a collection two levels up is not rendered", objects=["t"])
+    n = look({sh: H.call("p1", "screenshot", token=t, size=256, shading=sh)["result"]["path"] for sh in ("solid", "rendered")})
+    check("... nor does it blank the screenshot", all(v[0] > .02 for v in n.values()), n)
+
+    # wireframe of large scatters
+    many = "bpy.ops.mesh.primitive_%s; s = bpy.context.object; s.name = 's'; s.data.materials.append(None); s.material_slots[0].link = 'OBJECT'; s.material_slots[0].material = flat('own', (1, 0, 0)); s.hide_set(True)\nbpy.ops.mesh.primitive_grid_add(x_subdivisions=%d, y_subdivisions=%d, size=20); q = bpy.context.object; q.name = 'many'; nodes(q, s); [setattr(n.inputs['As Instance'], 'default_value', True) for n in q.modifiers[0].node_group.nodes if n.type == 'OBJECT_INFO']\nbpy.data.objects['ground'].hide_set(True)"
+    for name, what, k, warned in (("10,000 cubes", "cube_add(size=.1)", 99, False), ("441 dense spheres", "uv_sphere_add(segments=48, ring_count=24, radius=.4)", 20, True)):
+        new(scatter + many % (what, k, k), args={"kind": "object", "how": "eye"})
+        t0 = time.time()
+        r = H.call("p1", "screenshot", token=t, size=512, shading="wireframe")
+        dt = time.time() - t0
+        n = run(H, "p1", t, """
+import numpy as np
+i = bpy.data.images.load(args["f"]); w, h = i.size; a = np.empty(w * h * 4, np.float32); i.pixels.foreach_get(a); a = a.reshape(h, w, 4); bpy.data.images.remove(i)
+red = (a[..., 0] > 1.6 * a[..., 1]); ys = np.nonzero(red.any(1))[0]; result = [float(red.mean()), float((ys.max() - ys.min()) / h) if len(ys) else 0]
+""", args={"f": r["result"]["path"]})
+        check(f"wireframe of {name}: quick, complete, in the object's own material", r["ok"] and dt < 20 and n[1] > .3 and ("warning" in r["result"]) == warned, (round(dt, 1), n, r))
+
+
 def part_images(hub, H):
     """Images only in memory: written elsewhere, failed writes, hub_save, restart."""
     t, look, new, pair = photo_tools(H)
@@ -1369,6 +1479,26 @@ result = [g.source, g.filepath, g.is_dirty]
     PIX = "result = {n: [round(x, 2) for x in bpy.data.images[n].pixels[:3]] if len(bpy.data.images[n].pixels) else None for n in ('baked', 'red')}"
     n = run(H, "p2", t2, PIX)
     check("and a worker that opens it has them", n == {"baked": [0, 1, 0], "red": [1, 0, 0]}, n)
+
+    # delivered through export and merge, the documented way
+    for f, how in ((os.path.join(STATE, "mine", "part.blend"), "export"), (os.path.join(STATE, "mine", "whole.blend"), "hub_save")):
+        if how == "export":
+            new(code + "g2 = flat('raw', (0, 0, 1)); g2.filepath_raw = os.path.join(args['dir'], 'raw.png'); g2.file_format = 'PNG'; g2.save(); cube('raw', 6, g2)\nflat('unused', (1, 1, 1)).use_fake_user = True\nk = bpy.data.collections.new('Part'); bpy.context.scene.collection.children.link(k)\nfor o in list(bpy.context.scene.objects): k.objects.link(o)", args={"dir": STATE})
+            r = H.call("p1", "export_collection", token=t, agent="A", collection="Part", path=f)
+            check("export keeps the images only in memory, and only its own", r["ok"] and "2 unsaved" in r["result"].get("images", ""), r)
+        else:
+            H.call("p1", "save", token=t, path=f)
+        run(H, "p2", t2, "for n in ('baked', 'red'):\n    if n not in bpy.data.images: bpy.data.images.new(n, 8, 8).use_fake_user = True")  # the names are taken: the merged ones get a number
+        r = H.call("p2", "merge", token=t2, paths=[f])
+        n = run(H, "p2", t2, "c = bpy.data.collections[args['c']]; result = {}\nfor o in c.all_objects:\n    im = next(n.image for n in o.data.materials[0].node_tree.nodes if n.type == 'TEX_IMAGE'); result[o.name.split('.')[0]] = [round(x, 2) for x in im.pixels[:3]] if len(im.pixels) else None",
+                args={"c": next(m["collection"] for m in r["result"]["merged"] if m["collection"].startswith("Part"))}) if r["ok"] and r["result"]["merged"] else r
+        want = {"baked": [0, 1, 0], "red": [1, 0, 0], "raw": [0, 0, 1]}
+        check(f"merge brings them back ({how})", n == want, (n, r))
+        run(H, "p2", t2, "for c in list(bpy.data.collections):\n    if c.name.startswith('Part'):\n        for o in list(c.all_objects): bpy.data.objects.remove(o)\n        bpy.data.collections.remove(c)\nfor im in list(bpy.data.images):\n    if im.name not in ('baked', 'red'): bpy.data.images.remove(im)")
+    run(H, "p1", t, "for im in bpy.data.images:\n    im.pixels[0] = im.pixels[0]; im.pack()")
+    f = os.path.join(STATE, "mine", "part.blend")
+    r = H.call("p1", "export_collection", token=t, agent="A", collection="Part", path=f)
+    check("once packed, nothing is left beside the file", r["ok"] and "images" not in r["result"] and not os.path.exists(f + ".images") and not os.path.exists(f + ".images.json"), r)
 
     # one image cannot be written for a while
     d = os.path.join(STATE, "autosave", "p2")
