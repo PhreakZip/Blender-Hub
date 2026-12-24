@@ -739,6 +739,11 @@ def part_server(hub, H):
         H.start_worker("s2")
         t = H.call("s2", "lease", label="Castle walls v2", mode="exclusive")["result"]["token"]
         plain = ["girar no eixo x: braco/antebraco separados", "fixing part A: lid/hinge", "rotate about x: left/right arms", "lado B: tampa/base ajustada", "feito // ver a/b", "1/2 of http://a.b/c/d"]
+        sys.path.insert(0, os.path.join(ROOT, "app"))
+        import server
+        for x, want in (("salvo em C:/proj/robo.blend, tampa/base ajustada", "salvo em robo.blend, tampa/base ajustada"), (r"exportado C:\Users\Someone\kits\robo.blend e braco/antebraco", "exportado robo.blend e braco/antebraco"),
+                        ("salvo em C:/Users/Someone/Secret Project/", "salvo em Secret Project/"), ("C:/kits/v1.2 final/robo.blend", "robo.blend")):
+            check(f"a path in a note: {want}", server._no_folders(x) == want, server._no_folders(x))
         for x in plain + ["salvando em C:/Users/Someone/Secret Project/robo.blend"]:
             H.call("s2", "exec", token=t, agent="Ana", code="bpy.ops.mesh.primitive_cube_add()", note=x)
         seen = {}

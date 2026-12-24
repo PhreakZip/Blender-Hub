@@ -123,12 +123,13 @@ def _blob_path(bid):
     return os.path.join(CACHE, "blobs", bid[2:4], bid)
 
 
-FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:[^'"<>|*?:\r\n\\/]+[\\/]+)+""")
+FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?:(?!\.[A-Za-z]\w{1,5}[\s,;)])[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
 
 
 def _no_folders(text):
     """Error messages and notes may quote files: only the last name of a path goes to the page."""
-    return FOLDER_RE.sub("", text) if isinstance(text, str) else text
+    last = lambda m: re.split(r"[\\/]+", m.group(0))[-2] + "/" if m.group(1) is not None else ""  # it ends in a folder
+    return FOLDER_RE.sub(last, text) if isinstance(text, str) else text
 
 
 def _public(name, st):
@@ -146,7 +147,7 @@ def _public(name, st):
             "busy": st.get("busy"), "busy_since": round(st["busy_since"], 1) if st.get("busy_since") else None,
             "overdue": (st.get("busy_overdue_s") or -1) > 60, "progress": _no_folders(st.get("progress")),
             "rendering": st.get("rendering") or 0, "objects": st.get("objects"),
-            "ram": int(round((st.get("rss_mb") or 0) / 20.0) * 20), "ended": st.get("ended"),
+            "ram": int(round((st.get("rss_mb") or 0) / 20.0) * 20), "ended": dict(st["ended"], label=_no_folders(st["ended"].get("label"))) if st.get("ended") else None,
             "last_at": round(max([*last.values(), 0]) or st.get("last_activity") or 0, 1),
             "history": [{k: _no_folders(v) for k, v in e.items()} for e in (st.get("history") or [])[-60:]],
             "view": st.get("view") or {}, "live_error": _no_folders(st.get("live_error")),
@@ -282,7 +283,7 @@ class Bench:
             if state == "on":
                 j["misses"] = 0
                 j["pub_full"] = pub
-                j["label"] = next((p["label"] for p in pub["labels"] if p["label"]), None) or j.get("label")
+                j["label"] = next((p["label"] for p in pub["labels"] if p["label"]), None) or j.get("label") or (pub["ended"] or {}).get("label")
                 pic = st.get("picture")
                 if pic and str(pic.get("file", "")).lower().endswith(".png") and pic != j["sheet"]:
                     j["sheet"], changed = {"at": pic["at"], "file": pic["file"]}, True

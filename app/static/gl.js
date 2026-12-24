@@ -300,6 +300,12 @@ export class Renderer {
 
   /* model: {nodes, mats, key}; view: {eye, dir, fov, near, far}; opt: {mode, unlit, through, hidden, only, tint, selected, bg, w, h}
      Returns true when everything it needed was there (false: still loading, will call onReady). */
+  // a small picture of the model, for its brightness; null: not all of it is here yet
+  sample(model, view, bounds) {
+    const w = 96, h = 72, gl = this.gl;
+    if (!this.draw(model, view, { mode: 0, w, h, bg: [1, 0, 1], bounds })) return null;
+    const d = new Uint8Array(w * h * 4); gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, d); return d;
+  }
   draw(model, view, opt) {
     const gl = this.gl, u = this.u, w = opt.w, h = opt.h, { mode } = opt;
     if (gl.isContextLost()) return false;

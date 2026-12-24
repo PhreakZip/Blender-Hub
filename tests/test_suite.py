@@ -1390,6 +1390,20 @@ result = 1""")
           lv.get("ok") and not (lv.get("result") or {}).get("error") and all(x.get("ok") for x in lv_tt)
           and lr_mid - lr0 >= 8 and lr1 - lr_mid >= 6 and H.status(mw).get("pid"),
           (lv.get("error") or (lv.get("result") or {}).get("error"), [x.get("error") for x in lv_tt], lr0, lr_mid, lr1))
+    # a script, or a picture, working in another scene: the window keeps drawing its own
+    try:
+        oth = H.call(mw, "exec", token=mt, agent="M", agent_key=mkey, timeout=60, code="""
+import time
+s = bpy.data.scenes.new('other')
+with bpy.context.temp_override(scene=s, view_layer=s.view_layers[0]):
+    for i in range(12):
+        o = bpy.data.objects.new('oth', None); s.collection.objects.link(o); refresh(); bpy.ops.object.select_all(action='DESELECT'); time.sleep(0.05)
+bpy.data.scenes.remove(s); result = [bpy.context.scene.name == bpy.context.window_manager.windows[0].scene.name, len(bpy.data.scenes)]""")
+        lv12 = H.call(mw, "turntable", token=mt, agent="M", agent_key=mkey, collection="Agent_M", views=12, force=True)
+    except Exception as e:
+        oth, lv12 = {"error": repr(e)}, {}
+    check("live window: redrawn while a script or a sheet works in another scene, without a crash",
+          oth.get("ok") and oth["result"].get("result") == [True, 1] and lv12.get("ok") and H.status(mw).get("pid"), (str(oth)[-400:], str(lv12)[:200]))
     # the interpreter the installer registers (pythonw.exe: no console window) really serves MCP over stdio;
     # a pythonw.exe that does not answer falls back to python.exe
     import install as inst

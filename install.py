@@ -106,6 +106,8 @@ def check_blender(path):
         fail(f"{exe} is the Blender launcher; pass blender.exe from the same folder instead.")
     if not exe or not os.path.isfile(exe):
         found = candidates()
+        if path:
+            fail(f"no Blender at {exe} (given with --blender)." + (f" Found on this PC: {found}" if found else ""))
         fail("Blender not found. Install Blender 4.2+ or pass --blender \"C:\\path\\to\\blender.exe\"."
              + (f" Candidates seen: {found}" if found else ""))
     try:

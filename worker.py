@@ -144,14 +144,18 @@ def _now():
     return time.time()
 
 
+def _own_label(p):
+    """The name a session gave its lease; the hub's own, and none at all, say nothing."""
+    return None if p["auto_label"] or p["label"] == "stop" else p["label"]
+
+
 def _gc_leases():
     with LOCK:
         t = _now()
         away = {j["token"] for j in RENDER_JOBS.values() if t - j["at"] < RENDER_JOB_S}  # its picture is being rendered elsewhere
         for tok in [k for k, p in PARTS.items() if p["expires"] <= t and PENDING.get(k, 0) == 0 and k not in away]:
             EXPIRED[tok] = t
-            PARTS.pop(tok)
-            STATUS["ended"] = {"why": "expired", "at": time.time()}
+            STATUS["ended"] = {"why": "expired", "at": time.time(), "label": _own_label(PARTS.pop(tok))}
             for ag in [a for a, o in AGENTS.items() if o == tok]:
                 AGENTS.pop(ag)  # the name stays bound to the agent_key
         for tok in [k for k, v in EXPIRED.items() if t - v > 86400]:
@@ -857,8 +861,9 @@ def cmd_renew(req):
 def cmd_release(req):
     tok = req["token"]
     with LOCK:
-        if PARTS.pop(tok, None):
-            STATUS["ended"] = {"why": "released", "at": time.time()}
+        p = PARTS.pop(tok, None)
+        if p:
+            STATUS["ended"] = {"why": "released", "at": time.time(), "label": _own_label(p)}
         for ag in [a for a, o in AGENTS.items() if o == tok]:
             AGENTS.pop(ag)
     return {"released": True}
@@ -968,7 +973,8 @@ def _live_refresh(force=False):
         if area is None or region is None:
             return
         area.tag_redraw()  # only the 3D view (with the live panel), not the outliner/properties of a big scene
-        with bpy.context.temp_override(window=win, area=area, region=region):
+        # the window's own scene: drawing it while a script (or a picture) overrides the scene crashes Blender
+        with bpy.context.temp_override(window=win, area=area, region=region, scene=win.scene, view_layer=win.view_layer):
             bpy.ops.wm.redraw_timer(type="DRAW_SWAP", iterations=1)
         LIVE["count"] += 1
     except Exception:

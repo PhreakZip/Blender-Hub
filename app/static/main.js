@@ -21,7 +21,7 @@ const models = new Map(); // job id -> {mseq, nodes, mats, key, tris, partial, d
 const cards = new Map();
 const now = () => Date.now() / 1000 + S.skew;
 const jobOf = id => S.jobs.find(j => j.id === id);
-const BG = { 0: srgb('#4a4d52'), 1: srgb('#2a2c30'), 2: srgb('#16181a'), 3: [.537, .547, .566], 4: srgb('#050507') }; // 3 = the hub's grey world (0.25, 0.26, 0.28)
+const STAGES = [srgb('#505358'), srgb('#2a2c30')], BG = { 1: srgb('#2a2c30'), 2: srgb('#16181a'), 3: [.537, .547, .566], 4: srgb('#050507') }; // 3 = the hub's grey world (0.25, 0.26, 0.28)
 
 let R;
 try { R = new Renderer($('#gl'), async id => (await api('blob/' + id)).arrayBuffer(), () => { thumbs(); redraw(); }); }
@@ -95,14 +95,27 @@ function card(j) {
 // ---- the small previews: drawn with the same renderer, only when the model changed
 let thumbTimer = 0;
 function thumbs() { if (!S.open && !thumbTimer) thumbTimer = setTimeout(() => { thumbTimer = 0; drawThumbs(); }, 30); }
+const portrait = b => { const ctr = [0, 1, 2].map(i => (b[0][i] + b[1][i]) / 2), rad = Math.max(Math.hypot(...b[1].map((v, i) => v - b[0][i])) / 2, 1e-3), fov = .6, f = Camera.fit(ctr, rad, fov, 4 / 3); return { eye: f.eye, dir: f.dir, fov, near: Math.max(f.d - rad * 1.3, rad * .02), far: f.d + rad * 1.3 }; };
+// with texture, one grey behind everything would hide the models of that grey: of two, the one this model stands out from
+const lum = (d, i) => [.2126, .7152, .0722].reduce((s, k, c) => { const v = d[i + c] / 255; return s + k * (v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4); }, 0);
+const STAGE_L = STAGES.map(c => lum(c.map(v => v * 255), 0));
+function stage(m, b) {
+  if (m.lit !== m.key && !m.posing && b) {
+    const d = R.sample(m, portrait(b), b); if (!d) return STAGES[m.stage || 0];
+    const sum = [0, 0]; let n = 0;
+    for (let i = 0; i < d.length; i += 4) if (d[i] !== d[0] || d[i + 1] !== d[1] || d[i + 2] !== d[2]) { const l = lum(d, i) + .05; n++; STAGE_L.forEach((s, k) => { s += .05; sum[k] += Math.min(l > s ? l / s : s / l, 1.6); }); }
+    const k = m.stage || 0; if (n && sum[1 - k] > sum[k] * (m.stage === undefined ? 1 : 1.08)) m.stage = 1 - k; else m.stage = k;
+    m.lit = m.key;
+  }
+  return STAGES[m.stage || 0];
+}
 function drawThumbs() {
   if (S.open || document.hidden) return;
   for (const [id, c] of cards) {
     const m = models.get(id); if (!m || !m.nodes.length || c.drawn === m.key) continue;
     for (const n of m.nodes) if (n.g) R.geometry(n.g);
     const b = bounds(m.nodes, R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo); if (!b) continue;
-    const ctr = [0, 1, 2].map(i => (b[0][i] + b[1][i]) / 2), rad = Math.max(Math.hypot(...b[1].map((v, i) => v - b[0][i])) / 2, 1e-3), fov = .6, f = Camera.fit(ctr, rad, fov, 4 / 3);
-    const ok = R.draw(m, { eye: f.eye, dir: f.dir, fov, near: Math.max(f.d - rad * 1.3, rad * .02), far: f.d + rad * 1.3 }, { mode: 0, w: 480, h: 360, bg: BG[0], bounds: b });
+    const bg = stage(m, b), ok = R.draw(m, portrait(b), { mode: 0, w: 480, h: 360, bg, bounds: b });
     c.cv.getContext('2d').drawImage(R.canvas, 0, 0); if (ok) c.drawn = m.key;
     c.shown = c.none.hidden = true;
   }
@@ -127,14 +140,14 @@ function redraw() { if (S.open && !frameAsked) { frameAsked = true; requestAnima
 const size = () => { const c = R.canvas, d = Math.min(devicePixelRatio || 1, 1.5); return [Math.max(1, Math.round(c.clientWidth * d)), Math.max(1, Math.round(c.clientHeight * d)), d]; };
 const visible = m => m.nodes.filter(n => !S.hidden.has(n.id) && !(S.only && !S.only.has(n.id)));
 
-const testing = (j, m) => !!m?.still || !!j && (j.busy || j.history.at(-1)?.cmd) === 'rig_test'; // a motion test: everything moves, and goes back
 function drawModel() {
   const m = models.get(S.open); if (!m || document.hidden) return;
   const [w, h] = size(), b = bounds(visible(m), R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo);
-  if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && testing(jobOf(S.open), m))) { cam.frame(b, false, false); m.framed = m.key; } }
-  const t0 = performance.now(), j = jobOf(S.open), rig = testing(j, m), D = m.diff, k = D && !rig ? Math.max(0, 1 - (t0 - D.at) / 2600) : 0;
+  if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && m.posing)) { cam.frame(b, false, false); m.framed = m.key; } }
+  const t0 = performance.now(), D = m.diff, k = D && !m.posing ? Math.max(0, 1 - (t0 - D.at) / 2600) : 0;
   const tint = k > 0 && S.mode !== 4 ? id => D.add.has(id) ? [.16, .62, .31, .62 * k] : D.mod.has(id) ? [.89, .54, .08, .55 * k] : null : null, sel = S.sel, lit = id => id === sel && S.mode !== 4 ? [.95, .66, .16, .3] : tint ? tint(id) : null;
-  m.whole = R.draw(m, cam.view(), { mode: S.mode, unlit: S.unlit, through: S.through, hidden: S.hidden, only: S.only, tint: lit, selected: sel, w, h, bg: BG[S.mode], bounds: b });
+  const back = S.mode ? null : stage(m, bounds(m.nodes, R.geo, n => n.disp === 'wire') || b);
+  m.whole = R.draw(m, cam.view(), { mode: S.mode, unlit: S.unlit, through: S.through, hidden: S.hidden, only: S.only, tint: lit, selected: sel, w, h, bg: S.mode ? BG[S.mode] : back, bounds: b });
   if (k > 0) redraw();
   if (m.whole) tidy();
   hint();
@@ -253,12 +266,15 @@ async function sync() {
     loading.add(id);
     api('manifest/' + id).then(r => r.json()).then(d => {
       const old = models.get(id), sig = n => n.g + n.m.join() + n.mats.map(k => k || '-').join() + (n.disp || '');
-      const next = { mseq: d.mseq, nodes: d.nodes, mats: d.mats, tris: d.tris, count: d.nodes.length, partial: d.partial, omitted: d.omitted, bad: d.bad, sigs: new Map(d.nodes.map(n => [n.id, sig(n)])), posing: d.posing, still: d.posing || old?.posing, framed: old?.framed, whole: old?.whole, diff: old?.diff };
+      const next = { mseq: d.mseq, nodes: d.nodes, mats: d.mats, tris: d.tris, count: d.nodes.length, partial: d.partial, omitted: d.omitted, bad: d.bad, sigs: new Map(d.nodes.map(n => [n.id, sig(n)])), posing: d.posing, before: d.posing && old ? old.posing ? old.before : { sigs: old.sigs } : null, stage: old?.stage, framed: old?.framed, whole: old?.whole, diff: old?.diff };
       next.key = [...next.sigs].map(x => x.join('=')).join('|'); if (next.key.length > 200) next.key = hash(next.key);
-      if (old && old.key === next.key) { old.mseq = next.mseq; old.posing = next.posing; return; }
-      if (old) {
-        const add = new Set(), mod = new Set(); for (const [k, s] of next.sigs) if (!old.sigs.has(k)) add.add(k); else if (old.sigs.get(k) !== s) mod.add(k);
-        if (add.size + mod.size) { next.diff = { at: performance.now(), add, mod }; if (S.follow && id === S.open && !testing(jobOf(id), next)) setTimeout(() => { cam.touched = true; cam.frame(bounds(next.nodes.filter(n => add.has(n.id) || mod.has(n.id)), R.geo)); }, 260); }
+      if (old && old.key === next.key && !old.posing === !next.posing) { old.mseq = next.mseq; return; }
+      // a motion test moves everything and puts it back: what comes after it is compared with what was there before it
+      const was = !old || next.posing ? null : old.posing ? old.before : old;
+      if (was) {
+        const add = new Set(), mod = new Set(); for (const [k, s] of next.sigs) if (!was.sigs.has(k)) add.add(k); else if (was.sigs.get(k) !== s) mod.add(k);
+        if (add.size + mod.size) { next.diff = { at: performance.now(), add, mod }; if (S.follow && id === S.open) setTimeout(() => { cam.touched = true; cam.frame(bounds(next.nodes.filter(n => add.has(n.id) || mod.has(n.id)), R.geo)); }, 260); }
+        else if (old.posing && old.framed) next.framed = next.key;
       }
       models.set(id, next); render(); thumbs(); redraw();
     }).then(() => misses.delete(id), () => misses.set(id, (misses.get(id) || 0) + 1)).finally(() => { loading.delete(id); const j = jobOf(id); if (j && j.mseq > (models.get(id)?.mseq ?? 0)) setTimeout(sync, Math.min(400 * 3 ** (misses.get(id) || 0), 15000)); });
