@@ -548,6 +548,22 @@ for o in coll.all_objects:
     mats = {v["name"]: v for v in m["mats"].values()}
     check("materials: painted, packed, disk, float and emissive", all(mats[k]["base"]["a"].get("tex") for k in ("m_painted", "m_packed", "m_disk", "m_hdr"))
           and mats["glow"]["emit"]["s"] == 3 and not any(v.get("approx") for v in mats.values()), mats)
+    run(H, "l1", t, """im = bpy.data.images['painted'] if 'painted' in bpy.data.images else bpy.data.images[0]
+for k in ('ramp', 'hue', 'gamma', 'curves'):
+    mt = bpy.data.materials.new('q_' + k); mt.use_nodes = True; nt = mt.node_tree; p = nt.nodes['Principled BSDF']
+    if k == 'ramp':
+        a = nt.nodes.new('ShaderNodeTexNoise'); b = nt.nodes.new('ShaderNodeValToRGB'); e = b.color_ramp.elements; e[0].color = (.05, .02, .01, 1); e[1].color = (.25, .1, .03, 1); nt.links.new(a.outputs[0], b.inputs[0])
+    else:
+        a = nt.nodes.new('ShaderNodeTexImage'); a.image = im; b = nt.nodes.new({'hue': 'ShaderNodeHueSaturation', 'gamma': 'ShaderNodeGamma', 'curves': 'ShaderNodeRGBCurve'}[k]); nt.links.new(a.outputs[0], b.inputs['Color'])
+    nt.links.new(b.outputs[0], p.inputs['Base Color'])
+    bpy.ops.mesh.primitive_cube_add(size=.1, location=(9, 9, 9)); o = bpy.context.object; o.name = 'q_' + k; o.data.materials.append(mt)""")
+    time.sleep(1)
+    q = {v["name"]: v["base"]["a"] for v in ask(hub, w, cmd="live_watch", level="full", since=0)["manifest"]["mats"].values() if v["name"].startswith("q_")}
+    check("a colour ramp gives its mean colour; an image keeps through hue, gamma and curves", len(q) == 4 and .1 < q["q_ramp"]["c"][0] < .2 and q["q_ramp"]["c"][2] < .03
+          and all(q["q_" + k].get("tex") for k in ("hue", "gamma", "curves")), q)
+    run(H, "l1", t, "for k in ('ramp', 'hue', 'gamma', 'curves'):\n    o = bpy.data.objects['q_' + k]; me = o.data; bpy.data.objects.remove(o); bpy.data.meshes.remove(me); bpy.data.materials.remove(bpy.data.materials['q_' + k])")
+    time.sleep(1)
+    r = ask(hub, w, cmd="live_watch", level="full", since=0)
     raw = blob(hub, w, mats["m_painted"]["base"]["a"]["tex"])
     check("painted image travels as raw pixels, bottom row first", raw[:4] == b"BHI1" and struct.unpack("<2I", raw[4:12]) == (64, 64) and len(raw) == 12 + 64 * 64 * 4)
     check("a blob leaves the worker once", blob(hub, w, mats["m_painted"]["base"]["a"]["tex"]) is None)
@@ -777,6 +793,24 @@ def part_server(hub, H):
             back += json.loads(http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1])["jobs"]
             time.sleep(0.5)
         check("a removed card stays away when its Blender closes and the app restarts", ok and not back, back[:1])
+        # the app closes first, then that Blender: the card still has the last photo and the last step
+        H.start_worker("s3")
+        t = H.call("s3", "lease", label="Chest", mode="exclusive")["result"]["token"]
+        H.call("s3", "exec", token=t, agent="Ana", code="bpy.ops.mesh.primitive_cube_add()", note="body")
+        one(lambda js: js and js[0]["mseq"] and js[0]["history"])
+        H.call("s3", "turntable", token=t, agent="Ana", views=2, size=64)
+        H.call("s3", "exec", token=t, agent="Ana", code="result = 1", note="last check")
+        H.call("s3", "release", token=t)
+        ok = one(lambda js: js and js[0]["sheet"] and js[0]["history"][-1].get("note") == "last check" and not js[0]["labels"])
+        was = seen["j"]
+        time.sleep(4.5)
+        p.kill()
+        p.wait()
+        H.stop_worker("s3")
+        p = subprocess.Popen([sys.executable, os.path.join(ROOT, "app", "server.py"), "--serve", "--state", STATE], stdout=subprocess.PIPE, text=True)
+        p.stdout.readline()
+        back = one(lambda js: js and js[0]["id"] == was["id"] and js[0]["state"] != "on")
+        check("closed before its Blender, the app still knows the last photo and step", ok and back and seen["j"]["sheet"] and [e.get("note") for e in seen["j"]["history"]] == [e.get("note") for e in was["history"]], (ok, back, seen["j"], was))
     finally:
         with contextlib.suppress(Exception):
             p.kill()
@@ -1187,6 +1221,18 @@ for s, y in (("L", 1), ("R", -1)):
             b2("UpperLeg." + s, (1, 1, 1.21), (0, y * .5, 2.105)), b2("LowerLeg." + s, (1, 1, 1.2), (0, y * .5, .9)), b2("Foot." + s, (1, 1, .3), (0, y * .5, .15))]
 skin(r, *obs)
 """
+TWISTED = """
+def twist(name, sec, z0, z1, turns, g, steps=60):
+    bm = bmesh.new(); rings = []
+    for i in range(steps + 1):
+        a = turns * math.tau * i / steps
+        rings.append([bm.verts.new((x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a), z0 + (z1 - z0) * i / steps)) for x, y in sec])
+    for p, q in zip(rings, rings[1:]):
+        for i in range(len(sec)): bm.faces.new((p[i], p[(i + 1) % len(sec)], q[(i + 1) % len(sec)], q[i]))
+    bm.faces.new(rings[0][::-1]); bm.faces.new(rings[-1])
+    me = bpy.data.meshes.new(name); bm.to_mesh(me); bm.free(); o = bpy.data.objects.new(name, me); bpy.context.scene.collection.objects.link(o)
+    o.vertex_groups.new(name=g).add(range(len(me.vertices)), 1, "REPLACE"); return o
+"""
 TWO = """
 x, y = args.get("at", (0, 0)); g = args.get("gap", 0); w = args.get("w", (1, 1))
 r = rig([("Up", None, (x, y, 3)), ("Low", "Up", (x, y, 2))]); r.name = "Rig"
@@ -1281,6 +1327,14 @@ JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), 
     ('a stick under a glass canopy', 'r = rig([("Hull", None, (0, 0, 0)), ("Can", "Hull", (-1, 0, .5)), ("Stick", "Hull", (0, 0, .5))]); skin(r, box("hull", (3, 1.6, 1), (0, 0, 0), "Hull"), box("console", (.3, .6, .5), (.45, 0, .7), "Hull"), box("stick", (.08, .08, .6), (0, 0, .8), "Stick"), cyl("can", .8, 1.4, (0, 0, 1.1), "Can"))', {}, ['Stick y0..60'], ['Hull>Stick'], None),
     ('a head in a glass helmet', UNION + 'r = rig([("Torso", None, (0, 0, 0)), ("Head", "Torso", (0, 0, 1.1)), ("Helm", "Torso", (0, 0, 1))]); m = box("torso", (1, .6, 1), (0, 0, .5), "Torso"); joined(m, box("neck", (.2, .2, .2), (0, 0, 1.05)), g="Torso"); skin(r, m, box("head", (.5, .5, .5), (0, 0, 1.42), "Head"), cyl("helm", 1, 1.6, (0, 0, 1.6), "Helm"))', {}, ['Head y0..70'], ['Torso>Head'], None),
     ('rod with a piston head inside and a clevis outside', UNION + 'r = rig([("Base", None, (0, 0, 0)), ("Rod", "Base", (0, 0, 1.2))]); m = cyl("m", .06, .85, (0, 0, 1.275), "Rod"); joined(m, cyl("head", .17, .15, (0, 0, .875), "Rod"), g="Rod"); joined(m, cyl("eye", .15, .29, (0, 0, 1.755), "Rod"), g="Rod"); skin(r, cyl("base", .2, 1.2, (0, 0, .6), "Base"), m)', {}, ['Rod mz-0.7..0'], ['Base>Rod'], (-0.43, -0.38)),
+    *[(f"legs of a blocky character, parts {-g} into each other", R15, {"gap": g}, ["UpperLeg.L y-70..70"], None, None) for g in (0.0, -.01, -.03)],
+    ('... mounted in a hip', UNION + 'r = rig([("Hip", None, (0, 0, 0)), ("Base", "Hip", (0, 0, 0)), ("Rod", "Base", (0, 0, 1.2))]); m = cyl("m", .06, .85, (0, 0, 1.275), "Rod"); joined(m, cyl("head", .17, .15, (0, 0, .875), "Rod"), g="Rod"); joined(m, cyl("eye", .15, .29, (0, 0, 1.755), "Rod"), g="Rod"); skin(r, box("hip", (1, 1, .9), (0, 0, .45), "Hip"), cyl("base", .2, 1.2, (0, 0, .6), "Base"), m)', {}, ['Rod mz-0.7..0', 'Rod mz-0.7'], ['Base>Rod'], (-0.43, -0.38)),
+    ('a stick under a half dome let into its hull', 'r = rig([("Hull", None, (0, 0, 0)), ("Can", "Hull", (-1, 0, .5)), ("Stick", "Hull", (0, 0, .5))]); c = cyl("can", .8, 1.4, (0, 0, 1.1), "Can"); m = bpy.data.materials.new("glass"); m.diffuse_color = (1, 1, 1, .3 if args["glass"] else 1); c.data.materials.append(m); skin(r, box("hull", (3, 1.6, 1), (0, 0, 0), "Hull"), box("console", (.3, .6, .5), (.45, 0, .7), "Hull"), box("stick", (.08, .08, .8), (0, 0, .7), "Stick"), c)', {"glass": True}, ['Stick y0..60'], ['Hull>Stick'], None),
+    *[(f"a {n} that goes back in", TWISTED + 'r = rig([("G", None, (0, 0, 0)), ("D", "G", (0, 0, 1))]); skin(r, box("house", (.6, .6, 1), (0, 0, .5), "G"), twist("d", args["sec"], .6, 2, args["turns"], "D"))', {"sec": sec, "turns": k}, ["D mz-0.4..0", "D mz-0.4"], None, None) for n, k, sec in (
+        ("twisted square bar", 1, [(.08, .08), (-.08, .08), (-.08, -.08), (.08, -.08)]), ("spiral drill", 3, [(r * math.cos(a), r * math.sin(a)) for a, r in ((i * math.pi / 6, .1 if i % 4 < 2 else .06) for i in range(12))]))],
+    ('a twisted bar with a collar', TWISTED + UNION + 'r = rig([("G", None, (0, 0, 0)), ("D", "G", (0, 0, 1))]); m = twist("d", [(.08, .08), (-.08, .08), (-.08, -.08), (.08, -.08)], .6, 2, 1, "D"); joined(m, box("collar", (.3, .3, .1), (0, 0, 1.25)), g="D"); skin(r, box("house", (.6, .6, 1), (0, 0, .5), "G"), m)', {}, ['D mz-0.4..0'], ['G>D'], (-0.21, -0.18)),
+    *[(f"a door that lifts into a frame of three boxes, lintel {w} wide", 'r = rig([("W", None, (0, 0, 0)), ("D", "W", (0, 0, 1))]); obs = [box("wl", (.4, .3, 3.8), (-1.2, 0, 1.9), "W"), box("wr", (.4, .3, 3.8), (1.2, 0, 1.9), "W"), box("lint", (args["w"], .3, 1.8), (0, 0, 2.9), "W")]; [o.select_set(o in obs) for o in bpy.context.scene.objects]; bpy.context.view_layer.objects.active = obs[0]; bpy.ops.object.join(); skin(r, obs[0], box("door", (2.08, .1, 2.1), (0, 0, 1.05), "D"))', {"w": w}, ["D mz0..1.6"], None, None) for w in (2.0, 2.2)],
+    ('a barrel whose mantlet is a loose box of the turret', 'r = rig([("T", None, (0, 0, 0)), ("B", "T", (.7, 0, 1))]); skin(r, box("tur", (1.4, 1, .5), (0, 0, 1), "T"), box("mant", (.2, .3, .3), (.78, 0, 1), "T"), cyl("bar", .05, 1.2, (1.4, 0, 1), "B", (0, math.pi / 2, 0)))', {}, ['B mx-0.3..0'], None, None),
     ('... square, in one pose', UNION + 'r = rig([("Base", None, (0, 0, 0)), ("Rod", "Base", (0, 0, 1.2))]); m = box("m", (.1, .1, .85), (0, 0, 1.275), "Rod"); joined(m, box("head", (.32, .32, .15), (0, 0, .875), "Rod"), g="Rod"); joined(m, box("eye", (.24, .24, .29), (0, 0, 1.755), "Rod"), g="Rod"); skin(r, box("base", (.4, .4, 1.2), (0, 0, .6), "Base"), m)', {}, ['Rod mz-0.7'], ['Base>Rod'], None),
     ('... that only slides', UNION + 'r = rig([("Base", None, (0, 0, 0)), ("Rod", "Base", (0, 0, 1.2))]); m = cyl("m", .06, .85, (0, 0, 1.275), "Rod"); joined(m, cyl("head", .17, .15, (0, 0, .875), "Rod"), g="Rod"); skin(r, cyl("base", .2, 1.2, (0, 0, .6), "Base"), m)', {}, ['Rod mz-0.7..0'], None, None),
     ('the handle of a drawer, pushed in', UNION + 'r = rig([("Dr", None, (0, 0, 0)), ("Han", "Dr", (0, -.7, 0))]); m = box("bar", (.44, .04, .04), (0, -.7, 0), "Han"); [joined(m, box("p", (.04, .3, .04), (x, -.57, 0), "Han"), g="Han") for x in (-.2, .2)]; skin(r, box("dr", (1, 1, .5), (0, 0, 0), "Dr"), m)', {}, ['Han my0..0.4'], ['Dr>Han'], (0.16, 0.19)),
@@ -1329,6 +1383,16 @@ r = rig([("Body", None, (0, 0, 2.2)), ("Up", "Body", (1.1, 0, 3.6)), ("Lo", "Up"
     t0 = time.time()
     r = H.rig_test("j1", token=t, moves=["Up y0..80"])["result"]
     check("300 rivets a part do not take the time away", "cut" not in r and time.time() - t0 < 20, (round(time.time() - t0, 1), r))
+    # sliders of every size past the edge of their block: an answer for each, never an error
+    odd = []
+    for w in (.06, .1, .16, .24):
+        for sunk in (.03, .08, .12, .2):
+            for d in (0, .05):
+                run(H, "j1", t, RIG + f'r = rig([("A", None, (0, 0, 0)), ("B", "A", (0, .3, 1))]); skin(r, box("a", (1, 1, 1), (0, 0, .5), "A"), box("b", ({w}, {w}, .4), (0, {.35 - d}, {1.2 - sunk}), "B"))')
+                r = H.rig_test("j1", token=t, moves=["B my0..0.4"])
+                if not r["ok"] or not r["result"]["ok"] and "cross" not in r["result"]:
+                    odd.append((w, sunk, d, r))
+    check("32 sliders past an edge are all answered", not odd, odd[:2])
     # a full turn past thin things
     import random
     rnd, miss = random.Random(5), []
