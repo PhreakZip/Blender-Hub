@@ -1192,6 +1192,21 @@ r = rig([("Frame", None, (0, 0, 0)), ("Door", "Frame", (-.5, .05, 0))]); f = box
 m = f.modifiers.new("b", "BOOLEAN"); m.object = c; m.solver = "EXACT"; bpy.context.view_layer.objects.active = f; bpy.ops.object.modifier_apply(modifier="b"); bpy.data.objects.remove(c)
 f.vertex_groups.new(name="Frame").add(range(len(f.data.vertices)), 1, "REPLACE"); g = args.get("gap", 0); skin(r, f, box("leaf", (1 - g, .1, 2 - g), (0, 0, 1), "Door"))
 """
+RAM = 'r = rig([("Frame", None, (0, 0, 0)), ("Ram", "Frame", (0, 0, 2))]); a = box("Frame", (1.6, 1, .4), (0, 0, 2.2)); joined(a, box("back", (.3, 1, 2.4), (-.95, 0, 1.2)), box("table", (1.6, 1, .5), (0, 0, .25)), g="Frame"); skin(r, a, box("ram", (.3, .3, 1), (0, 0, args["z"]), "Ram"))'
+UNION = """
+def joined(a, *more, g=None):
+    for o in more:
+        m = a.modifiers.new("b", "BOOLEAN"); m.operation = "UNION"; m.object = o; m.solver = "EXACT"; bpy.context.view_layer.objects.active = a; bpy.ops.object.modifier_apply(modifier="b"); bpy.data.objects.remove(o)
+    a.vertex_groups.clear(); a.vertex_groups.new(name=g).add(range(len(a.data.vertices)), 1, "REPLACE"); return a
+"""
+HYDRAULIC = """
+k = args["inside"]; r = rig([("Thigh", None, (0, 0, 2)), ("Shin", "Thigh", (0, 0, 1)), ("Cyl", "Thigh", (-.3, 0, 1.8)), ("Rod", "Shin", (-.3, 0, .1))])
+skin(r, box("thigh", (.2, .2, .9), (0, 0, 1.55), "Thigh"), box("shin", (.2, .2, .9), (0, 0, .45), "Shin"), cyl("cyl", .1, .8, (-.3, 0, 1.4), "Cyl"), cyl("rod", .05, .9 + k, (-.3, 0, .1 + (.9 + k) / 2), "Rod"))
+for a, b, ax in (("Cyl", "Rod", "TRACK_NEGATIVE_Y"), ("Rod", "Cyl", "TRACK_Y")):
+    bpy.context.view_layer.update(); w = r.pose.bones[a]; up = (r.data.bones[a].matrix_local.to_3x3().inverted() @ (r.data.bones[b].head_local - r.data.bones[a].head_local)).normalized()
+    i = max(range(3), key=lambda i: abs(up[i])); c = w.constraints.new("DAMPED_TRACK"); c.target = r; c.subtarget = b; c.track_axis = ("TRACK_" if up[i] > 0 else "TRACK_NEGATIVE_") + "XYZ"[i]
+"""
+LEAVES = DOOR.replace("skin(r, f, box(", "leaf = box(").replace('"Door"))', '"Door"); leaf.scale.x = -1; skin(r, f, leaf)')
 JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), clear range of the first move or None
     ("two blocks", TWO, {}, ["Low y0..90"], None, None), ("two blocks elsewhere", TWO, {"at": (.3, .7)}, ["Low y0..90"], None, None), ("two blocks, third place", TWO, {"at": (0, 1.5)}, ["Low y0..90"], None, None),
     ("two blocks, gap .01", TWO, {"gap": .01}, ["Low y0..90"], None, None), ("two blocks, gap .03", TWO, {"gap": .03}, ["Low y-90..0"], None, None), ("bent to 110", TWO, {}, ["Low y0..110"], None, None),
@@ -1213,6 +1228,22 @@ JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), 
     ("piston bent out of its cylinder", PISTON, {"out": .1}, ["Rod y0..60"], ["Base>Rod"], (0, 25)),
     ("piston pushed out sideways", PISTON, {"out": 0}, ["Rod mx0..0.4"], ["Base>Rod"], None),
     *[(f"magazine, {o} out", 'r = rig([("Grip", None, (0, 0, 0)), ("Mag", "Grip", (0, 0, 0))]); o = args["out"]; skin(r, box("grip", (.4, .25, 1), (0, 0, .5), "Grip"), box("mag", (.2, .1, .6), (0, 0, .3 - o), "Mag"))', {"out": o}, ["Mag mz-0.5..0"], None, None) for o in (0, .01, .05, .1)],
+    ("rod out of the closed bottom", 'r = rig([("Base", None, (0, 0, 0)), ("Rod", "Base", (0, 0, 1.2))]); skin(r, cyl("base", .15, 1.2, (0, 0, .6), "Base"), cyl("rod", .08, 1.1, (0, 0, .7), "Rod"))', {}, ["Rod mz-0.6..0"], ["Base>Rod"], (-.17, -.13)),
+    ("press down to its table", UNION + RAM, {"z": 1.9}, ["Ram mz-0.85..0"], None, None), ("press through its table", UNION + RAM, {"z": 1.9}, ["Ram mz-1.2..0"], ["Frame>Ram"], (-.92, -.88)),
+    ("ram that already rests on the table", UNION + RAM, {"z": 1}, ["Ram mz-0.4..0"], ["Frame>Ram"], (-.03, 0)),
+    ("magazine with a stock under it", UNION + 'r = rig([("Gun", None, (0, 0, 0)), ("Mag", "Gun", (0, 0, 1))]); g = box("Gun", (.4, .25, 1), (0, 0, 1.5)); joined(g, box("b", (.3, .25, 1.9), (-.3, 0, 1.05)), box("foot", (.9, .25, .2), (0, 0, .2)), g="Gun"); skin(r, g, box("mag", (.2, .1, .6), (0, 0, 1.25), "Mag"))', {}, ["Mag mz-0.9..0"], ["Gun>Mag"], (-.68, -.62)),
+    ("magazine through the top", 'r = rig([("Grip", None, (0, 0, 0)), ("Mag", "Grip", (0, 0, 0))]); skin(r, box("grip", (.4, .25, .69), (0, 0, .345), "Grip"), box("mag", (.2, .1, .6), (0, 0, .3), "Mag"))', {}, ["Mag mz0..0.4"], ["Grip>Mag"], (.07, .11)),
+    ("a flat blade twisted in the arm", 'r = rig([("Arm", None, (0, 0, 1)), ("Blade", "Arm", (0, 0, 1))]); skin(r, box("arm", (1.2, .3, .12), (0, 0, 1), "Arm"), box("blade", (1, .22, .03), (.15, 0, 1), "Blade"))', {}, ["Blade x0..90"], ["Arm>Blade"], (15, 35)),
+    ("... and slid out of it", 'r = rig([("Arm", None, (0, 0, 1)), ("Blade", "Arm", (0, 0, 1))]); skin(r, box("arm", (1.2, .3, .12), (0, 0, 1), "Arm"), box("blade", (1, .22, .03), (.15, 0, 1), "Blade"))', {}, ["Blade mx-0.2..0.8"], None, None),
+    ("a round shaft turning in its housing", PISTON, {"out": .3}, ["Rod z0..180"], None, None),
+    ("rod nearly all out, going in", PISTON, {"out": .75}, ["Rod mz-0.73..0"], None, None),
+    *[(f"hydraulic leg, {k} inside", HYDRAULIC, {"inside": k}, ["Shin y0..50"], None, None) for k in (.1, .2, .3, .35)],
+    ("trap spikes going in", 'r = rig([("Base", None, (0, 0, 0)), ("Sp", "Base", (0, 0, .5))]); skin(r, box("base", (2, 2, .8), (0, 0, .4), "Base"), *[cyl(f"s{i}", .06, .6, (i % 4 * .4 - .6, i // 4 * .4 - .6, .85), "Sp", n=6) for i in range(16)])', {}, ["Sp mz-0.4..0"], None, None),
+    *[(f"drawer {w} wide", 'r = rig([("Cab", None, (0, 0, 0)), ("Drawer", "Cab", (0, 0, .5))]); skin(r, box("cab", (.8, .5, 1), (0, 0, .5), "Cab"), box("drawer", (args["w"], .42, .2), (0, -.05, .5), "Drawer"))', {"w": w}, ["Drawer my-0.35..0"], None, None) for w in (.5, .7)],
+    ("drawer pushed sideways", 'r = rig([("Cab", None, (0, 0, 0)), ("Drawer", "Cab", (0, 0, .5))]); skin(r, box("cab", (.8, .5, 1), (0, 0, .5), "Cab"), box("drawer", (.5, .42, .2), (0, -.05, .5), "Drawer"))', {}, ["Drawer mx0..0.4"], ["Cab>Drawer"], None),
+    ("button", 'r = rig([("Pan", None, (0, 0, 0)), ("Btn", "Pan", (0, 0, 1))]); skin(r, box("pan", (1, 1, .4), (0, 0, .8), "Pan"), cyl("btn", .1, .1, (0, 0, .99), "Btn"))', {}, ["Btn mz-0.03..0"], None, None),
+    ("elbow with its pivot in the wrong place", 'r = rig([("Up", None, (0, 0, 1)), ("Low", "Up", (1, 0, 1.5))]); skin(r, cyl("up", .15, 1, (.5, 0, 1), "Up", (0, math.pi / 2, 0)), cyl("low", .14, 1, (1.5, 0, 1), "Low", (0, math.pi / 2, 0)))', {}, ["Low y-90..0"], ["open"], None),
+    ("mirrored door", LEAVES, {}, ["Door z0..90"], None, None),
     ("trap spikes", 'r = rig([("Base", None, (0, 0, 0)), ("Sp", "Base", (0, 0, .5))]); skin(r, box("base", (2, 2, .8), (0, 0, .4), "Base"), *[cyl(f"s{i}", .06, .6, (i % 4 * .4 - .6, i // 4 * .4 - .6, .5), "Sp", n=6) for i in range(16)])', {}, ["Sp mz0..0.5"], None, None),
     ("door that fits exactly", DOOR, {}, ["Door z0..90"], None, None), ("door with a gap", DOOR, {"gap": .01}, ["Door z0..90"], None, None), ("door against its frame", DOOR, {}, ["Door z-90..0"], ["Frame>Door"], (-10, 0)),
     ("boom and a wall far away", 'r = rig([("Post", None, (0, 0, 0)), ("Boom", "Post", (0, 0, 1))]); skin(r, box("post", (.3, .3, .8), (0, 0, .4), "Post"), box("boom", (6, .15, .15), (3, 0, 1), "Boom")); box("wall", (3, .2, 2), (0, 4.5, 1))', {}, ["Boom z0..90"], ["Boom>wall"], (40, 89)),
@@ -1236,7 +1267,9 @@ def part_joints(hub, H):
         r = r.get("result") or r
         got = sorted(x.split(" ")[0] for x in r.get("cross", []))
         want = sorted(bad or [])
-        ok = (set(want) - {"+"} <= set(got) if "+" in want else [sorted(x.split(">")) for x in got] == [sorted(x.split(">")) for x in want]) and r.get("ok") == (not bad) and "open" not in r
+        apart = want == ["open"]
+        want = [] if apart else want
+        ok = (set(want) - {"+"} <= set(got) if "+" in want else [sorted(x.split(">")) for x in got] == [sorted(x.split(">")) for x in want]) and r.get("ok") == (not bad) and ("open" in r) == apart
         if ok and rng:
             m = re.search(r"([\d.-]+)\.\.([\d.-]+) of", r["clear"][0])
             ok = bool(m) and rng[0] <= max((float(m.group(1)), float(m.group(2))), key=abs) <= rng[1]
@@ -1252,6 +1285,19 @@ def part_joints(hub, H):
             if r["ok"]:
                 miss.append((w, round(math.degrees(a), 2), round(d, 2)))
     check("thin blades and thin posts at any angle", len(miss) == 0, miss)
+    miss = []
+    for w, n in ((.02, 8), (.03, 8), (.03, 16)):
+        for _ in range(8):
+            a, d = rnd.uniform(0, math.tau), rnd.uniform(1, 2.9)
+            run(H, "j1", t, RIG + f'r = rig([("Base", None, (0, 0, 0)), ("Fan", "Base", (0, 0, 2))]); skin(r, box("blade", (3, {w}, .3), (1.5, 0, 2), "Fan"), cyl("post", {w / 2}, 3, ({d * math.cos(a)}, {d * math.sin(a)}, 1.5), "Base", n={n}))')
+            r = H.rig_test("j1", token=t, moves=["Fan spin(0,0,1)"])["result"]
+            if r["ok"]:
+                miss.append((w, n, round(math.degrees(a), 2), round(d, 2)))
+    check("round posts too", len(miss) == 0, miss)
+    run(H, "j1", t, RIG + 'r = rig([("Skull", None, (0, 0, 2)), ("Jaw", "Skull", (-.5, 0, 1.9))]); obs = [box("skull", (1.2, 1, .7), (0, 0, 2.4), "Skull"), box("jaw", (1.1, .9, .2), (.04, 0, 1.85), "Jaw")]\nfor o in obs:\n    m = o.modifiers.new("s", "SUBSURF"); m.subdivision_type = "SIMPLE"; m.levels = 6\n    bpy.context.view_layer.objects.active = o; bpy.ops.object.modifier_apply(modifier="s")\nskin(r, *obs)')
+    t0 = time.time()
+    r = H.rig_test("j1", token=t, moves=["Jaw y0..35", "Jaw y0..20, Jaw z3"])["result"]
+    check("a jaw of 49,000 triangles is quick", r["ok"] and time.time() - t0 < 12, (time.time() - t0, r))
     run(H, "j1", t, RIG + R15)
     r = H.rig_test("j1", token=t, moves=["UpperLeg.L y-60..60"])["result"]
     check("the floor is told apart from a crossing", r["ok"] and "all (floor at" in r["clear"][0] and "ground" in r, r)
