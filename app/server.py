@@ -123,13 +123,13 @@ def _blob_path(bid):
     return os.path.join(CACHE, "blobs", bid[2:4], bid)
 
 
-FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?![ (])(?:(?!\.[A-Za-z]\w{1,5}[\s,;.)]| \((?!x86))[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
+FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?![ (])(?:(?!\.[A-Za-z]\w{1,5}[\s,;.)]| \((?![^()\\/]*\)[^\\/]*[\\/]))[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
 
 
 def _no_folders(text):
     """Error messages and notes may quote files: only the last name of a path goes to the page."""
     last = lambda m: re.split(r"[\\/]+", m.group(0))[-2] + "/" if m.group(1) is not None else ""  # it ends in a folder
-    return FOLDER_RE.sub(last, text) if isinstance(text, str) else text
+    return re.sub(r"\b[A-Za-z]:[\\/]+", "", FOLDER_RE.sub(last, text)) if isinstance(text, str) else text
 
 
 def _public(name, st):
@@ -196,7 +196,7 @@ class Bench:
                 continue
             self.jobs[jid] = {"pub": d["pub"], "manifest": d.get("manifest"), "mseq": 1 if d.get("manifest") else 0,
                               "state": "closed", "sheet": d.get("sheet"),
-                              "end": d.get("end") or max([d["pub"].get("last_at") or 0] + [e.get("at") or 0 for e in d["pub"].get("history") or []]) or None, "born": d.get("born"), "label": d.get("label")}
+                              "end": max([d.get("end") or 0, d["pub"].get("last_at") or 0] + [e.get("at") or 0 for e in d["pub"].get("history") or []]) or None, "born": d.get("born"), "label": d.get("label")}
         self._prune()
 
     def _drop_file(self, jid):
@@ -282,7 +282,7 @@ class Bench:
             j = self.jobs.setdefault(jid, {"pub": None, "manifest": None, "mseq": 0, "state": None, "sheet": None,
                                            "born": w.get("started")})
             if state == "on":
-                j["misses"] = 0
+                j["misses"], j["end"] = 0, None
                 j["pub_full"] = pub
                 j["label"] = next((p["label"] for p in pub["labels"] if p["label"]), None) or j.get("label") or (pub["ended"] or {}).get("label")
                 pic = st.get("picture")

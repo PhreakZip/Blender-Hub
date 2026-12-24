@@ -744,7 +744,8 @@ def part_server(hub, H):
         for x, want in (("salvo em C:/proj/robo.blend, tampa/base ajustada", "salvo em robo.blend, tampa/base ajustada"), (r"exportado C:\Users\Someone\kits\robo.blend e braco/antebraco", "exportado robo.blend e braco/antebraco"),
                         ("salvo em C:/Users/Someone/Secret Project/", "salvo em Secret Project/"), ("C:/kits/v1.2 final/robo.blend", "robo.blend"),
                         ("salvo em C:/proj/robo.blend. Tampa/base ok", "salvo em robo.blend. Tampa/base ok"), ("kit em C:/kits/novo (torre/muro)", "kit em novo (torre/muro)"), ("C:/a/b/ e depois c/d", "b/ e depois c/d"),
-                        ("C:/Program Files (x86)/Tool/x.png", "x.png")):
+                        ("C:/Program Files (x86)/Tool/x.png", "x.png"),
+                        ("kit em C:/kits (torre/muro)", "kit em kits (torre/muro)"), ("abrindo C:/Projeto Secreto (novo)/robo.blend", "abrindo robo.blend"), ("abrindo C:/Users/Fulano/Modelos (novo)/robo.blend", "abrindo robo.blend")):
             check(f"a path in a note: {want}", server._no_folders(x) == want, server._no_folders(x))
         for x in plain + ["salvando em C:/Users/Someone/Secret Project/robo.blend"]:
             H.call("s2", "exec", token=t, agent="Ana", code="bpy.ops.mesh.primitive_cube_add()", note=x)
@@ -1275,6 +1276,14 @@ JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), 
     ('panel with its pivot far from the joint', 'r = rig([("B", None, (0, 0, 0)), ("P", "B", (.88, 0, 1))]); skin(r, box("block", (1, 1, .3), (0, 0, 1), "B"), box("panel", (.8, .8, .06), (.9, 0, 1), "P"))', {}, ['P y0..90'], ['open'], None),
     ('mast of three pieces going in', 'r = rig([("Out", None, (0, 0, 0)), ("Mid", "Out", (0, 0, 1)), ("In", "Mid", (0, 0, 1.75))]); skin(r, box("a", (.4, .4, 1), (0, 0, .5), "Out"), box("b", (.3, .3, .95), (0, 0, 1.275), "Mid"), box("c", (.2, .2, .9), (0, 0, 2), "In"))', {}, ['Mid mz-0.7..0, In mz-0.7..0'], None, None),
     ('barrel that recoils through its mantlet', 'r = rig([("Tur", None, (0, 0, 0)), ("Gun", "Tur", (.6, 0, 1.3)), ("Rec", "Gun", (.7, 0, 1.3))]); skin(r, box("tur", (1.4, 1.2, .5), (0, 0, 1.3), "Tur"), cyl("mantlet", args["r"], .5, (.7, 0, 1.3), "Gun", (math.pi / 2, 0, 0)), cyl("barrel", .06, 1.6, (1.55, 0, 1.3), "Rec", (0, math.pi / 2, 0)))', {'r': 0.18}, ['Rec mx-0.25..0'], None, None),
+    ('a rig in a closed room, its foot in the floor', 'r = rig([("Base", None, (0, 0, 0)), ("Arm", "Base", (.4, 0, 2))]); skin(r, box("post", (.3, .3, 2), (0, 0, 1), "Base"), box("arm", (.2, .2, 1), (.4, 0, 1.5), "Arm"), box("room", (12, 12, 8), (0, 0, 4 + args["z"]), "Base") if args["z"] < 1 else box("far", (.1, .1, .1), (5, 5, 0), "Base"))', {'z': 0.01}, ['Arm y0..60'], ['Base>Arm'], None),
+    ('a stick under a glass canopy', 'r = rig([("Hull", None, (0, 0, 0)), ("Can", "Hull", (-1, 0, .5)), ("Stick", "Hull", (0, 0, .5))]); skin(r, box("hull", (3, 1.6, 1), (0, 0, 0), "Hull"), box("console", (.3, .6, .5), (.45, 0, .7), "Hull"), box("stick", (.08, .08, .6), (0, 0, .8), "Stick"), cyl("can", .8, 1.4, (0, 0, 1.1), "Can"))', {}, ['Stick y0..60'], ['Hull>Stick'], None),
+    ('a head in a glass helmet', UNION + 'r = rig([("Torso", None, (0, 0, 0)), ("Head", "Torso", (0, 0, 1.1)), ("Helm", "Torso", (0, 0, 1))]); m = box("torso", (1, .6, 1), (0, 0, .5), "Torso"); joined(m, box("neck", (.2, .2, .2), (0, 0, 1.05)), g="Torso"); skin(r, m, box("head", (.5, .5, .5), (0, 0, 1.42), "Head"), cyl("helm", 1, 1.6, (0, 0, 1.6), "Helm"))', {}, ['Head y0..70'], ['Torso>Head'], None),
+    ('rod with a piston head inside and a clevis outside', UNION + 'r = rig([("Base", None, (0, 0, 0)), ("Rod", "Base", (0, 0, 1.2))]); m = cyl("m", .06, .85, (0, 0, 1.275), "Rod"); joined(m, cyl("head", .17, .15, (0, 0, .875), "Rod"), g="Rod"); joined(m, cyl("eye", .15, .29, (0, 0, 1.755), "Rod"), g="Rod"); skin(r, cyl("base", .2, 1.2, (0, 0, .6), "Base"), m)', {}, ['Rod mz-0.7..0'], ['Base>Rod'], (-0.43, -0.38)),
+    ('... square, in one pose', UNION + 'r = rig([("Base", None, (0, 0, 0)), ("Rod", "Base", (0, 0, 1.2))]); m = box("m", (.1, .1, .85), (0, 0, 1.275), "Rod"); joined(m, box("head", (.32, .32, .15), (0, 0, .875), "Rod"), g="Rod"); joined(m, box("eye", (.24, .24, .29), (0, 0, 1.755), "Rod"), g="Rod"); skin(r, box("base", (.4, .4, 1.2), (0, 0, .6), "Base"), m)', {}, ['Rod mz-0.7'], ['Base>Rod'], None),
+    ('... that only slides', UNION + 'r = rig([("Base", None, (0, 0, 0)), ("Rod", "Base", (0, 0, 1.2))]); m = cyl("m", .06, .85, (0, 0, 1.275), "Rod"); joined(m, cyl("head", .17, .15, (0, 0, .875), "Rod"), g="Rod"); skin(r, cyl("base", .2, 1.2, (0, 0, .6), "Base"), m)', {}, ['Rod mz-0.7..0'], None, None),
+    ('the handle of a drawer, pushed in', UNION + 'r = rig([("Dr", None, (0, 0, 0)), ("Han", "Dr", (0, -.7, 0))]); m = box("bar", (.44, .04, .04), (0, -.7, 0), "Han"); [joined(m, box("p", (.04, .3, .04), (x, -.57, 0), "Han"), g="Han") for x in (-.2, .2)]; skin(r, box("dr", (1, 1, .5), (0, 0, 0), "Dr"), m)', {}, ['Han my0..0.4'], ['Dr>Han'], (0.16, 0.19)),
+    ('a crossbar on two posts that sinks', UNION + 'r = rig([("G", None, (0, 0, 0)), ("L", "G", (0, 0, .5))]); m = box("bar", (1.1, .1, .1), (0, 0, .55), "L"); [joined(m, box("p", (.1, .1, .9), (x, 0, .1), "L"), g="L") for x in (-.5, .5)]; skin(r, box("g", (3, 3, 2), (0, 0, -1), "G"), m)', {}, ['L mz-1..0'], ['G>L'], (-0.52, -0.48)),
     ("smooth elbow with one pinched face", 'r = rig([("Up", None, (0, 0, 1)), ("Low", "Up", (1, 0, 1))])\no = cyl("arm", .22, 2, (1, 0, 1), None, (0, math.pi / 2, 0), 24); bpy.context.view_layer.objects.active = o; bpy.ops.object.mode_set(mode="EDIT"); bpy.ops.mesh.select_all(action="SELECT"); bpy.ops.mesh.bisect\nbm = bmesh.from_edit_mesh(o.data)\nfor i in range(1, 40): bmesh.ops.bisect_plane(bm, geom=bm.verts[:] + bm.edges[:] + bm.faces[:], plane_co=(i / 20, 0, 1), plane_no=(1, 0, 0))\nbmesh.update_edit_mesh(o.data); bpy.ops.object.mode_set(mode="OBJECT")\na, b = o.vertex_groups.new(name="Up"), o.vertex_groups.new(name="Low")\nfor v in o.data.vertices:\n    k = min(max((v.co.x - .7) / .6, 0), 1); a.add([v.index], 1 - k, "REPLACE"); b.add([v.index], k, "REPLACE")\nskin(r, o)',
      {}, ["Low y-100..0"], None, None),
 ]
@@ -1296,6 +1305,29 @@ def part_joints(hub, H):
             m = re.search(r"([\d.-]+)\.\.([\d.-]+) of", r["clear"][0])
             ok = bool(m) and rng[0] <= max((float(m.group(1)), float(m.group(2))), key=abs) <= rng[1]
         check(f"{name}: {moves[0]}" + ("" if not args else f" {args}"), ok, r)
+    for name, build, moves, says in (
+        ('a slider past its end', 'r = rig([("C", None, (0, 0, 0)), ("K", "C", (0, 0, 1))]); skin(r, box("con", (1, .6, 1), (0, 0, .5), "C"), box("k", (.1, .1, .3), (0, 0, 1.05), "K"))', ['K mx0..0.7'], ['ok', 'past_edge']),
+        ('a slider that stays on top', 'r = rig([("C", None, (0, 0, 0)), ("K", "C", (0, 0, 1))]); skin(r, box("con", (1, .6, 1), (0, 0, .5), "C"), box("k", (.1, .1, .3), (0, 0, 1.05), "K"))', ['K mx0..0.4', 'K my-0.2..0.2'], ['ok']),
+        ('a barrel out of the top of its mantlet', 'r = rig([("C", None, (0, 0, 0)), ("K", "C", (0, 0, 1))]); skin(r, box("con", (.3, .5, .3), (0, 0, 1), "C"), cyl("k", .06, 1.6, (0, 0, 1), "K", (0, math.pi / 2, 0)))', ['K mz0..0.3'], ['ok', 'past_edge']),
+        ('a door that starts just inside its wall', 'r = rig([("W", None, (0, 0, 0)), ("D", "W", (0, 0, 0))]); skin(r, box("w1", (1.4, .3, 2.4), (1.2 - 0.03, 0, 1.2), "W"), box("w2", (1.4, .3, 2.4), (-1.2, 0, 1.2), "W"), box("d", (1, .1, 2), (0, 0, 1), "D"))', ['D mx0..0.9'], ['note']),
+        ('a door that starts well inside its wall', 'r = rig([("W", None, (0, 0, 0)), ("D", "W", (0, 0, 0))]); skin(r, box("w1", (1.4, .3, 2.4), (1.2 - 0.06, 0, 1.2), "W"), box("w2", (1.4, .3, 2.4), (-1.2, 0, 1.2), "W"), box("d", (1, .1, 2), (0, 0, 1), "D"))', ['D mx0..0.9'], ['ok', 'slides']),
+        ('a mast that goes in', 'r = rig([("Out", None, (0, 0, 0)), ("Mid", "Out", (0, 0, 1)), ("In", "Mid", (0, 0, 1.75))]); skin(r, box("a", (.4, .4, 1), (0, 0, .5), "Out"), box("b", (.3, .3, .95), (0, 0, 1.275), "Mid"), box("c", (.2, .2, .9), (0, 0, 2), "In"))', ['Mid mz-0.7..0, In mz-0.7..0'], ['ok', 'slides', 'hidden']),
+    ):
+        run(H, "j1", t, RIG + build)
+        r = H.rig_test("j1", token=t, moves=moves)["result"]
+        check(f"{name} says {says}", r["ok"] == ("ok" in says) and {"past_edge", "note", "slides", "hidden"} & set(r) == set(says) - {"ok"}, r)
+    run(H, "j1", t, RIG + """import random; random.seed(2); B = {"Body": ((0, 0, 3), (1.4, .9, 1.5)), "Up": ((1.1, 0, 3.2), (.5, .5, 1)), "Lo": ((1.1, 0, 2.2), (.4, .4, .98))}; made = []
+for g, (c, s) in B.items():
+    vs, fs = [], []
+    for n in range(300):
+        p = [c[x] + random.uniform(-.5, .5) * s[x] for x in range(3)]; x = random.randrange(3); p[x] = c[x] + random.choice((-.5, .5)) * s[x]; b = len(vs)
+        vs += [(p[0] + .012 * x, p[1] + .012 * y, p[2] + .012 * z) for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]; fs += [[b + v for v in f] for f in ((0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3))]
+    me = bpy.data.meshes.new("rivets"); me.from_pydata(vs, [], fs); o = box(g.lower(), s, c, g); q = bpy.data.objects.new("rivets", me); bpy.context.scene.collection.objects.link(q); q.vertex_groups.new(name=g).add(range(len(vs)), 1, "REPLACE")
+    bpy.ops.object.select_all(action="DESELECT"); q.select_set(True); o.select_set(True); bpy.context.view_layer.objects.active = o; bpy.ops.object.join(); made.append(o)
+r = rig([("Body", None, (0, 0, 2.2)), ("Up", "Body", (1.1, 0, 3.6)), ("Lo", "Up", (1.1, 0, 2.7))]); skin(r, *made)""")
+    t0 = time.time()
+    r = H.rig_test("j1", token=t, moves=["Up y0..80"])["result"]
+    check("300 rivets a part do not take the time away", "cut" not in r and time.time() - t0 < 20, (round(time.time() - t0, 1), r))
     # a full turn past thin things
     import random
     rnd, miss = random.Random(5), []

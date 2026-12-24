@@ -114,7 +114,7 @@ void main(){
     vec3 base=leafBA().rgb; if((uFlags&4)!=0) base=toLin(vCol.rgb);
     if(uBop>=0) base=blend(uBop,base,leafBB().rgb,clamp(leafBF().r,0.,1.));
     vec3 em=vec3(0); if((uFlags&1)!=0){ em=leafEA().rgb; if(uEop>=0) em=blend(uEop,em,leafEB().rgb,clamp(leafEF().r,0.,1.)); em=max(em,0.)*uEs; }
-    if(uMode==0){ float k=clamp(cam*.5+.5,0.,1.); float top=.5+.5*n.z; col=(uFlags&8)!=0 ? base : base*(.5+.42*k*k+.12*top); col=col*.975+.024; } // black parts stay visible on the dark stage
+    if(uMode==0){ float k=clamp(cam*.5+.5,0.,1.); float top=.5+.5*n.z; col=(uFlags&8)!=0 ? base : (base*.96+.04)*(.5+.42*k*k+.12*top); } // black parts stay visible on the dark stage
     else if(uMode==4){ col=base*.05*(.4+.6*max(cam,0.))+em; }
     else {
       float met=clamp(leafME().r,0.,1.), rgh=clamp(leafRO().r,0.,1.);

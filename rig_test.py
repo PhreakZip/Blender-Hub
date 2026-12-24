@@ -891,6 +891,7 @@ class Judge:
         self.cache, self.n_fits, self.serial = {}, 0, 0
         self.gone, self.sweeps, self.clouds, self.t_end, self.late = set(), {}, {}, math.inf, False
         self.exact, self.deepest, self.low_fault, self.pinched, self.opens = False, 0.0, False, {}, {}
+        self.shallow, self.over, self.hid, self.samples = {}, {}, {}, {}
         P = model.parts
         n = len(P)
         self.allow, self.seams = np.zeros((n, n), bool), {}
@@ -1060,17 +1061,18 @@ class Judge:
             e = _unit(_cross(ax, np.eye(3)[int(np.abs(ax).argmin())]))
             g = _cross(ax, e)
             flat, z = np.stack([(q - c) @ e, (q - c) @ g], 1), (q - c) @ ax
-            mouths = []  # (way out, lowest, highest: along that way, points of the section)
+            mouths = []  # [way out, lowest, highest: along that way, points of the section, those at the surface alone]
             if cuts:
                 for w in (1, -1):
                     s = n @ ax * w > 0.3
                     if s.any():
                         at = (p[s] - c) @ ax * w
-                        mouths.append([w, float(at.min()), float(at.max()), np.stack([(p[s] - c) @ e, (p[s] - c) @ g], 1)])
+                        sec = np.stack([(p[s] - c) @ e, (p[s] - c) @ g], 1)
+                        mouths.append([w, float(at.min()), float(at.max()), sec, sec])
                 within = np.ones(len(q), bool)
-                for w, _, top, _ in mouths:
-                    within &= z * w < top - tol
-                for x in mouths:  # what is inside at rest fits the hole too (a spike is wider below), what is outside may not
+                for x in mouths:
+                    within &= z * x[0] < x[2] - tol
+                for x in mouths:  # what is inside at rest may come out by it too (a spike is wider below)
                     x[3] = np.concatenate([x[3], flat[within]])
             else:
                 reach, hits = float(np.linalg.norm(dst.home.max(0) - dst.home.min(0))) * 2 + 1.0, []
@@ -1080,19 +1082,20 @@ class Judge:
                         hits.append((hit[3] - half, w, hit[3]))
                 for d, w, at in hits:
                     if d <= max(1.1 * min(hits)[0], min(hits)[0]) + tol:
-                        within = z * w < at - tol  # a plate that starts level with the surface is outside of the hole
-                        mouths.append([w, at, at, flat[within] if d < -tol and within.sum() > 2 else flat])
+                        end = z * w > (z * w).max() - 2 * tol
+                        mouths.append([w, at, at, flat, flat[end]])
             if not mouths:
                 continue
             hole = {"ax": ax, "e": e, "g": g, "len": float(np.ptp(z)), "mouths": [], "in": None}
-            for w, lo, hi, sec in mouths:
+            for w, lo, hi, sec, rim in mouths:
                 t = min(ANG, key=lambda t: np.ptp(sec @ (math.cos(t), math.sin(t))) * np.ptp(sec @ (-math.sin(t), math.cos(t))))
                 turn = np.array([[math.cos(t), -math.sin(t)], [math.sin(t), math.cos(t)]])
                 a = sec @ turn
                 mid, half = (a.min(0) + a.max(0)) / 2, np.ptp(a, axis=0) / 2
                 r = float(np.linalg.norm(a - mid, axis=1).max())
                 wide = min(float(((a - mid) @ (math.cos(x), math.sin(x))).max()) for x in np.linspace(0, math.tau, 48, endpoint=False))
-                hole["mouths"].append({"out": w, "lo": lo, "hi": hi, "turn": turn, "mid": mid, "half": half, "r": r, "round": wide > 0.85 * r, "width": float(half.min()) * 2})
+                hole["mouths"].append({"out": w, "lo": lo, "hi": hi, "turn": turn, "mid": mid, "half": half, "r": r, "round": wide > 0.85 * r, "width": float(half.min()) * 2,
+                                       "rim": float(np.linalg.norm(rim @ turn - mid, axis=1).max())})
             m = hole["mouths"][0]
             off = m["turn"] @ m["mid"]
             hole["c"] = c + e * off[0] + g * off[1]  # on the axis of the hole, wherever a handle or a crank puts the middle of the part
@@ -1102,8 +1105,14 @@ class Judge:
             for m in hole["mouths"]:  # how far one whole end is inside
                 end = q[z * m["out"] < (z * m["out"]).min() + 0.02 * max(np.ptp(z), 1e-12)]
                 deep = m["lo"] - float((z * m["out"]).min())
-                if deep >= max(4 * tol, 0.04 * np.ptp(z)) and all(_inside(tree, Vector(v), 1e3 * self.m.diag + 1) for v in end[:: max(1, len(end) // 12)].tolist()):
-                    hole["in"] = m["out"]
+                need = max(4 * tol, 0.04 * np.ptp(z))
+                end = end[:: max(1, len(end) // 12)]
+                if deep > tol and all((tree.find_nearest(v)[3] or 0.0) <= tol or _inside(tree, Vector(v), 1e3 * self.m.diag + 1) for v in end.tolist()) \
+                        and _inside(tree, Vector(end.mean(0)), 1e3 * self.m.diag + 1):
+                    if deep >= need:
+                        hole["in"] = m["out"]
+                    else:
+                        hole["need"] = (m["out"], deep, need)
             out.append(hole)
         self.holes[key] = out
         return out
@@ -1116,44 +1125,63 @@ class Judge:
         rel = _inv(Tb) @ Ta if way == 1 else _inv(Ta) @ Tb
         R = rel[:3, :3] / max(abs(np.linalg.det(rel[:3, :3])), 1e-30) ** (1 / 3)
         turned = math.acos(max(-1.0, min(1.0, (np.trace(R) - 1) / 2))) > 0.035
+        src, dst, si, di = (P[i], P[j], *k) if way == 1 else (P[j], P[i], k[1], k[0])
         best = None
         for h in self._hole(i, j, k, way):
-            if not sure and h["in"] is None:
+            if not sure and h["in"] is None and "need" not in h:
                 continue
             t = _apply(rel, h["c"][None])[0] - h["c"]
             far = float(np.linalg.norm(t))
             lean = math.acos(min(1.0, max(-1.0, float(h["ax"] @ R @ h["ax"]))))
             along = 1.0 if far <= self.tol else abs(float(t @ h["ax"])) / far
-            if lean < 0.035 and along > 0.985 and (best is None or along > best[0]):
-                best = (along, h, lean, t)
+            if lean < 0.035 and along > 0.985:
+                if not sure and h["in"] is None:  # too little of it is inside to tell a slide from a part that is pushed in
+                    if float(t @ h["ax"]) * h["need"][0] < -self.tol:
+                        self.shallow[f"{src.name} into {dst.name}"] = h["need"][1:]
+                elif best is None or along > best[0]:
+                    best = (along, h, lean, t)
         if best is None:
             return None
         _, h, lean, t = best
-        src, dst, si, di = (P[i], P[j], *k) if way == 1 else (P[j], P[i], k[1], k[0])
-        slack = 2 * self.tol + lean * h["len"]
+        slack, far = 2 * self.tol + lean * h["len"], 1e3 * self.m.diag + 1
+        body, solid = src.tree(si, src.home, True), dst.tree(di, dst.home, True)
 
-        def fits(m, x):
+        def off(x, w, under=slack + self.tol):
+            """How far points on the other part's surface are from the hole: the space this one filled at rest, just below there."""
+            near = [(v, body.find_nearest(v)[3]) for v in map(Vector, (x - h["ax"] * w * under).tolist())]
+            return np.array([0.0 if d is None or d <= slack or _inside(body, v, far) else d for v, d in near])
+
+        def fits(m, x, rim=False):
             """How far points (seen along the axis) are outside the section of this mouth."""
             q = x @ m["turn"] - m["mid"]
             if turned or m["round"]:
-                return np.linalg.norm(q, axis=1) - m["r"]
+                return np.linalg.norm(q, axis=1) - (m["rim"] if rim else m["r"])
             return (np.abs(q) - m["half"]).max(1)
 
         def seen(p):
             d = p - h["c"]
             return np.stack([d @ h["e"], d @ h["g"]], 1), p @ h["ax"] - h["z"]
         q = src.home[src.isl_verts[si]]
-        (_, z0), (x1, z1) = seen(q), seen(_apply(rel, q))
+        (_, z0), (_, z1) = seen(q), seen(_apply(rel, q))
         stuck, gone = None, 0.0
-        for m in h["mouths"]:  # a head, a cap or a handle that followed the rod into the body
+        for m in h["mouths"]:
             w, low = m["out"], m["lo"]
-            over, deep = fits(m, x1) - slack, low - z1 * w
-            bad = np.nonzero((z0 * w > low - self.tol) & (deep > self.tol) & (over > 0))[0]
-            for x in bad[np.argsort(-np.minimum(over, deep)[bad])][:12]:
-                d = float(min(over[x] + slack, deep[x]))
-                if d > self.tol and (stuck is None or d > stuck[0]) and _inside(dst.tree(di, dst.home, True), Vector(_apply(rel, q[x][None])[0]), 1e3 * self.m.diag + 1):
-                    stuck = (d, q[x])
-                    break
+            if float(t @ h["ax"]) * w < -self.tol and (stuck is None):  # a head, a cap or a handle that followed the rod into the body
+                x = self._sample(src, si)
+                y = _apply(rel, x)
+                deep = low - seen(y)[1] * w
+                bad = np.nonzero((seen(x)[1] * w > low - self.tol) & (deep > self.tol))[0]
+                for n in bad[np.argsort(-deep[bad])][:: max(1, len(bad) // 40)]:
+                    if not _inside(solid, Vector(y[n]), far):
+                        continue
+                    out = solid.ray_cast(Vector(y[n]), Vector(h["ax"] * w), far)[0]  # where it went in
+                    if out is None:
+                        continue
+                    out = np.array(out)[None]
+                    d = off(out, w)[0]
+                    d = float(min(max(d, off(out, w, slack + deep[n])[0]), deep[n])) if d else 0.0
+                    if d > self.tol and (stuck is None or d > stuck[0]) and not (turned and fits(m, seen(out)[0], True)[0] <= slack):
+                        stuck = (d, x[n])
             if sure and (z0 * w).max() > m["hi"] + 2 * self.tol and (z1 * w).max() < low - 2 * self.tol:
                 gone = max(gone, float(-(t @ h["ax"]) * w))  # nothing of it is left outside
         into = gone if sure else -float(t @ h["ax"]) * h["in"]
@@ -1163,14 +1191,29 @@ class Judge:
         T, side = (Tb if way == 1 else Ta), dst.side[di]
 
         def ours(p, nA, nB):
-            x, z = seen(_apply(_inv(T), p))
+            p = _apply(_inv(T), p)
+            x, z = seen(p)
             n = (nB if way == 1 else nA) @ T[:3, :3] * side @ h["ax"]
             ok = np.zeros(len(p), bool)
             for m in h["mouths"]:
-                g = slack + 0.25 * m["width"]
-                ok |= (fits(m, x) <= slack) & (n * m["out"] > 0.1) & (z * m["out"] >= m["lo"] - g) & (z * m["out"] <= m["hi"] + g)
+                w, g = m["out"], slack + 0.25 * m["width"]
+                at = (n * w > 0.1) & (z * w >= m["lo"] - g) & (z * w <= m["hi"] + g)
+                if float(t @ h["ax"]) * w > self.tol:  # on its way out: what is inside may be wider than the hole
+                    ok |= at & (fits(m, x) <= slack)
+                elif turned:
+                    ok |= at & (fits(m, x, True) <= slack)
+                at = np.nonzero(at & ~ok)[0]
+                ok[at] = off(p[at], w) <= 0
             return ok
         return ours, stuck
+
+    def _sample(self, part, x):
+        """Corners of a loose part, and the middles of its big faces and their edges."""
+        key = (id(part), x)
+        if key not in self.samples:
+            v, t = part.home[part.isl_verts[x]], part.home[part.lt[part.big[x]]]
+            self.samples[key] = np.concatenate([v[:: max(1, len(v) // 400)], t.mean(1), ((t + np.roll(t, -1, 1)) / 2).reshape(-1, 3)])
+        return self.samples[key]
 
     def _apart(self, a, b):
         """Steps between two parts in the skeleton."""
@@ -1239,6 +1282,19 @@ class Judge:
                 q = q - (q @ near[1])[:, None] * near[1]
             return np.linalg.norm(q, axis=1) < reach
 
+        turn = None if Ta is None or Tb is None else (_inv(Tb) @ Ta)[:3, :3]
+        slides = turn is not None and np.trace(turn) > 2.9988 and abs(np.linalg.det(turn) - 1) < 1e-3  # it moves without turning
+
+        def past(k, c, h, in_a, in_b):
+            """Points that count as the fit at rest, but are on a side of the other part it did not touch then: it went past an edge."""
+            out = np.zeros(len(in_a), bool)
+            if slides and h and (i, j) + k in self.marks:
+                _, ra, rb = self.marks[(i, j) + k]
+                for inside, other, n, T, r in ((in_a, in_b, c[2][h:], Tb, rb), (in_b, in_a, c[2][:h], Ta, ra)):
+                    n = n @ T[:3, :3]
+                    out[: 2 * h] |= np.tile((n @ r[:: max(1, len(r) // 60)].T).max(1) < 0.64, 2) & inside[: 2 * h] & ~other[: 2 * h]
+            return out
+
         holes = {}
 
         def hole(k):
@@ -1288,7 +1344,9 @@ class Judge:
                 new = np.ones(len(p), bool)
             else:  # where they already met at rest
                 pa, pb = back(p, Ta, a), back(p, Tb, b)
-                new = ~(((pa >= lo) & (pa <= hi)).all(1) | ((pb >= lo) & (pb <= hi)).all(1))
+                in_a, in_b = ((pa >= lo) & (pa <= hi)).all(1), ((pb >= lo) & (pb <= hi)).all(1)
+                new = ~(in_a | in_b)
+                edge = past(k, c, h, in_a, in_b) & free
             most_new, limit = max(tol - less, 0.25 * tol), max((tol if d0 is None else d0 + 2 * tol) - less, 0.25 * tol)
             for keep, most in ((new & free, most_new), (free, limit)):  # somewhere new; deeper than at rest
                 if keep.any():
@@ -1302,6 +1360,8 @@ class Judge:
                 return "joint" if ok else "cross", d, _where(c), show
             if d0 is None and n and np.linalg.norm(c[0].max(0) - c[0].min(0)) > 10 * tol:
                 return "light", d, c[0].mean(0)
+            if d0 is not None and d > 2 * tol and edge.any() and np.ptp(p[edge], axis=0).max() > 6 * tol:
+                return "past", d, p[edge].mean(0)
             return None
         thinner = None
         self.deepest = 1e-9 if got else 0.0
@@ -1342,28 +1402,47 @@ class Judge:
         return [(v, d, pa, pb, _apply(world, w[None])[0], k, None if q is None else _apply(world, q)) for v, d, pa, pb, w, k, q in out], self.deepest
 
     def seen(self, i, j, co, F, M):
-        """pair(), without the crossings nobody can see: every point where the two surfaces meet is inside a third solid that
-        one of them sits in (a mast of three pieces, a barrel that goes back through its mantlet into the turret)."""
+        """pair(), with the crossings nobody can see told apart: every point where the two surfaces meet is inside a third solid
+        that one of them goes through (a mast of three pieces, a barrel that goes back through its mantlet into the turret)."""
         res, deep = self.pair(i, j, co, F, M)
         if not any(x[0] == "cross" for x in res):
             return res, deep
-        P = self.m.parts
-        round_ = [g for g in range(len(P)) if g not in (i, j) and g not in self.gone and F[g] is not None and P[g].closed.any()
-                  and any((min(g, x), max(g, x)) in self.touch for x in (i, j))]
+        covers = [g for g in range(len(self.m.parts)) if g not in (i, j) and g not in self.gone and F[g] is not None and self._covers(g, i, j)]
 
-        def hidden(pts):
-            for g in round_:
-                p, q = P[g], _apply(_inv(F[g]), pts)
+        def by(pts):
+            """The part that hides these points."""
+            for g in covers:
+                p, q = self.m.parts[g], _apply(_inv(F[g]), pts)
+                lo, hi = p.boxes(p.home)
                 left = np.ones(len(q), bool)
-                for x in np.nonzero(p.closed)[0]:
-                    lo, hi = p.home[p.isl_verts[x]].min(0), p.home[p.isl_verts[x]].max(0)
-                    for y in np.nonzero(left & (q > lo).all(1) & (q < hi).all(1))[0]:
-                        left[y] = not _inside(p.tree(int(x), p.home, True), Vector(q[y]), 1e3 * self.m.diag + 1)
+                near = ((q[:, None] > lo) & (q[:, None] < hi)).all(2) & p.closed
+                for y, x in zip(*np.nonzero(near)):
+                    left[y] = left[y] and not _inside(p.tree(int(x), p.home, True), Vector(q[y]), 1e3 * self.m.diag + 1)
                 pts = pts[left]
                 if not len(pts):
-                    return True
-            return False
-        return [x for x in res if x[0] != "cross" or not hidden(x[6])], deep
+                    return p.name
+            return None
+        names = [by(x[6]) if x[0] == "cross" else None for x in res]
+        return [("hidden", *x[1:6], n) if n else x for x, n in zip(res, names)], deep
+
+    def _covers(self, g, i, j):
+        """Can this part hide where the two others meet? One of them goes through its surface at rest, and it is not a shell
+        around the model: a room, a canopy or a helmet has things inside that do not touch it."""
+        if (g, i, j) not in self.samples:
+            P, ok, full = self.m.parts, False, 0
+            for x in (i, j):
+                a, b = min(g, x), max(g, x)
+                size = np.maximum(P[x].home.max(0) - P[x].home.min(0), 1e-12)
+                part = (np.minimum(P[x].home.max(0), P[g].home.max(0)) - np.maximum(P[x].home.min(0), P[g].home.min(0))) / size
+                hole = (a, b) in self.touch and any(h["in"] is not None for k in self.marks if k[:2] == (a, b) and P[g].closed[k[2 + (g == b)]]
+                                                   for h in self._hole(a, b, k[2:], 2 if g == a else 1))
+                inside = (part >= 0.9).all()
+                full += inside
+                if inside and not hole:
+                    full = 2
+                ok |= hole
+            self.samples[(g, i, j)] = ok and full < 2
+        return self.samples[(g, i, j)]
 
     def look(self, co, M, label, spins=(), slid=(), ranged=False):
         """Judges the current pose (and the spinning parts in it). -> (nothing is wrong?, something under the floor?)
@@ -1380,6 +1459,14 @@ class Judge:
                 n = f"{P[i].name}>{P[j].name}"
                 if v == "light":
                     self.light.setdefault(n, d)
+                    continue
+                if v == "hidden":
+                    if d > self.hid.get(n, (0,))[0]:
+                        self.hid[n] = (d, _)
+                    continue
+                if v == "past":
+                    if n not in self.over:
+                        self.over[n] = lab
                     continue
                 if v == "joint":
                     self.joints[n] = max(self.joints.get(n, 0), d)
@@ -1435,7 +1522,7 @@ class Judge:
         if (i, j) not in self.points:
             near = [p.whole().find_nearest(head.tolist())[3] or 0.0 for p in (P[i], P[j])]
             inside = [any(p.closed[x] and _inside(p.tree(x, p.home, True), Vector(head), 1e3 * self.m.diag + 1) for x in range(min(p.n_isl, 60))) for p in (P[i], P[j])]
-            self.points[(i, j)] = all(y or x <= 0.5 * p.size[0] + 4 * self.tol for x, y, p in zip(near, inside, (P[i], P[j])))  # half its thickness away
+            self.points[(i, j)] = all(y or x <= max(0.5 * p.size[0], 0.1 * p.size[1]) + 4 * self.tol for x, y, p in zip(near, inside, (P[i], P[j])))  # half its thickness away, or a tenth of its width
         return self.points[(i, j)] and np.linalg.norm(_apply(M[who[1]] @ _inv(self.m.rest_m[who[1]]), head[None])[0] - M[who[0]][:3, 3]) <= 2 * self.tol
 
     def _beyond(self, co):
@@ -2304,6 +2391,14 @@ def _run(rig, plan, objects, stage, H, sheet, max_poses, t_end, t0):
             out["light"] = ", ".join(li[:4]) + (f" +{len(li) - 4}" if len(li) > 4 else "")
     if J.slid_in:
         out["slides"] = ", ".join(f"{n} {_d(g)}" for n, g in sorted(J.slid_in.items(), key=lambda kv: -kv[1])[:3])
+    few = [n for n in J.shallow if any(set(n.split(" into ")) == set(c.split(">")) for c in J.cross)]
+    if few:
+        m.notes["note"] = "; ".join(filter(None, [m.notes.get("note"), *(f"{n}: only {_d(J.shallow[n][0])} of it is inside at rest; from {_d(J.shallow[n][1])} it would count as a slide" for n in few[:2])]))
+    past = [n for n in J.over if n not in J.cross]
+    if past:
+        out["past_edge"] = ", ".join(f"{n} | {J.over[n]}" for n in past[:3])
+    if J.hid:
+        out["hidden"] = ", ".join(f"{n} {_d(d)} inside {g}" for n, (d, g) in sorted(J.hid.items(), key=lambda kv: -kv[1][0])[:3])
     if J.opens:
         out["opens"] = ", ".join(f"{n} {_d(g)}" for n, g in sorted(J.opens.items(), key=lambda kv: -kv[1])[:3])
     if J.pinched:

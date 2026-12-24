@@ -75,7 +75,7 @@ function card(j) {
     const root = el('div', { className: 'card', tabIndex: 0 }, el('div', { className: 'shot' }, cv, none, st, x, q), el('div', { className: 'info' }, b, p, s, f, r));
     root.setAttribute('role', 'button');
     root.onclick = () => open(j.id); root.onkeydown = e => { if (e.target === root && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); open(j.id); } };
-    c = { root, cv, none, st, b, p, s, f, r, x, q, drawn: null }; cards.set(j.id, c);
+    c = { root, cv, none, st, b, p, s, f, r, x, q, drawn: null }; cards.set(j.id, c); thumbs();
   }
   const [cls, txt] = state(j), a = j.agents[0], m = models.get(j.id);
   if (c.st.className !== 'state ' + cls) c.st.className = 'state ' + cls;
