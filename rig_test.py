@@ -1040,7 +1040,10 @@ class Judge:
         if cuts:
             p, nA, nB = self.marks[(i, j) + k]
             n = (nB if way == 1 else nA) * out_way
-        else:  # nothing of it comes through: what counts is the surface it is level with, or the nearest one
+            body = src.tree(si, src.home, True)  # a rim that only lies on the surface does not go on inside: no hole there
+            on = np.array([(body.find_nearest(v)[3] or 0.0) < 3.6 * tol for v in (p - n * 4 * tol).tolist()], bool)
+            p, n, cuts = p[on], n[on], bool(on.any())
+        if not cuts:  # nothing of it comes through: what counts is the surface it is level with, or the nearest one
             near = [tree.find_nearest(v) for v in q[:: max(1, len(q) // 200)].tolist()]
             near = [(x[3], np.array(x[0]), np.array(x[1]) * out_way) for x in near if x[0] is not None]
             near = [x for x in near if (c - x[1]) @ x[2] < 0]
@@ -1066,7 +1069,7 @@ class Judge:
                         mouths.append([w, float(at.min()), float(at.max()), np.stack([(p[s] - c) @ e, (p[s] - c) @ g], 1)])
                 within = np.ones(len(q), bool)
                 for w, _, top, _ in mouths:
-                    within &= z * w <= top
+                    within &= z * w < top - tol
                 for x in mouths:  # what is inside at rest fits the hole too (a spike is wider below), what is outside may not
                     x[3] = np.concatenate([x[3], flat[within]])
             else:
@@ -1075,7 +1078,10 @@ class Judge:
                     hit = tree.ray_cast(Vector(c), Vector(ax * w), reach)
                     if hit[0] is not None and hit[3] - half <= (1.5 * tol if level else max(4 * tol, half)):
                         hits.append((hit[3] - half, w, hit[3]))
-                mouths = [[w, at, at, flat] for d, w, at in hits if d <= 1.1 * min(hits)[0] + tol]
+                for d, w, at in hits:
+                    if d <= max(1.1 * min(hits)[0], min(hits)[0]) + tol:
+                        within = z * w < at - tol  # a plate that starts level with the surface is outside of the hole
+                        mouths.append([w, at, at, flat[within] if d < -tol and within.sum() > 2 else flat])
             if not mouths:
                 continue
             hole = {"ax": ax, "e": e, "g": g, "len": float(np.ptp(z)), "mouths": [], "in": None}

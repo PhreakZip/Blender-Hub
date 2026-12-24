@@ -123,7 +123,7 @@ def _blob_path(bid):
     return os.path.join(CACHE, "blobs", bid[2:4], bid)
 
 
-FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?:(?!\.[A-Za-z]\w{1,5}[\s,;)])[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
+FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?![ (])(?:(?!\.[A-Za-z]\w{1,5}[\s,;.)]| \((?!x86))[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
 
 
 def _no_folders(text):
@@ -195,7 +195,8 @@ class Bench:
                 self._drop_file(jid)
                 continue
             self.jobs[jid] = {"pub": d["pub"], "manifest": d.get("manifest"), "mseq": 1 if d.get("manifest") else 0,
-                              "state": "closed", "sheet": d.get("sheet"), "end": d.get("end"), "born": d.get("born"), "label": d.get("label")}
+                              "state": "closed", "sheet": d.get("sheet"),
+                              "end": d.get("end") or max([d["pub"].get("last_at") or 0] + [e.get("at") or 0 for e in d["pub"].get("history") or []]) or None, "born": d.get("born"), "label": d.get("label")}
         self._prune()
 
     def _drop_file(self, jid):
