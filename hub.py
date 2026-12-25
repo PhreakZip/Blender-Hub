@@ -28,7 +28,7 @@ import threading
 import zlib
 import contextlib
 
-from history import is_generic as _is_generic, related as _related, work_name as _work_name
+from history import is_generic as _is_generic, related as _related, shorter_name as _shorter_name, work_name as _work_name
 
 VERSION = "0.15.0"
 # the hub runs without a console (pythonw.exe): console children like taskkill would each flash a window
@@ -623,15 +623,19 @@ class _State:
         self.mid = st.get("model_id")
         self.when, self.worked = st.get("changed") or (0, False)
         self.when, self.base = self.when or at, st.get("base")
-        # A copy that somebody opened from a file and that still has the parts of that file (a part hidden, a camera added) is as old as the file:
-        # it must not win over the work of whoever went on meanwhile.
-        when = self.base[1] + 0.005 * bool(self.worked) if self.base and not self.base[2] else self.when
         # how new it is; then: not cleared away, made there (not only opened), open, used last
-        self.rank = (when, not (st.get("emptied") or st.get("used")), bool(self.worked), open, at)
+        self.rank = (self.when, not (st.get("emptied") or st.get("used")), bool(self.worked), open, at)
+
+    def beside(self, others):
+        """A copy that somebody opened from a file, and that is still what the file has (something moved, a camera added), must not win over the
+        work of whoever went on since it was opened. When nobody did, it is the newest there is."""
+        if self.base and self.base[2] < 2 and any(o.when > self.base[1] + 0.01 and o.at > self.base[3] for o in others if not o.base):
+            self.rank = (self.base[1] + 0.005 * bool(self.worked), *self.rank[1:])
 
     def lacks(self, other):
-        """Does the other one have work that is not in this one? They went apart at the file that one of them was opened from."""
-        return bool(other.worked) and (bool(other.base) or bool(self.base) and other.when > self.base[1] + 0.01)
+        """Does the other one have work that is not in this one? They went apart at the file that one of them was opened from.
+        Not a copy where nothing of the model changed: a reviewer hid a part or added a camera."""
+        return bool(other.worked) and (bool(other.base and other.base[2]) or bool(self.base) and not other.base and other.when > self.base[1] + 0.01)
 
     @property
     def how(self):
@@ -686,9 +690,9 @@ class Hub:
             self.workers(clean=True)
             self._w(name)
 
-    def status(self, name, timeout=3):
-        """Answered on the worker's network thread: does not wait for long-running work."""
-        w = self._w(name)
+    def status(self, name, timeout=3, w=None):
+        """Answered on the worker's network thread: does not wait for long-running work. w: that very Blender, not another one that has its name now."""
+        w = w or self._w(name)
         c = Conn(w["port"], timeout=timeout)
         try:
             r = c.call({"cmd": "status", "secret": w["secret"]})
@@ -798,15 +802,16 @@ class Hub:
                         old = self._conns.pop(name, None)  # connection to the previous (dead) process
                         if old:
                             old.close()
-                        return dict(self.workers()[name], boot_s=round(time.time() - t0, 2))
+                        return dict(reg[name], boot_s=round(time.time() - t0, 2))
                 except (OSError, ConnectionError, ValueError):
                     pass
                 time.sleep(0.1)
             code = p.poll()
             with _locked():
                 reg = _read_reg()
-                reg.pop(name, None)
-                _write_reg(reg)
+                if reg.get(name, {}).get("secret") == secret:  # it may be another one already
+                    reg.pop(name)
+                    _write_reg(reg)
             if code == 3:  # BIND_FAIL (port reserved by Windows, etc.): try another
                 continue
             if code is None:
@@ -817,24 +822,24 @@ class Hub:
             raise RuntimeError(f"Blender exited (code {code}); see {log_path}{hint}")
         raise RuntimeError("5 ports failed to bind")
 
-    def stop_worker(self, name, token=None, after=None):
+    def stop_worker(self, name, token=None, after=None, w=None):
         """Stops only if: the given token is the only live lease, or there is no lease at all.
-        after: a token whose lease is over; refused when a later lease changed the scene. Returns where the work was saved."""
-        w = self._w(name)
+        after: a token whose lease is over; refused when a later lease changed the scene. w: only that Blender. Returns where the work was saved."""
+        w = w or self._w(name)
         if not _is_our_worker(w):
             self.workers(clean=True)
             return {"stopped": True, "note": "was already dead"}
         tok = token
         if not tok:  # no token: stop only if nobody holds a lease (take an exclusive one to prove it)
-            r = self.call(name, "lease", mode="exclusive", label="stop", **({"after": after} if after else {}))
+            r = self.call(name, "lease", mode="exclusive", label="stop", _w=w, **({"after": after} if after else {}))
             if not r.get("ok"):
                 raise PermissionError(f"did not stop {name}: {r.get('error')}")
             tok = r["result"]["token"]
-        r = self.call(name, "quit", token=tok)
+        r = self.call(name, "quit", token=tok, _w=w)
         if not r.get("ok"):
             if not token:  # ours: whoever comes to save the work must get in
                 with contextlib.suppress(Exception):
-                    self.call(name, "release", token=tok)
+                    self.call(name, "release", token=tok, _w=w)
             raise PermissionError(f"did not stop {name}: {r.get('error')}")
         bye = r.get("result") or {}
         c = self._conns.pop(name, None)
@@ -870,8 +875,8 @@ class Hub:
             _kill_render(_read_json(RENDER_FILE, {}))
             _write_json(RENDER_FILE, {})
 
-    def restart_worker(self, name, gui=None, default_gui=False, _from_kill=False, check_ram=True):
-        """Dead worker (crash/idle/closed window): boots it again from its autosave.
+    def restart_worker(self, name, gui=None, default_gui=False, _from_kill=False, check_ram=True, last=None):
+        """Dead worker (crash/idle/closed window): boots it again from its autosave. last: only while that one is its newest.
 
         gui=None keeps the mode it had (registry entry, else meta.json next to its autosaves, else default_gui).
         """
@@ -880,6 +885,8 @@ class Hub:
             raise RuntimeError(f"{name} is alive")
         files = sorted(glob.glob(os.path.join(STATE_DIR, "autosave", name, "*.blend")))
         auto = files[-1] if files else None
+        if last and (not auto or os.path.basename(auto) != last):
+            raise RuntimeError(f"{name} was just created by another process")
         prev = (w or {}).get("recycled_from")
         self.workers(clean=True)
         if not w and not auto and not self._ended_empty(name) and any(r["name"] == name for r in _read_recycled()):
@@ -982,14 +989,17 @@ class Hub:
         reg = self.workers(clean=True)
         for name in sorted(reg):
             try:
-                st = self.status(name)
+                st = self.status(name, w=reg[name])
             except Exception:
                 continue
             if bool(st.get("gui")) != bool(gui):
                 continue  # asked for a window and this one is background (or vice versa)
             if blend or st.get("participants") or st.get("objects") or st.get("file") or st.get("emptied"):
                 continue  # busy, or something is in it: only resume() may say whose that is
-            r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
+            try:
+                r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend, _w=reg[name])
+            except (OSError, KeyError, ValueError):  # it is being closed
+                continue
             if r.get("ok"):
                 return dict(r["result"], reused=True)
         if gui:  # before the pool-full branch: recycling may boot the replacement as a window
@@ -998,7 +1008,10 @@ class Hub:
         if len(reg) >= MAX_WORKERS or full:  # an idle one is saved and makes room
             rec = self._recycle_one(reg, blend, gui=gui, short=max(0, MIN_FREE_MB + WINDOW_START_MB - free_mb()) if full and gui else 0)
             if rec:
-                r = self.call(rec["name"], "lease", mode=mode, label=label, ttl=ttl, blend=blend)
+                try:
+                    r = self.call(rec["name"], "lease", mode=mode, label=label, ttl=ttl, blend=blend, _w=rec.pop("_w"))
+                except (OSError, KeyError, ValueError) as e:  # closed again at once, for another job
+                    raise _TakenMeanwhile(str(e)) from None
                 if r.get("ok"):
                     return dict(r["result"], reused=False, recycled=rec)
                 if in_use(r):
@@ -1016,14 +1029,19 @@ class Hub:
                                       + self._windows_hint())
             if name not in reg and name != skip:
                 try:
-                    self.start_worker(name, blend=blend, limit=MAX_WORKERS, gui=gui)
+                    w = self.start_worker(name, blend=blend, limit=MAX_WORKERS, gui=gui)
                 except RuntimeError as e:
                     if "was just created" in str(e) or "pending archive" in str(e):
                         continue
                     if "worker limit of" in str(e):
                         raise _TakenMeanwhile(str(e)) from None
                     raise
-                r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
+                if w.get("reused"):
+                    continue  # another session opened it a moment before
+                try:
+                    r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend, _w=w)
+                except (OSError, KeyError, ValueError) as e:  # closed again at once, for another job
+                    raise _TakenMeanwhile(str(e)) from None
                 if not r.get("ok"):
                     if in_use(r):
                         continue  # another session saw it a moment before
@@ -1031,13 +1049,15 @@ class Hub:
                 return dict(r["result"], reused=False)
         raise RuntimeError("no free name")
 
-    def resume(self, label=None, blend=None, mode="exclusive", ttl=900, window=False, waited=False, again=6, closing=60):
+    def resume(self, label=None, blend=None, mode="exclusive", ttl=900, window=False, waited=False, again=6, closing=60, want=None):
         """The next review of the same work goes on in the Blender where it is: free, with the same file, or the same label
         (review numbers do not count), also when that Blender was closed less than a day ago. The newest work wins.
         Returns (lease or None, {free worker with work: its label}).
         window: it is reopened as a window when it is not one ("default", e.g. after the app was removed: if there is room for one).
         {None: name} in the dictionary: it is there, but in use; {"closed": (its name, how to open it)}: it was closed longer ago."""
-        want = "" if _is_generic(label) else _work_name(label)[:150]  # "model", "test"...: whose?
+        full = "" if _is_generic(label) else _work_name(label)[:150]  # "model", "test"...: whose?
+        want = full if want is None else want
+        look = lambda **k: self.resume(label, blend, mode, ttl, window, **{**dict(waited=waited, again=again, closing=closing, want=want), **k})
         own = _autosave_of(blend)  # the `saved` path of an answer: that Blender itself, not a copy without its labels and keys
         was = _read_json(os.path.join(STATE_DIR, "autosave", own, "keys.json"), {}) if own else {}
 
@@ -1047,9 +1067,10 @@ class Hub:
                 return folder == own or st.get("restored") == own and bool(was.get("changed")) and (st.get("changed") or [0])[0] <= was["changed"][0] + 0.01
             return _as_opened(st, blend, named) if blend else named
         states, free, booting = [], {}, set()
-        for name in sorted(self.workers(clean=True)):
+        reg = self.workers(clean=True)
+        for name in sorted(reg):
             try:
-                st = self.status(name)
+                st = self.status(name, w=reg[name])
             except Exception:
                 booting.add(name)
                 continue
@@ -1058,11 +1079,11 @@ class Hub:
                 continue
             labels = st.get("labels") or gone.get("labels") or []
             s = _State(name, st, is_same(labels, st, name), time.time() - (st.get("idle_s") or 0), open=True, busy=bool(st.get("participants") or st.get("busy")))
-            s.last = labels[-1] if labels else ""
+            s.last, s.w = labels[-1] if labels else "", reg[name]
             s.label = labels[-1][:200] if labels else os.path.basename(list(st.get("saved") or [""])[-1]) or ", ".join(sorted(set((st.get("owners") or {}).values()))) or "no label"
             if s.same and closing and (st.get("busy") == "quit" or [p["label"] for p in st.get("participants") or []] == ["stop"]):  # it is being saved and closed
                 time.sleep(random.uniform(0.2, 0.5))
-                return self.resume(label, blend, mode, ttl, window, waited, again, closing - 1)
+                return look(closing=closing - 1)
             states.append(s)
             if s.busy:
                 if s.same:
@@ -1071,15 +1092,27 @@ class Hub:
             free[name] = s.label + (" (its scene was cleared)" if gone else "")
             if blend and not s.same and _as_opened(st, blend, where="maybe"):
                 free[name] += f" (may be newer than {os.path.basename(blend)})"
-        states += self._closed(is_same, booting)
+        shut = self._closed(is_same, booting)
+        if closing and any(reg.get(n, {}).get("secret") != w["secret"] for n, w in self.workers().items()):  # one began meanwhile: it may be this very work, and _closed left it out
+            time.sleep(random.uniform(0.05, 0.2))
+            return look(closing=closing - 1)
+        states += shut
         now = time.time()
+        for s in states:
+            s.beside([o for o in states if o is not s and (o.same and s.same or o.mid and o.mid == s.mid)])
         same = [s for s in states if s.same and not s.busy]
         best = max((s for s in same if s.open or now - s.at < 86400), key=lambda s: s.rank, default=None) or max(same, key=lambda s: s.rank, default=None)
         if not best:
+            less = _shorter_name(label) if want == full and not blend else None
+            if less and less[:150] != want and not _is_generic(less):  # "stone well final review"
+                found, others = look(want=less[:150], waited=False)
+                if found or None in others or "closed" in others:
+                    return found, others
             return None, free
         akin = [s for s in states if s is not best and (s.same or s.mid and s.mid == best.mid)]
         newer = max((s for s in akin if s.rank[0] > best.rank[0] + 0.01), key=lambda s: s.rank, default=None)
-        at_work = lambda s: s.same and s.busy and (blend or _work_name(s.last)[:150] == want)  # on this very work; not on another one that began with it
+        n = len(want.split())
+        at_work = lambda s: s.same and s.busy and (blend or _work_name(s.last).split()[:n] == want.split())  # on this very work, or a part of it ("golem rig"); not on another one that began with it ("ice golem")
         if newer and not best.open and (at_work(newer) and not blend or blend and not own):
             # somebody is at work on it, or the file asked for is older than its model: that one is opened as it is on disk
             if newer.busy:
@@ -1089,39 +1122,40 @@ class Hub:
             else:
                 free["closed"] = (newer.name, f"{newer.label!r} may be newer than {os.path.basename(blend)}: {newer.how}")
             return None, free
-        told = lambda s, what: f"{s.label!r} " + (f"in {s.name} " if s.open else "") + what + ("" if s.open else f": {s.how}")
-        hint = told(newer, "has later work") if newer else None
+        told = lambda s, what: f"{s.label!r} " + (f"in {s.name} " if s.open else "") + what + (", and somebody is at work there now" if s.busy else "" if s.open else f": {s.how}")
+        hint = told(newer, "has later work" if newer.when > best.when else "also has changes that are not in this one") if newer else None
         if not newer:  # two copies of one file, both worked on: say what is not in this one
             before, x = {best.name}, best  # what it was opened from is in it
             while x and x.st.get("restored") and x.st["restored"] not in before:
                 before.add(x.st["restored"])
                 x = next((s for s in states if s.name == x.st["restored"]), None)
-            other = max((s for s in akin if s.name not in before and s.st.get("restored") != best.name and now - s.at < 86400 and best.lacks(s)), key=lambda s: s.rank, default=None)
+            went_on = lambda s: any(x.name in before and x.name == s.st.get("restored") and s.when > x.when + 0.01 for x in states)  # from the same archive as this one
+            other = max((s for s in akin if s.name not in before and s.st.get("restored") != best.name and now - s.at < 86400 and (best.lacks(s) or went_on(s))), key=lambda s: s.rank, default=None)
             hint = other and told(other, "also has changes that are not in this one")
-        best.changed = [os.path.basename(p) for p, t in (best.st.get("saved") or {}).items() if _mtime(p) > t + 0.01 and not any(abs(_mtime(p) - (s.st.get("saved") or {}).get(p, 0)) < 0.01 for s in states)]
+        best.changed = [p for p, t in (best.st.get("wrote") or {}).items() if _mtime(p) > t + 0.01 and not any(abs(_mtime(p) - (s.st.get("wrote") or {}).get(p, 0)) < 0.01 for s in states)]
         if best.open:
             name, st = best.name, best.st
             if not st.get("gui") and self._window_fits(window):
                 try:
-                    self.stop_worker(name)
+                    saved = os.path.basename(self.stop_worker(name, w=best.w).get("saved") or "") or None
                     try:
-                        self.restart_worker(name, gui=True)
+                        best.w = self.restart_worker(name, gui=True, last=saved)
                     except (OSError, RuntimeError, MemoryError):  # its work must not end up closed because of that
-                        self.restart_worker(name, gui=False)
+                        best.w = self.restart_worker(name, gui=False, last=saved)
                 except PermissionError:  # somebody came in, or it could not be saved: it stays as it is
                     pass
             try:
-                r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
+                r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend, _w=best.w)
             except (OSError, KeyError, ValueError):  # it is being closed for another job
                 if not again:
                     raise
                 time.sleep(random.uniform(0.1, 0.5))
-                return self.resume(label, blend, mode, ttl, window, waited, again - 1)
+                return look(again=again - 1)
             if r.get("ok"):
                 return dict(_no_holds(r["result"]), reused=True, continues=self._continues(best, st, hint)), free
             if closing and "'stop'" in str(r.get("error")):  # it is being closed for another job
                 time.sleep(random.uniform(0.2, 0.5))
-                return self.resume(label, blend, mode, ttl, window, waited, again, closing - 1)
+                return look(closing=closing - 1)
             free.pop(name, None)  # another session was faster
             free[None] = name
             return None, free
@@ -1132,7 +1166,7 @@ class Hub:
             return None, free
         if not waited:  # one at a time: two sessions that want the same work must not open it twice
             with _file_lock(os.path.join(STATE_DIR, "opening", f"{zlib.crc32(os.path.basename(best.archive or best.name).encode()) % 64}.lock"), 150):
-                return self.resume(label, blend, mode, ttl, window, waited=True, again=again, closing=closing)
+                return look(waited=True)
         gui, room, made, races, new = self._window_fits(window), 3, False, 20, None
         while not new:
             try:
@@ -1140,16 +1174,16 @@ class Hub:
                     reg = self.workers(clean=True)  # a name without work of its own
                     to = next(n for n in (f"w{i}" for i in range(10 ** 6)) if n not in reg and not _blends(os.path.join(STATE_DIR, "autosave", n))
                               and not os.path.exists(os.path.join(STATE_DIR, "keys", f"{n}.json")))
-                    new = self.restore_archive(best.archive, to, gui=gui, check_ram=not made)["name"]
+                    new = self.restore_archive(best.archive, to, gui=gui, check_ram=not made)
                 else:
-                    new = self.restart_worker(best.name, gui=gui, check_ram=not made)["name"]
+                    new = self.restart_worker(best.name, gui=gui, check_ram=not made, last=best.file)
             except (OSError, RuntimeError, ValueError, MemoryError) as e:
                 if best.archive and races and ("was just created" in str(e) or "already exists" in str(e)):  # another session took that name: the next one
                     races -= 1
                     time.sleep(random.uniform(0.02, 0.2))
-                elif again and ("was just created" in str(e) or "already exists" in str(e)):  # its name went to another job, its work to an archive
+                elif again and (isinstance(e, FileNotFoundError) or any(x in str(e) for x in ("was just created", "already exists", "is alive", "running with another file", "Blender exited (code 0)"))):  # its name went to another job, its work to an archive; or another job closed it at once
                     time.sleep(random.uniform(0.2, 0.5))
-                    return self.resume(label, blend, mode, ttl, window, waited, again - 1, closing)
+                    return look(again=again - 1)
                 elif _is_full(e):  # an idle one is saved and makes room: one for one, as for new work
                     room -= 1
                     if room < 0 or not self._recycle_one(self.workers(clean=True), boot=False):
@@ -1160,12 +1194,16 @@ class Hub:
                 else:
                     free["closed"] = (best.name, f"{best.label!r}: {best.how} ({str(e)[:160]})")
                     return None, free
+        w, new = new, new["name"]
         try:
-            r = self.call(new, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
+            r = self.call(new, "lease", mode=mode, label=label, ttl=ttl, blend=blend, _w=w)
         except (OSError, KeyError, ValueError):
-            r = {}
-        if r.get("ok"):
-            return dict(_no_holds(r["result"]), reused=True, continues=dict(self._continues(best, self.status(new), hint), reopened=True)), free
+            r = None
+        if again and (r is None or "'stop'" in str(r.get("error")) or "wrong worker secret" in str(r.get("error"))):  # closed again at once, for another job
+            time.sleep(random.uniform(0.2, 0.5))
+            return look(again=again - 1)
+        if r and r.get("ok"):
+            return dict(_no_holds(r["result"]), reused=True, continues=dict(self._continues(best, self.status(new, w=w), hint), reopened=True)), free
         free[None] = new  # somebody took it at once
         return None, free
 
@@ -1195,7 +1233,8 @@ class Hub:
         if newer:
             out["newer"] = newer
         if getattr(s, "changed", None):
-            out["file_changed"] = f"{s.changed[0]} was changed outside the hub since: what is here lacks that; hub_acquire(blend=...) opens the file"
+            path = s.changed[0].replace("\\", "/")
+            out["file_changed"] = f"{os.path.basename(path)} was changed outside the hub since: what is here lacks that; hub_acquire(blend={path!r}) opens the file"
         return out
 
     def _closed(self, is_same, booting=()):
@@ -1215,6 +1254,7 @@ class Hub:
                             continue
                         labels = [str(x) for x in keys.get("labels") or [*(keys.get("emptied") or ()), *(keys.get("used") or ())] if x]
                         s = _State(d.name, keys, is_same(labels, keys, d.name), os.path.getmtime(os.path.join(d.path, blends[-1])), archive=os.path.abspath(d.path) if rec else None)
+                        s.file = blends[-1]
                         s.last, s.label, s.mid = (labels or [""])[-1], (labels or ["no label"])[-1][:200], ((keys.get("log") or {}).get("chapters") or [{}])[-1].get("id")
                         found.append(s)
         return found
@@ -1256,7 +1296,7 @@ class Hub:
         """Approved work moves to its archive at once: the path the agent gets stays good when the next job takes the name."""
         arch = os.path.join(STATE_DIR, "autosave", f"{name}-{time.strftime('%Y%m%d-%H%M%S')}")
         with _moving():
-            if not saved or name in self.workers() or os.path.exists(os.path.join(STATE_DIR, "autosave", name, "keys.json")):  # or it is an archive already
+            if not saved or name in self.workers() or not os.path.exists(saved) or os.path.exists(os.path.join(STATE_DIR, "autosave", name, "keys.json")):  # or it is an archive already
                 return {}
             try:
                 files = _archive_worker_files(name, arch)
@@ -1296,19 +1336,19 @@ class Hub:
         free = []
         for name in reg:
             try:
-                st = self.status(name)
+                st = self.status(name, w=reg[name])
             except Exception:
                 continue
             if st.get("gui"):
                 continue  # open window: closing it is the user's decision, recycling never touches it
-            if st.get("leased") is False and (st.get("uptime_s") or 99) < 20:
+            if st.get("leased") is False and (99 if st.get("uptime_s") is None else st["uptime_s"]) < 20:
                 continue  # just opened: the session that did it is about to lease it
             if not st.get("participants") and not st.get("busy") and (st.get("rss_mb") or 0) >= short:
                 free.append((st.get("idle_s") or 0, name))
         for _, name in sorted(free, reverse=True):
             try:
-                before = self.status(name)
-                self.stop_worker(name)
+                before = self.status(name, w=reg[name])
+                self.stop_worker(name, w=reg[name])
             except (PermissionError, OSError, KeyError):
                 continue  # someone just joined it, or it already exited
             arch = os.path.join(STATE_DIR, "autosave", f"{name}-{time.strftime('%Y%m%d-%H%M%S')}")
@@ -1334,17 +1374,19 @@ class Hub:
             if not boot:
                 return rec
             try:
-                self.start_worker(name, blend=blend, limit=MAX_WORKERS, gui=gui)
+                w = self.start_worker(name, blend=blend, limit=MAX_WORKERS, gui=gui)
             except RuntimeError as e:
                 if "was just created" in str(e):
                     continue  # another process took the name between the stop and the start
                 raise
+            if w.get("reused"):
+                continue
             with _locked():  # mark the replacement: only it gives the "RECYCLED" hint for an unknown token
                 reg = _read_reg()
-                if name in reg:
+                if reg.get(name, {}).get("secret") == w["secret"]:
                     reg[name]["recycled_from"] = arch
                     _write_reg(reg)
-            return rec
+            return dict(rec, _w=w)
         return None
 
     def archives(self, name=None, most=20):
@@ -1489,7 +1531,7 @@ class Hub:
         return out
 
     def _call(self, name, cmd, **params):
-        w = self._w(name)
+        w = params.get("_w") or self._w(name)
         req = dict({k: v for k, v in params.items() if not k.startswith("_")}, cmd=cmd, secret=w["secret"])
         conn = self._conn(name, w)
         try:

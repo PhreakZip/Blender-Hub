@@ -44,8 +44,8 @@ _REVIEW = re.compile(_A + r"(?:(?i:rev|review|revision|revis[aã]o)[\W_]{0,2}(\d
                      r"|(?i:round|rodada)[\W_]{0,2}(\d{1,3})" + _Z + _END + r"|(?:r(?!15)(\d{1,2})|R([1-5]))" + _Z + _END + ")")
 
 
-_OF = re.compile(r"^\s*(?i:(?:the|an?|uma?|[ao])\s+)?(?i:(\d{1,3})(?:st|nd|rd|th|[a\u00aa\u00ba])?\s+|(?:second|third|final|last|segunda|terceira|[u\u00fa]ltima)\s+)?"
-                 r"(?i:(?:(?:re-?)?review|revis[a\u00e3]o|revision|round|rodada)(?:[\W_]{0,2}(\d{1,3}))?|r(\d{1,2}))\s+(?i:of|de|d[oa]s?)\s+(?i:(?:the|an?|os?|as?|uma?)\s+)?(?=\w)")   # "review 2 of the well"
+_OF = re.compile(r"^\s*(?i:(?:the|an?|uma?|[ao])\s+)?(?i:(\d{1,3})(?:st|nd|rd|th|[a\u00aa\u00ba])?\s+|(?:first|second|third|final|last|independent|visual|primeira|segunda|terceira|[u\u00fa]ltima)\s+)?"
+                 r"(?i:(?:(?:re-?)?review|revis[a\u00e3]o|revision|round|rodada)(?:[\W_]{0,2}(\d{1,3}))?(?:\s+(?:final|geral|visual|independente))?|r(\d{1,2}))\s+(?i:of|de|d[oa]s?)\s+(?i:(?:the|an?|os?|as?|uma?)\s+)?(?=\w)")   # "review 2 of the well"
 
 
 # ---------------------------------------------------------------- names
@@ -78,6 +78,13 @@ def _reviews(label):
 def work_name(label):
     """A label without its review number: "Castle r2", "castle (review 3)" and "castle" are the same work; "castle v2" is not."""
     return " ".join(re.findall(r"\w+", _name(label).lower().replace("_", " ")))
+
+
+def shorter_name(label):
+    """The name inside "stone well final review" and "reviewing the stone well", or None. work_name keeps the word, because "castle final" may be a work of its own."""
+    less = re.sub(r"(?i)^\s*(?:reviewing|checking|inspecting|revisando|revisar|conferindo|conferir)\s+(?:(?:the|an?|os?|as?|d[oa]s?)\s+)?(?=\w)", "", clean(label))
+    less = re.sub(r"(?i)(?<=\w)[\W_]+(?:final|last|first|second|third|\d{1,2}(?:st|nd|rd|th)|independent|visual|[u\u00fa]ltima|primeira|segunda|terceira)[\W_]+(?=(?:review|revision|revis[a\u00e3]o)\b)", " ", less)
+    return work_name(less) if less != clean(label) else None
 
 
 def review_number(label):

@@ -21,7 +21,7 @@ class Box:
 
     def __init__(self, world, blend=None):
         self.w, self.name = world, f"w{len(world.boxes)}"
-        self.track, self.objs, self.live, self.alive, self.auto = self._track(), {}, {}, True, None
+        self.track, self.objs, self.live, self.alive, self.auto, self.used = self._track(), {}, {}, True, None, sec(world.t)
         world.boxes.append(self)
         if blend:
             self.load(blend, None)
@@ -40,7 +40,9 @@ class Box:
     def load(self, path, lease, user=False):
         d = self.w.disk[I.key(path)]
         self.objs = {self.w.uid(): n for n in d["objs"]}
-        self.track.opened(sec(self.w.t), path, d["mtime"], self.track.read(d["mark"]), self.shown(), lease, user=user)
+        m = self.track.read(d["mark"])
+        piece = m["mid"] if m and not m["whole"] else None
+        self.track.opened(sec(self.w.t), path, d["mtime"], None if piece else m, self.shown(), lease, user=user, piece=piece)
 
     def seen(self, lease=None, agent=None):
         self.track.seen(sec(self.w.t), self.shown(), lease, agent)
@@ -119,8 +121,11 @@ class World:
             else:
                 ok = named
             if ok:
-                when = h.base[1] + .005 * h.changed[1] if h.base and not h.base[2] else h.changed[0]
-                found.append((when, not h.emptied, h.changed[1], -i, b))   # the newest work wins (hub._State)
+                found.append([h.changed[0], not h.emptied, h.changed[1], -i, b, h.base, b.used])
+        for f in found:   # the newest work wins; a copy with nothing new in it only when nobody went on beside it (hub._State)
+            if f[5] and f[5][2] < 2 and any(o[0] > f[5][1] + .01 and o[6] > f[5][3] for o in found if o is not f and not o[5]):
+                f[0] = f[5][1] + .005 * f[2]
+        found = [tuple(f[:5]) for f in found]
         best = max(found, key=lambda f: f[:4], default=(None,))[-1]
         return best, best and ("used" if best.live else "continues")
 
@@ -136,7 +141,9 @@ class World:
         b, how = self.find(label, blend)
         if how != "continues":
             b = None if blend else next((x for x in self.boxes if x.alive and not x.live and not x.objs and x.log.holds().free), None)
-            b = b or Box(self, blend)
+            if not b:
+                b = Box(self, blend)
+                self.t += .05   # a Blender opens the file, then it is leased
         return b, self.lease(b, label, blend, agent)
 
     def lease(self, b, label=None, blend=None, agent="Ana"):
@@ -156,6 +163,7 @@ class Session:
         out = {}
         yield out
         self.b.track.end(sec(self.w.t), self.agent, out.get("changed"), False, self.n)
+        self.b.used = sec(self.w.t)
 
     def ex(self, minutes, *steps):
         """One hub_exec: ("clear",) ("build", names) ("rm", names) ("move",) ("save", path) ("open", path)"""
@@ -183,13 +191,13 @@ class Session:
                 b.seen(self.n, self.agent)
         return self
 
-    def export(self, path):
-        """hub_export_collection"""
+    def export(self, path, only=None):
+        """hub_export_collection. only: the names in that collection, when it is not everything"""
         with self.command():
             self.w.t += 1e-6
             b, k = self.b, I.key(path)
-            mark = b.track.saving(sec(self.w.t), path, self.n, self.agent, export=True)
-            self.w.disk[k] = {"mtime": sec(self.w.t), "mark": mark, "objs": list(b.objs.values())}
+            mark = b.track.saving(sec(self.w.t), path, self.n, self.agent, export=True, whole=not only)
+            self.w.disk[k] = {"mtime": sec(self.w.t), "mark": mark, "objs": list(only or b.objs.values())}
             b.track.saved(sec(self.w.t), path, sec(self.w.t))
         return self
 

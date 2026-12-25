@@ -523,14 +523,111 @@ def exported_first(w, c):
 @case("[498]", "a reviewer changed something in the copy it opened: the work of the builder wins, a rebuilt copy does not lose")
 def copy_touched(w, c):
     b, s = w.acq("Golem"); prop(s, ("body", "head"), 5, "golem.blend"); r = Box(w, P("golem.blend")); t = w.lease(r, "Golem review", P("golem.blend")); s.ex(5, B("horns")); s.rel(); w.t += 3; t.ex(1, M); t.rel()
-    c.eq("by label", w.ask("Golem r2"), ("continues", ["body", "head", "horns"])); c.eq("its base", r.log.holds().base[2], False)
-    t = w.lease(r, "Golem r2"); t.ex(1, B("moss")); c.eq("other parts now", r.log.holds().base[2], True); t.rel(); c.eq("work of its own counts", w.ask("Golem r3"), ("continues", ["body", "head", "moss"]))
+    c.eq("by label", w.ask("Golem r2"), ("continues", ["body", "head", "horns"])); c.eq("its base", r.log.holds().base[2], 0)
+    t = w.lease(r, "Golem r2"); t.ex(1, B("moss")); c.eq("other parts now", r.log.holds().base[2], 2); t.rel(); c.eq("work of its own counts", w.ask("Golem r3"), ("continues", ["body", "head", "moss"]))
     t = w.lease(r, "Golem r3"); t.hub_save(P("golem.blend")); c.eq("saved: no copy any more", r.log.holds().base, None)
 @case("[516]", "labels of a review")
 def review_labels(w, c):
     for x, n in (("Review 2 of the stone well", 2), ("2nd review of the stone well", 2), ("second review of the stone well", 0), ("R2 of the stone well", 2), ("stone well r2 bug fixes", 2), ("stone_well_r2_fix", 2), ("stone-well-r2-fixes", 2), ("Stone well (r2) fix", 2), ("stone well r2 final", 2)):
         c.eq(x, (H.work_name(x), H.review_number(x)), ("stone well", n))
     for x in ("Zombie R15", "castle r2 roof", "final boss of the castle", "round table of the king", "castle final", "2 towers of the king"): c.eq(x, (H.work_name(x), H.review_number(x)), (x.lower(), 0))
+
+# ------------------------------------------------------------ rev23
+def _base(w, label="Base rig", f="base_rig.blend", m=4, parts=KN):
+    b, s = w.acq(label); prop(s, parts, m, f); s.rel(True); closed(w)
+two = lambda w: [m[:2] for m in models(w)]
+@case("[521]", "a character begun from a base and reviewed before its first save: same Blender, closed in between, a reviewer in between")
+def reviewed_before_saved(w, c):
+    _base(w)
+    for i, n in enumerate(("Walker", "Crawler", "Spitter")):
+        b, s = w.acq(n, P("base_rig.blend")); s.ex(5, M); s.rel()
+        if i == 1: b.restart()
+        if i == 2: x, t = w.acq(n + " review", agent="Rev"); t.rel()
+        b2, s = w.acq(n + " r2"); c.eq("same Blender", b2 is b, True); s.ex(3, M); s.hub_save(P(n.lower() + ".blend")); s.rel(True); closed(w)
+    c.eq("models", two(w), [("Base rig", 4), ("Crawler", 8), ("Spitter", 8), ("Walker", 8)])
+@case("[521]", "a set begun from a base, its Blender died in the middle of the first one")
+def set_after_crash(w, c):
+    _base(w); b, s = w.acq("Zombie pack", P("base_rig.blend")); s.ex(5, M); s.rel(); b.restart()
+    b, s = w.acq("Zombie pack"); s.ex(3, M); s.hub_save(P("walker.blend")); s.ex(0, O("base_rig.blend")); s.ex(6, M); s.hub_save(P("crawler.blend")); s.rel(True)
+    c.eq("models", two(w), [("Base rig", 4), ("Crawler", 6), ("Walker", 8)])
+@case("[522]", "a safety copy while a character is made from a base")
+def safety_copy(w, c):
+    _base(w); b, s = w.acq("Zombie pack")
+    for n in ("walker", "crawler"): s.ex(8, O("base_rig.blend"), M); s.ex(0, S("before_boolean.blend")); s.ex(4, M); s.hub_save(P(n + ".blend"))
+    s.rel(True); c.eq("models", two(w), [("Base rig", 4), ("Crawler", 12), ("Walker", 12)])
+@case("[523]", "a base improved and saved, then a character out of it")
+def base_improved(w, c):
+    _base(w); b, s = w.acq("Zombie pack", P("base_rig.blend")); s.ex(20, M); s.hub_save(P("base_rig.blend")); s.ex(8, M); s.hub_save(P("walker.blend")); s.ex(0, O("base_rig.blend")); s.ex(8, M); s.hub_save(P("crawler.blend")); s.rel(True)
+    c.eq("models", two(w), [("Base rig", 24), ("Crawler", 8), ("Walker", 8)])
+@case("[524]", "characters from a base that are only exported, or exported and then saved; a piece is no character")
+def exported_characters(w, c):
+    _base(w); b, s = w.acq("Zombie pack")
+    s.ex(8, O("base_rig.blend"), M); s.export(P("walker.blend")); s.ex(8, O("base_rig.blend"), M); s.export(P("crawler_export.blend")); s.hub_save(P("crawler.blend")); s.rel(True); closed(w)
+    b, s = w.acq("Fix the arms", P("walker.blend")); s.ex(2, M); s.export(P("claw.blend"), only=["ArmL"]); s.export(P("walker.blend")); s.rel(True)
+    c.eq("models", two(w), [("Base rig", 4), ("Crawler", 8), ("Walker", 10)])
+@case("[524]", "a claw exported before the crawler is saved; a base in a folder that is called like the walker")
+def claw_first(w, c):
+    _base(w); b, s = w.acq("Zombie pack"); s.ex(8, O("base_rig.blend"), M); s.export(P("crawler_claw.blend"), only=["ArmL"]); s.hub_save(P("crawler.blend")); s.rel(True); closed(w)
+    b, s = w.acq("Ground rig"); prop(s, KN, 4, "walker_set/model.blend"); s.hub_save(P("walker_set/ground_rig.blend")); s.rel(True); closed(w); b, s = w.acq("Zombie pack", P("walker_set/ground_rig.blend")); s.ex(8, M); s.hub_save(P("walker_set/walker.blend")); s.rel(True)
+    c.eq("models", two(w), [("Base rig", 4), ("Ground rig", 4), ("Zombie pack", 8), ("Zombie pack", 8)])
+@case("[525]", "a safe and a stage are things, also in a set; safe_copy and stage2 are steps")
+def safe_and_stage(w, c):
+    b, s = w.acq("Bank props")
+    for n in ("desk", "safe", "stage"): prop(s, (n + "_a", n + "_b"), 5, "props/" + n + ".blend")
+    s.rel(); c.eq("models", two(w), [("Desk", 5), ("Safe", 5), ("Stage", 5)]); c.eq("steps", [I.words(x) for x in ("safe_copy", "stage2", "part1", "final", "chess_piece")], [set(), set(), set(), set(), {"chess"}])
+@case("[526]", "npc_base, then npc_guard and npc_baker: base of an earlier lease, and of the same one")
+def named_after_the_base(w, c):
+    _base(w, "NPC base", "npc_base.blend")
+    for d in ("npc", "elf"):
+        b, s = w.acq({"npc": "Village NPCs", "elf": "Forest elves"}[d])
+        if d == "elf": prop(s, KN, 4, "elf_base.blend")
+        for n in ("guard", "baker"): s.ex(8, O(d + "_base.blend"), M); s.hub_save(P(d + "_" + n + ".blend"))
+        s.rel(True); closed(w)
+    c.eq("models", two(w), [("Elf baker", 8), ("Elf base", 4), ("Elf guard", 8), ("NPC base", 4), ("Npc baker", 8), ("Npc guard", 8)])
+@case("[527]", "one's own file opened again: a step went wrong, a script for each stage")
+def own_file_again(w, c):
+    b, s = w.acq("Rusty"); prop(s, KN, 5, "robot_blockout.blend"); s.ex(1, M); s.ex(4, O("robot_blockout.blend"), M); s.hub_save(P("rusty.blend")); s.rel(True); closed(w)
+    b, s = w.acq("Cavaleiro"); prop(s, KN, 5, "knight_body.blend"); s.ex(5, O("knight_body.blend"), B("plate")); s.hub_save(P("knight_armor.blend")); s.ex(5, O("knight_armor.blend"), B("plume")); s.hub_save(P("knight_complete.blend")); s.rel(True)
+    c.eq("models", two(w), [("Cavaleiro", 15), ("Rusty", 10)])
+@case("[528]", "a copy that becomes the model again: the next day, in the same lease, while its Blender is still open")
+def copy_comes_back(w, c):
+    for how in ("later", "again", "open"):
+        f = f"tower_{how}.blend"; _base(w, "Tower " + how, f, 30); b, s = w.acq("Fix the roof", P(f)); s.ex(6, M); s.hub_save(P(f"windows_{how}.blend"))
+        if how == "again": s.ex(5, O(f"windows_{how}.blend"), M)
+        else:
+            s.rel(how == "later"); w.sync(); w.t += DAY if how == "later" else 0; b2, t = (w.acq("Fix the roof", P(f"windows_{how}.blend")) if how == "later" else (lambda x: (x, w.lease(x, "Fix the roof")))(Box(w, P(f"windows_{how}.blend"))))
+            c.eq("two until then", len([m for m in models(w) if how in str(m)]), 2); t.ex(5, M); s, b = t, b2
+        s.hub_save(P(f)); s.rel()
+        c.eq("one file, one model", w.owner(P(f)) == w.owner(P(f"windows_{how}.blend")), True)
+        if how == "open": x = w.boxes[-2]; t = w.lease(x, "Fix the roof"); t.ex(2, M); t.rel()
+        closed(w)
+    c.eq("models", two(w), [("Tower again", 41), ("Tower later", 41), ("Tower open", 43)])
+@case("[528]", "a character that also brings its base up to date; the next one made out of it")
+def base_brought_up(w, c):
+    _base(w); b, s = w.acq("Zombie pack", P("base_rig.blend")); s.ex(8, M); s.hub_save(P("walker.blend")); s.ex(2, M); s.hub_save(P("base_rig.blend")); s.ex(3, M); s.hub_save(P("walker.blend")); s.ex(5, O("walker.blend"), M); s.hub_save(P("crawler.blend")); s.rel(True)
+    c.eq("models", two(w), [("Base rig", 4), ("Crawler", 5), ("Walker", 13)]); c.eq("the base keeps its file", w.owner(P("base_rig.blend")) != w.owner(P("walker.blend")), True)
+@case("[528]", "a variant that stays one")
+def variant_stays(w, c):
+    _base(w, "Tower", "tower.blend", 30); b, s = w.acq("Lighthouse", P("tower.blend")); s.ex(10, M); s.hub_save(P("lighthouse.blend")); s.ex(3, M); s.hub_save(P("lighthouse.blend")); s.rel(True); c.eq("models", two(w), [("Lighthouse", 13), ("Tower", 30)])
+@case("[531]", "a whole model that was exported goes on under the name of a task; a piece of it never takes its place")
+def exported_goes_on(w, c):
+    b, s = w.acq("Knight"); s.ex(30, B(*KN)); s.export(P("knight.blend")); s.export(P("sword.blend"), only=["Sword", "ArmR"]); s.rel(True); closed(w)
+    b, s = w.acq("Fix the visor", P("knight.blend")); s.ex(5, M); c.eq("live", two(w), [("Knight", 35)]); s.rel(True); closed(w)
+    b, s = w.acq("Knight r2", P("sword.blend")); s.ex(5, M); c.eq("not handed out as the knight", b.log.holds().labels, []); s.hub_save(P("sword.blend")); s.rel(); c.eq("a piece", models(w), [("Knight", 35, ["knight.blend", "sword.blend"]), ("Sword", 5, ["sword.blend"])])
+    c.eq("by label", w.ask("Knight r3")[0], "empty")
+@case("[532]", "the way back does not lead to it who asks for what was in the Blender before")
+def way_back_between(w, c):
+    _base(w, "Tower", "tower.blend", 30); b, s = w.acq("Crate"); prop(s, ("side", "lid"), 5, "crate.blend"); s.rel(); s = w.lease(b, "Fix the roof"); s.ex(5, O("tower.blend"), M); s.hub_save(P("with_windows.blend")); s.ex(5, M); s.hub_save(P("tower.blend")); s.rel()
+    c.eq("crate", w.ask("Crate r2")[0], "empty"); c.eq("models", two(w), [("Crate", 5), ("Tower", 40)])
+@case("[534]", "a copy with the same part names loses only when somebody went on beside it")
+def copy_alone(w, c):
+    b, s = w.acq("Golem"); prop(s, ("body", "head"), 5, "golem.blend"); s.ex(1, M); s.rel(); w.t += 60
+    r = Box(w, P("golem.blend")); w.t += 1; t = w.lease(r, "Golem r2", P("golem.blend")); t.ex(3, B("hat")); t.ex(3, ("rm", ("hat",))); t.rel(); c.eq("the later round", w.find("Golem r3")[0] is r, True)
+    s = w.lease(b, "Golem r3"); s.ex(2, M); s.rel(); c.eq("but not over the one that went on", w.find("Golem r4")[0] is b, True)
+@case("[537]", "what this Blender wrote itself, also by an export, and read")
+def wrote(w, c):
+    b, s = w.acq("Golem"); prop(s, ("body", "head"), 5, "golem.blend"); s.export(P("golem.blend")); s.rel(); h = b.log.holds(); c.eq("last", list(h.wrote.values()), [w.disk[I.key(P("golem.blend"))]["mtime"]])
+    b.restart(); c.eq("after a restart", b.log.holds().wrote, h.wrote)
 
 if __name__ == "__main__":
     only, bad = [a for a in sys.argv[1:] if a != "-v"], 0

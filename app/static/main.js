@@ -210,8 +210,8 @@ function refit(m) {
   if (m.was) {
     const len = b => Math.hypot(...b[1].map((v, i) => v - b[0][i])), k = len(box) / Math.max(len(m.was), 1e-6);
     const off = Math.hypot(...box[0].map((v, i) => (v + box[1][i] - m.was[0][i] - m.was[1][i]) / 2));
-    if (k > 2 || k < .5 || off > len(box) / 2) { cam.touched = false; m.framed = null; }
-    m.was = null;
+    if (m.fresh ? k > 1.25 || k < .8 || off > len(box) / 5 : k > 2 || k < .5 || off > len(box) / 2) { cam.keep = cam.keep || cam.touched; cam.touched = false; m.framed = null; }
+    m.was = null; m.fresh = false;
   }
   m.box = box;
 }
@@ -220,7 +220,7 @@ function drawModel() {
   const m = models.get(S.open); if (!m || document.hidden) return;
   const [w, h] = size(), b = bounds(visible(m), R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo);
   refit(m);
-  if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && m.posing)) { cam.frame(b, false, false); m.framed = m.key; } }
+  if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && m.posing)) { cam.frame(b, false, !!cam.keep); m.framed = m.key; } }
   const t0 = performance.now(), D = m.diff, k = D && !m.posing ? Math.max(0, 1 - (t0 - D.at) / 2600) : 0;
   const tint = k > 0 && S.mode !== 4 ? id => D.add.has(id) ? [.16, .62, .31, .62 * k] : D.mod.has(id) ? [.89, .54, .08, .55 * k] : null : null, sel = S.sel, lit = id => id === sel && S.mode !== 4 ? [.95, .66, .16, .3] : tint ? tint(id) : null;
   m.whole = R.draw(m, cam.view(), { mode: S.mode, unlit: S.unlit, through: S.through, hidden: S.hidden, only: S.only, tint: lit, selected: sel, w, h, bg: BG[S.mode], bounds: b });
@@ -231,7 +231,7 @@ function drawModel() {
 
 function open(id) {
   S.open = id; S.hidden = new Set(); S.only = null; S.sel = null; S.find = ''; $('#find').value = '';
-  cam.touched = false; cam.enabled = true; const m = models.get(id); if (m) { m.framed = null; m.diff = null; }
+  cam.touched = cam.keep = false; cam.enabled = true; const m = models.get(id); if (m) { m.framed = null; m.diff = null; }
   const j = jobOf(id); S.seenFocus[id] = j?.view?.seq || 0; S.model = saved(j) ? id : j?.model?.id || null; S.asked = 0;
   if (saved(j)) details(id);
   $('#bench').hidden = $('#history').hidden = true; $('#model').hidden = false; $('#back').hidden = false; partsKey = actKey = photoKey = null;
@@ -391,10 +391,11 @@ async function sync() {
       }
       if (!wanted(id)) return;
       next.last = next.nodes.length ? next.sigs : old?.last;  // what was there before it was cleared
-      next.box = old?.box; next.was = old?.was;
+      next.box = old?.box; next.was = old?.was; next.fresh = old?.fresh;
       if (id === S.open && old?.last && next.nodes.some(n => !old.last.has(n.id)) && [...old.last.keys()].filter(k => next.sigs.has(k)).length * 2 <= old.last.size) {  // replaced: at most half of it is left (the rule of identity.py)
-        S.hidden = new Set(); S.only = S.sel = null; partsKey = null; next.was = old.box || old.was;
-      }
+        S.hidden = new Set(); S.only = S.sel = null; partsKey = null; next.was = old.box || old.was; next.fresh = true;
+      } else if (id === S.open && old?.last && next.nodes.length && !next.posing && !old.posing && ![...old.last].some(([k, g]) => next.sigs.get(k) === g)) next.was = old.box || old.was;  // same names, but nothing is left as it was
+      if (id === S.open && old && next.nodes.length && visible(old).length && !visible(next).length) { S.hidden = new Set(); S.only = null; partsKey = null; }  // everything went into what the user had hidden
       models.set(id, next); render(); thumbs(); redraw();
     }).then(() => { misses.delete(id); damaged.delete(id); }, e => { const n = (misses.get(id) || 0) + 1; misses.set(id, n); if (n > 2 && / 404$/.test(e.message)) damaged.add(id); }).finally(() => { loading.delete(id); const j = jobOf(id); if (j && j.mseq > (models.get(id)?.mseq ?? 0)) setTimeout(sync, Math.min(400 * 3 ** (misses.get(id) || 0), 15000)); });
   }

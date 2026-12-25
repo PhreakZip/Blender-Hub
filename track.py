@@ -60,6 +60,10 @@ class Book:
         """Everything but this process: for the time and the reviews."""
         return self._once("before", mid, lambda: H.sessions(self.state, mid, self.mine)) if self.taken else self.sessions(mid)
 
+    def taken_from(self, mid):
+        """The model that this one began as a copy of."""
+        return next((self.real(p["forked_from"]) for p in self.sessions(mid) if p.get("forked_from")), None)
+
     def title(self, mid):
         return next((p["title"] for p in self.sessions(mid) if p.get("title")), None)
 
@@ -176,6 +180,7 @@ class Track:
             if not self.open:
                 self.lease_at = now
             self.book.fresh()
+            self._real()
             n = self.log.lease(now, H.clean(label)[:200] or None, asked, live)
             self.log.who()
             self._new()
@@ -198,23 +203,28 @@ class Track:
             if objs != (c.have if c and c.empty is None else {}) and (objs or c):
                 self.seen(now, objs, None, None, count)
 
-    def part(self, now, m, label, origin=False):
-        """A marked collection came in: work of another Blender. m: what its mark says. origin: it was in the file that was opened."""
+    def _real(self):
+        """Another Blender may have joined a copy to its model meanwhile."""
+        for c in self.log.chapters:
+            to = c.kept and c.id and self.book.real(c.id)
+            if to and to != c.id:
+                c.id, c.forked, c.sealed, c.mark, c.sure = to, None, c.sealed and to, c.mark and to, to
+
+    def part(self, now, m, label):
+        """A marked collection came in: work of another Blender. m: what its mark says."""
         with self.lock:
             if self.log.now and m["mid"] != self.log.now.id:
                 names = {H.work_name(x) for x in self.book.names(m["mid"])}
-                if origin and label and not H.is_generic(label) and H.work_name(label) not in names:
-                    return  # a piece taken out of that model, worked on by itself
                 self.log.now.__dict__.setdefault("marks", {})[m["mid"]] = [m["s"], m["born"]]
                 self.log.part(now, m["mid"], not label or H.is_generic(label) or H.work_name(label) in names)
                 self._new()
 
-    def opened(self, now, path, mtime, m, objs, lease=None, user=False, inner=False):
+    def opened(self, now, path, mtime, m, objs, lease=None, user=False, inner=False, piece=None):
         with self.lock:
             self.save(now, force=True)
             self.book.fresh()
             cut = self.last if user and self.open else self._cut(lease)
-            self.log.opened(now, path, mtime, m and m["mid"], objs, cut, lease, user=user, inner=inner)
+            self.log.opened(now, path, mtime, m and m["mid"], objs, cut, lease, user=user, inner=inner, piece=piece)
             self._marked(m)
             self.touched_at, self.cut_from = now, cut
             self._new()
@@ -245,7 +255,7 @@ class Track:
             d = json.loads(text or "null")
             if d and H.ID_RE.fullmatch(str(d["id"])):
                 born = float(d.get("born") or 0)
-                return {"mid": self.known(d["id"]), "s": min(max(float(d.get("s") or 0), 0.0), 1e8), "n": min(max(int(d.get("n") or 0), 0), 9999),
+                return {"mid": self.known(d["id"]), "whole": d.get("whole", True), "s": min(max(float(d.get("s") or 0), 0.0), 1e8), "n": min(max(int(d.get("n") or 0), 0), 9999),
                         "born": born if 0 < born < time.time() + 86400 else None}
         return None
 
@@ -253,17 +263,23 @@ class Track:
         ids = {c.id for c in self.log.chapters}
         return next((c.id for c in self.log.chapters if c.own == mid and mid not in ids), None) or self.book.real(mid)
 
-    def saving(self, now, path, lease, agent=None, export=False):
-        """Before the scene is written to a file of an agent or the user. Returns the mark for that file."""
+    def saving(self, now, path, lease, agent=None, export=False, whole=False):
+        """Before the scene is written to a file of an agent or the user. Returns the mark for that file.
+        whole: how much of what is here is exported, 0 to 1. Without its floor or a helper it is still the model, when the file is called like it."""
         with self.lock:
             self.book.fresh()
-            mid = self.log.saving(now, path, lease, export, agent or self.agent)  # hub_save does not say who
+            self._real()
+            if export and self.log.now:
+                called = [I.words(x) for x in [*self.log.names(self.log.now.id), self.log.label(lease)] if x]
+                whole = whole >= 1 or whole >= .5 and bool(I.words(I.stem(path))) and I.words(I.stem(path)) in called
+            mid = self.log.saving(now, path, lease, export, agent or self.agent, whole)  # hub_save does not say who
             self.touched_at = self.cut_from = now
             self._new()
             if self.log.now.files[-1].kind == "foreign":
                 self.given.add(mid)
                 return json.dumps({"id": mid, "s": 0, "n": 0, "born": round(now)})
-            return self.mark()
+            mark = self.mark()
+            return mark and (json.dumps(dict(json.loads(mark), whole=False)) if export and not whole else mark)
 
     def saved(self, now, path, mtime):
         """It is on disk."""
@@ -272,11 +288,28 @@ class Track:
             if not c or not c.files or c.files[-1].path != I.key(path):
                 return
             f = self.log.saved(now, mtime)
-            if c.names:
+            if c.names and (f.kind != "export" or f.whole):   # a piece is not the model
                 self.book.own(f.path, getattr(f, "as_", None) or c.id)
+            while self.log.joined:
+                self._join(*self.log.joined.pop())
             self.touched_at = self.cut_from = now
             self.saved_at = 0.0
             self._new()
+
+    def _join(self, was, to):
+        """What other Blenders wrote about a copy goes to the model that it became again. Each file keeps its name: whoever still has one open writes it over."""
+        self._new()
+        self._sync(20)   # what this one wrote goes first
+        d = H.folder(self.state, was)
+        with contextlib.suppress(OSError):
+            for f in [f for f in os.listdir(d) if f.endswith(".json") and f != "old.json"]:
+                x = H.load(os.path.join(d, f))
+                if x:
+                    H.store(os.path.join(H.folder(self.state, to), f), dict(x, id=to, title=None, forked_from=None))
+                    self._drop(was, f)
+            H.store(os.path.join(d, "is"), {"id": to})
+            os.remove(os.path.join(d, "model.zip"))
+        self.book.fresh()
 
     def late(self, now, objs, by, count=None, tris=None):
         """That command changed something after all (worker.py: _settle)."""
