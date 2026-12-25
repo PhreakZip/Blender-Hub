@@ -191,7 +191,8 @@ def _whole(tris, weld):
 
 def _inner(tris, weld, co):
     """The faces two closed solids of one mesh share (the bands of a rod, stacked blocks): they are inside. Both must have a face
-    there, one looking against the other: the front of a screen that is flush in its frame only shares its corners."""
+    there, one looking against the other: the front of a screen that is flush in its frame only shares its corners. And only
+    whole flat faces count, against whole flat faces: a ring on a plate leaves the plate open behind its hole."""
     out = np.zeros(len(tris), bool)
     if not len(tris) or _islands(tris, weld).max() == _islands(tris, np.arange(len(weld))).max():
         return out
@@ -206,16 +207,26 @@ def _inner(tris, weld, co):
     for q, x in zip(own, w):
         for v in x:
             at.setdefault(v, set()).add(q)
-    trees = {}
+    trees, at_of, mate = {}, {}, np.zeros(len(tris), np.int64)
     for m, q, (x, y, z) in zip(mine.tolist(), own, w):
         for o in (at[x] & at[y] & at[z]) - {q}:
             if o not in trees:
-                f = t[raw == o]
+                at_of[o] = np.nonzero(raw == o)[0]
+                f = t[at_of[o]]
                 trees[o] = BVHTree.FromPolygons(f.reshape(-1, 3).tolist(), np.arange(len(f) * 3).reshape(-1, 3).tolist())
             hit = trees[o].find_nearest(Vector(t[m].mean(0)))
             if hit[0] is not None and hit[3] < 1e-4 * float(np.linalg.norm(np.ptp(t[m], axis=0))) and float(n[m] @ np.array(hit[1])) * vol[q] * vol[o] < 0:
-                out[m] = True
+                out[m], mate[m] = True, at_of[o][hit[2]]
                 break
+    if out.any():
+        face = _facets(tris, n / np.maximum(np.linalg.norm(n, axis=1), 1e-30)[:, None], np.arange(len(weld)))[0]
+        while True:
+            bad = np.unique(face[~out])
+            new = out & ~np.isin(face, bad)
+            new[new] = ~np.isin(face[mate[new]], bad)
+            if (new == out).all():
+                break
+            out = new
     return out
 
 
@@ -975,6 +986,7 @@ class Judge:
         self.cache, self.n_fits, self.serial = {}, 0, 0
         self.gone, self.sweeps, self.clouds, self.t_end, self.late = set(), {}, {}, math.inf, False
         self.exact, self.deepest, self.low_fault, self.pinched, self.opens = False, 0.0, False, {}, {}
+        self.bare = {}  # (pair, loose solids) with a head pushed in -> was that head in the open at rest?
         self.shallow, self.over, self.hid, self.samples = {}, {}, {}, {}
         P = model.parts
         n = len(P)
@@ -1152,6 +1164,10 @@ class Judge:
             near = [x for x in near if x[0] <= max(tol, first * 1.1)]
             p, n = np.array([x[1] for x in near]).reshape(-1, 3), np.array([x[2] for x in near]).reshape(-1, 3)
         ways = [vec[:, 2]] if size[2] > 1.15 * size[1] else []
+        if ways and len(n):  # a handle on one side tilts the long axis: the hole runs square to the flat face it goes through
+            same = n[np.abs(n @ ways[0]) > 0.985]
+            if len(same) and np.abs(same @ same[0]).min() > 0.9999:
+                ways = [same[0]]
         for x in n:
             if len(ways) < 4 and all(abs(x @ y) < 0.985 for y in ways):
                 ways.append(x)
@@ -1168,6 +1184,13 @@ class Judge:
                         at = (p[s] - c) @ ax * w
                         sec = np.stack([(p[s] - c) @ e, (p[s] - c) @ g], 1)
                         mouths.append([w, float(at.min()), float(at.max()), sec, sec])
+                if len(mouths) == 1:  # the other end may be level with the surface: it comes out there
+                    w = -mouths[0][0]
+                    top = float((z * w).max())
+                    end = z * w > top - 2 * tol
+                    near = [tree.find_nearest(v) for v in [q[end].mean(0).tolist(), *q[end].tolist()]]
+                    if all(x[0] is not None and x[3] <= 2 * tol for x in near) and float(np.array(near[0][1]) @ ax) * w * out_way > 0.9:
+                        mouths.append([w, top, top, flat[end], flat[end]])
                 within = np.ones(len(q), bool)
                 for x in mouths:
                     within &= z * x[0] < x[2] - tol
@@ -1269,6 +1292,17 @@ class Judge:
                     return True
             return False
 
+        def outline(z, w, at):
+            """The section of the part at rest at this height (a hair inside), moved to where it went in."""
+            t = src.home[src.lt[src.isl == si]]
+            s = t @ h["ax"] - h["z"] - (z - w * 2 * self.tol)
+            got = []
+            for a, b in ((0, 1), (1, 2), (2, 0)):
+                e = np.nonzero(s[:, a] * s[:, b] < 0)[0]
+                got.append(t[e, a] + (t[e, b] - t[e, a]) * (s[e, a] / (s[e, a] - s[e, b]))[:, None])
+            got = np.concatenate(got)
+            return list(got + h["ax"] * ((at - got) @ h["ax"])[:, None])
+
         def fits(m, x, rim=False):
             """How far points (seen along the axis) are outside the section of this mouth."""
             q = x @ m["turn"] - m["mid"]
@@ -1306,12 +1340,17 @@ class Judge:
                 level = np.round(np.array([seen(x[n][None])[1][0] for _, n, _ in into]) / self.tol)
                 for z in np.unique(level):  # what went in at the same moment, at one angle: a screw turns as it goes, a disc fits at none
                     some = [q_ for q_, y_ in zip(into, level) if y_ == z]
-                    if not twisted(np.array([q_[2] for q_ in some] + [o_ for y_, o_ in fine if y_ == z]), w):  # the whole section, not only what does not fit
+                    whole = [q_[2] for q_ in some] + [o_ for y_, o_ in fine if y_ == z] + outline(z * self.tol, w, some[0][2])
+                    if not twisted(np.array(whole), w):  # the whole section, not only what does not fit
                         d, n, out = max(some, key=lambda q_: q_[0])
                         if stuck is None or d > stuck[0]:
                             stuck = (d, x[n], out)
             if sure and (z0 * w).max() > m["hi"] + 2 * self.tol and (z1 * w).max() < low - 2 * self.tol:
                 gone = max(gone, float(-(t @ h["ax"]) * w))  # nothing of it is left outside
+        if stuck and (i, j) + k not in self.bare:
+            v = Vector(stuck[1])
+            self.bare[(i, j) + k] = not any(p.closed[y] and _inside(p.tree(y, p.home, True), v, far) for p in P if p is not src
+                                            for y in np.nonzero(((self._boxes(p)[0] <= v) & (self._boxes(p)[1] >= v)).all(1))[0].tolist())
         into = gone if sure else -float(t @ h["ax"]) * (h["in"] or 0)
         if into > 2 * self.tol and not stuck:
             n = f"{src.name} into {dst.name}"
@@ -1553,7 +1592,8 @@ class Judge:
         res, deep = self.pair(i, j, co, F, M)
         if not any(x[0] == "cross" for x in res):
             return res, deep
-        names = [self._cover(i, j, x[5], x[6], F) if x[0] == "cross" else None for x in res]
+        # a head that was in the open and went in whole is a fault, not something hidden: there is one point, where it went in
+        names = [self._cover(i, j, x[5], x[6], F) if x[0] == "cross" and not (len(x[6]) == 1 and self.bare.get((i, j) + tuple(x[5]))) else None for x in res]
         return [("hidden", *x[1:6], n) if n else x for x, n in zip(res, names)], deep
 
     def _touching(self):

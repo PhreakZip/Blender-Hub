@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.15.0 — 2026-12-23
+## 0.15.0 — 2026-12-24
 Modeling without Blender's window, followed in one light app.
 - **Blender Hub app** (`app/`): a bench with a live 3D preview per job and a model view with texture, no texture, wireframe, rendered and emissive modes, parts list, activity and a Roblox-style camera (right button + WASD). Updates arrive right after each command and cost no tokens. `BlenderHub.exe` is compiled on your machine by the installer; no binary in the repository, no new dependency.
 - **Background is the new default** of `hub_acquire` / `hub_start_worker`. A job takes ~230 MB of RAM and no video memory instead of ~2.4 GB + ~1.2 GB VRAM. Windows: `gui=true`, `install.ps1 -Windows` or `BLENDER_HUB_GUI_DEFAULT=1`. Entries with `BLENDER_HUB_GUI_DEFAULT=1` keep their windows; workers restarted from a 0.14 autosave do not.

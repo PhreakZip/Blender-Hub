@@ -39,7 +39,7 @@ export const V = {
 };
 
 // One material = these inputs. Each is a constant, an image or the colour attribute (live_export.py: _Mat).
-const LEAVES = ['BA', 'BB', 'BF', 'EA', 'EB', 'EF', 'ME', 'RO', 'AL', 'NO'];
+const LEAVES = ['BA', 'BB', 'BF', 'EA', 'EB', 'EF', 'ME', 'RO', 'AL', 'NO', 'CO'];
 const SHADOW = LEAVES.length, SCRATCH = LEAVES.length + 1; // texture units after the material's own
 const OPS = { mix: 0, multiply: 1, add: 2, screen: 3, overlay: 4, subtract: 5, lighten: 6, darken: 7 };
 
@@ -113,7 +113,7 @@ void main(){
   } else {
     vec3 base=leafBA().rgb; if((uFlags&4)!=0) base=toLin(vCol.rgb);
     if(uBop>=0) base=blend(uBop,base,leafBB().rgb,clamp(leafBF().r,0.,1.));
-    vec3 em=vec3(0); if((uFlags&1)!=0){ em=leafEA().rgb; if(uEop>=0) em=blend(uEop,em,leafEB().rgb,clamp(leafEF().r,0.,1.)); em=max(em,0.)*uEs; }
+    vec3 em=vec3(0); if((uFlags&1)!=0){ em=leafEA().rgb; if(uEop>=0) em=blend(uEop,em,leafEB().rgb,clamp(leafEF().r,0.,1.)); em=max(em,0.)*uEs; base*=1.-clamp(leafCO().r,0.,1.); } // a glow mixed over a surface hides it
     if(uMode==0){ float k=clamp(cam*.5+.5,0.,1.); float top=.5+.5*n.z; col=(uFlags&8)!=0 ? base : (base*.96+.04)*(.5+.42*k*k+.12*top); if((uFlags&1)!=0) col=max(col,em/max(1.,max(em.r,max(em.g,em.b)))); } // black parts stay visible on the dark stage
     else if(uMode==4){ col=base*.05*(.4+.6*max(cam,0.))+em; }
     else {
@@ -296,6 +296,7 @@ export class Renderer {
     this.setLeaf('EA', 3, e && e.a, [0, 0, 0, 1]); this.setLeaf('EB', 4, e && e.b, W); this.setLeaf('EF', 5, e && e.f, W);
     this.setLeaf('ME', 6, m.metal, [0, 0, 0, 1]); this.setLeaf('RO', 7, m.rough, [.5, .5, .5, 1]); this.setLeaf('AL', 8, m.alpha, W);
     this.setLeaf('NO', 9, m.normal, [.5, .5, 1, 1]); gl.uniform1f(u.uNs, m.normal ? m.normal.s : 1);
+    this.setLeaf('CO', 10, m.cover, [0, 0, 0, 1]);
   }
 
   /* model: {nodes, mats, key}; view: {eye, dir, fov, near, far}; opt: {mode, unlit, through, hidden, only, tint, selected, bg, w, h}

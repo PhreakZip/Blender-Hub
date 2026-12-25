@@ -668,7 +668,19 @@ def _open_kits(users):
             seen.add(kit)
             parts = list(kit.all_objects)
             solid = [p for p in parts if p.type in MESH_TYPES or p.instance_type != "NONE"]
-            cuts = {v for p in parts for m in p.modifiers if m.type == "BOOLEAN" and m.operation != "UNION" for v in _uses(m)}
+            cuts, dull = set(), set()  # what cuts the parts; and those of them that have no look, though what they cut has one
+            for p in parts:
+                for m in p.modifiers:
+                    if m.type == "BOOLEAN" and m.operation != "UNION":
+                        for v in _uses(m):
+                            some = {v} if isinstance(v, bpy.types.Object) else set(v.all_objects)
+                            cuts |= some
+                            if any(q.material for q in p.material_slots):
+                                dull |= {c for c in some if not any(q.material for q in c.material_slots)}
+            for c in [kit, *kit.children_recursive]:  # a collection that holds nothing but cutters
+                if c.objects and all(p in cuts for p in c.objects if p.type in MESH_TYPES):
+                    dull |= cuts & set(c.objects)
+            own = all(p.hide_render for p in solid)  # hidden one by one; else a flag of its own means a hidden part (a collision box)
             whole = off and all(p.hide_render or all(c.hide_render for c in p.users_collection) for p in solid)
             for c in [kit, *kit.children_recursive]:
                 if whole:
@@ -676,11 +688,13 @@ def _open_kits(users):
                 if not c.hide_render:
                     put(c, "hide_viewport")
             for p in parts:
-                if whole and p not in cuts:
+                if whole and own and p not in cuts:
                     put(p, "hide_render")
-                elif whole and not p.hide_render:
-                    saved.append((p, "hide_render", False))
-                    p.hide_render = True
+                elif whole and p in dull:
+                    for k in ("hide_render", "hide_viewport"):
+                        if not getattr(p, k):
+                            saved.append((p, k, False))
+                            setattr(p, k, True)
                 if not p.hide_render:
                     put(p, "hide_viewport")
                 todo.append((p, whole))
@@ -2221,6 +2235,8 @@ def _wire_instances(names, most=300_000, boxes=40_000):
             k = kinds[key] = {"name": ob.original.name, "at": [], "faces": 0, "color": tuple(ob.color)}
             with contextlib.suppress(RuntimeError):
                 me = ob.to_mesh()
+                if me is None:  # its nodes only instance things: they come as entries of their own
+                    continue
                 nv, nf, nl = len(me.vertices), len(me.polygons), len(me.loops)
                 co, vi = np.empty(nv * 3, np.float32), np.empty(nl, np.int32)
                 start, mat = np.empty(nf, np.int32), np.empty(nf, np.int32)
@@ -2274,7 +2290,7 @@ def _wire_instances(names, most=300_000, boxes=40_000):
     return out, warn
 
 
-def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=()):
+def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=(), px=None):
     """World-space copies of the evaluated meshes with a Wireframe modifier about 1.5 px thick at this tile size."""
     dg = bpy.context.evaluated_depsgraph_get()
     lo, hi = _bounds(obs)
@@ -2291,6 +2307,8 @@ def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=()):
             d = max((cam.matrix_world.translation - (lo + hi) / 2).length, 1e-3)
             world_px = 2 * d * math.tan(cd.angle / 2) / size
         thick = 1.5 * world_px
+    elif px:
+        thick = 1.5 * px
     out = []
     sc = bpy.context.scene
     for i, o in enumerate(list(obs) + list(instances)):
@@ -2513,12 +2531,13 @@ _ANIM_COLLS = ("objects", "meshes", "materials", "shape_keys", "cameras", "light
 _CUSTOM_KEY = re.compile(r"""^(.*)\[(["'])(.*)\2\]$""")  # ...["key"]: a custom property
 
 
-def _fcurves(action):
+def _fcurves(action, slot=None):
+    """slot: only those of this user of the action."""
     fcs = getattr(action, "fcurves", None)
     if fcs is None:  # 5.x layered actions
         fcs = []
         with contextlib.suppress(Exception):
-            fcs = [fc for layer in action.layers for strip in layer.strips for cb in strip.channelbags for fc in cb.fcurves]
+            fcs = [fc for layer in action.layers for strip in layer.strips for cb in strip.channelbags if slot is None or cb.slot == slot for fc in cb.fcurves]
     return list(fcs or [])
 
 
@@ -2800,7 +2819,6 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
                 shd.show_xray = True
                 shd.xray_alpha = 0.35
             if shading == "wireframe":  # Workbench ignores display_type WIRE: wire copies of the evaluated meshes
-                inst, warn = _wire_instances({o.name for o in obs + also})
                 for o in obs + [*spread] + [o for o in also if o.type == "EMPTY"]:
                     if o.name in sc.collection.objects:
                         if off is None:
@@ -2810,7 +2828,9 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
                         off.objects.link(o)
                         sc.collection.objects.unlink(o)
                 vl.update()
-                wires = _wire_copies([o for o in obs if not o.hide_render], tag, size, rig, scene_cam, inst)
+                on = [o for o in obs + also if not (o.hide_render or _keyed_off(o, sc.frame_current_final))]
+                inst, warn = _wire_instances({o.name for o in on})
+                wires = _wire_copies([o for o in obs if o in on], tag, size, rig, scene_cam, inst)
         r.resolution_x, r.resolution_y = tile_w, tile_h
         r.resolution_percentage = 100
         r.image_settings.file_format = "PNG"
@@ -2865,7 +2885,8 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
                 if shading == "wireframe":  # the copies are meshes of one pose: rebuild them for this frame
                     _drop_wires(wires, rig)
                     on = [o for o in obs + also if not o.hide_render]
-                    wires = _wire_copies([o for o in obs if o in on], tag, size, rig, scene_cam, _wire_instances({o.name for o in on})[0])
+                    wires = _wire_copies([o for o in obs if o in on], tag, size, rig, scene_cam, _wire_instances({o.name for o in on})[0],
+                                         cam is not None and 2 * dist * math.tan(cam_data.angle / 2) / size)
             if cam is not None:
                 if fixed:
                     az, el = math.radians(fixed["az"]), math.radians(fixed["el"])
@@ -2910,6 +2931,12 @@ def _picture(req, obs, also, n, size, shading, timeline, scene_cam, tag, out_dir
                         {"object": bpy.data.objects, "light": bpy.data.lights, "world": bpy.data.worlds,
                          "mesh": bpy.data.meshes}[kind].remove(idb)
     return frames, sheet, warn
+
+
+def _keyed_off(o, frame):
+    """Its own keys hide it from renders at this frame, whatever the flag says now."""
+    ad = o.animation_data
+    return bool(ad and ad.action and any(fc.data_path == "hide_render" and not fc.mute and fc.evaluate(frame) >= .5 for fc in _fcurves(ad.action, getattr(ad, "action_slot", None))))
 
 
 def _shown_later(o, layer, scripts=True):

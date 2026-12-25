@@ -22,9 +22,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -52,7 +52,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -590,13 +590,21 @@ nt, p, out, new, link = mat('lamp'); e = new('ShaderNodeEmission'); e.inputs[0].
     check("a glow whose strength comes from a node, or mixed over a surface, is exported", v["eye"].get("emit", {}).get("s") == 5 and '"tex"' in json.dumps(v["panel"].get("emit")) and v["lamp"].get("emit", {}).get("s") == 4, {k: v[k].get("emit") for k in ("eye", "panel", "lamp")})
     c = v["painted"]["base"]
     check("a painted mask under a tint keeps its two colours and the mask", c.get("op") == "mix" and '"tex"' in json.dumps(c["f"]) and c["a"]["c"][2] > .3 and c["b"]["c"][0] > .2, c)
-    check("a mask that is turned over on its way into alpha is turned over", all(v[k]["alpha"].get("inv") for k in ("minus", "less", "flip")) and not v["cut"]["alpha"].get("inv"), {k: v[k].get("alpha") for k in ("minus", "less", "flip", "cut")})
-    check("a glow by a sum of values glows, and a glow mixed over a surface covers it", v["five"].get("emit", {}).get("s") == 5 and v["lamp"]["base"].get("b", {}).get("c", [1])[:3] == [0, 0, 0], {k: (v[k].get("emit"), v[k]["base"]) for k in ("five", "lamp")})
+
+    def mean(leaf):  # of what the app draws of it
+        b = blobs.setdefault(leaf["tex"], blob(hub, w, leaf["tex"]) if leaf["tex"] not in blobs else None)
+        x = sum(b[12::4]) / (len(b) // 4 - 3) / 255
+        return 1 - x if leaf.get("inv") else x
+    raw = blob(hub, w, mats["m_painted"]["base"]["a"]["tex"])
+    blobs = {mats["m_painted"]["base"]["a"]["tex"]: raw}
+    m = {k: mean(v[k]["alpha"]) for k in ("minus", "less", "flip", "cut")}
+    plain = run(H, "l1", t, "import numpy as np\nim = bpy.data.images['painted'] if 'painted' in bpy.data.images else bpy.data.images[0]\na = np.empty(len(im.pixels), np.float32); im.pixels.foreach_get(a); a = a.reshape(-1, 4)[:, :3]\nif im.colorspace_settings.name == 'sRGB': a = np.where(a <= .04045, a / 12.92, ((a + .055) / 1.055) ** 2.4)\na = a @ np.array([.2126, .7152, .0722]); result = [float(a.mean()), float((a < 1).mean()), float(np.clip((a - .4) / .1, 0, 1).mean())]")
+    check("a mask that is turned over on its way into alpha is turned over", abs(m["flip"] - 1 + plain[0]) < .02 and abs(m["less"] - plain[1]) < .02 and abs(m["cut"] - plain[2]) < .03, (m, plain, {k: v[k].get("alpha") for k in m}))
+    check("a glow by a sum of values glows, and a glow mixed over a surface covers it", v["five"].get("emit", {}).get("s") == 5 and v["lamp"]["cover"]["c"][0] == 1 and "cover" not in v["five"], {k: (v[k].get("emit"), v[k].get("cover")) for k in ("five", "lamp")})
     run(H, "l1", t, "for o in [o for o in bpy.data.objects if o.name.startswith('w_')]:\n    me = o.data; mt = me.materials[0]; bpy.data.objects.remove(o); bpy.data.meshes.remove(me); bpy.data.materials.remove(mt)")
     run(H, "l1", t, "for k in ('ramp', 'hue', 'gamma', 'curves'):\n    o = bpy.data.objects['q_' + k]; me = o.data; bpy.data.objects.remove(o); bpy.data.meshes.remove(me); bpy.data.materials.remove(bpy.data.materials['q_' + k])")
     time.sleep(1)
     r = ask(hub, w, cmd="live_watch", level="full", since=0)
-    raw = blob(hub, w, mats["m_painted"]["base"]["a"]["tex"])
     check("painted image travels as raw pixels, bottom row first", raw[:4] == b"BHI1" and struct.unpack("<2I", raw[4:12]) == (64, 64) and len(raw) == 12 + 64 * 64 * 4)
     check("a blob leaves the worker once", blob(hub, w, mats["m_painted"]["base"]["a"]["tex"]) is None)
     check("equal meshes travel once", by["painted"]["g"] == by["packed"]["g"] == by["disk"]["g"])
@@ -675,6 +683,19 @@ def http_(port, method, path, token=None, body=None, **headers):
         return r.status, r.read(), dict(r.getheaders())
     finally:
         c.close()
+
+
+def part_paint(hub, H):
+    """Random node trees over images: what the app draws against a render of Blender."""
+    H.start_worker("n1")
+    t = lease(H, "n1", ttl=3000)
+    code = open(os.path.join(ROOT, "tests", "paint_truth.py"), encoding="utf-8").read()
+    out = run(H, "n1", t, code, args={"root": ROOT, "dir": STATE, "seed": 5, "n": 200}, timeout=300)
+    bad = [o for o in out["trees"] if o[1] > .05]
+    check("random trees of image nodes look as in Blender's render", len(out["trees"]) == 200 and len(bad) <= 2 and sum(o[2] for o in out["trees"]) >= 100, (sum(o[2] for o in out["trees"]), bad[:4]))
+    for k, v in out["cases"].items():
+        check(f"material: {k}", v[0] < .03, v)
+    check("painting is not repeated for a material that did not change", out["again"] < .05 and out["same"], (out["again"], out["same"]))
 
 
 def part_server(hub, H):
@@ -1280,6 +1301,18 @@ m = f.modifiers.new("b", "BOOLEAN"); m.object = c; m.solver = "EXACT"; bpy.conte
 f.vertex_groups.new(name="Frame").add(range(len(f.data.vertices)), 1, "REPLACE"); g = args.get("gap", 0); skin(r, f, box("leaf", (1 - g, .1, 2 - g), (0, 0, 1), "Door"))
 """
 RAM = 'r = rig([("Frame", None, (0, 0, 0)), ("Ram", "Frame", (0, 0, 2))]); a = box("Frame", (1.6, 1, .4), (0, 0, 2.2)); joined(a, box("back", (.3, 1, 2.4), (-.95, 0, 1.2)), box("table", (1.6, 1, .5), (0, 0, .25)), g="Frame"); skin(r, a, box("ram", (.3, .3, 1), (0, 0, args["z"]), "Ram"))'
+RING = """
+import bmesh
+def ring(name, W, H, w, h, d, g, y=0, z=1):  # a plate with a square opening, facing -y
+    bm = bmesh.new()
+    f, b = [[[bm.verts.new((sx * a / 2, yy, z + sz * c / 2)) for sx, sz in ((-1, -1), (1, -1), (1, 1), (-1, 1))] for a, c in ((W, H), (w, h))] for yy in (y - d / 2, y + d / 2)]
+    for i in range(4):
+        j = (i + 1) % 4
+        for v in ((f[0][i], f[0][j], f[1][j], f[1][i]), (b[0][j], b[0][i], b[1][i], b[1][j]), (f[0][j], f[0][i], b[0][i], b[0][j]), (f[1][i], f[1][j], b[1][j], b[1][i])): bm.faces.new(v)
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces)
+    me = bpy.data.meshes.new(name); bm.to_mesh(me); bm.free(); o = bpy.data.objects.new(name, me); link(o)
+    o.vertex_groups.new(name=g).add(range(len(me.vertices)), 1, "REPLACE"); return o
+"""
 UNION = """
 def joined(a, *more, g=None):
     for o in more:
@@ -1379,6 +1412,11 @@ JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), 
     ('a barrel whose rear end comes out of the roof', 'r = rig([("Tu", None, (0, 0, 0)), ("G", "Tu", (0, -1, 1.2))]); skin(r, box("turret", (1.6, 2, .5), (0, 0, 1.2), "Tu"), cyl("gun", .08, 2, (0, -1, 1.2), "G", (math.pi / 2, 0, 0)))', {}, ['G x-25..0'], ['Tu>G'], None),
     ('a stubby pin that shows on both sides of its plate', 'r = rig([("Ba", None, (0, 0, 0)), ("A", "Ba", (0, 0, .5))]); skin(r, box("plate", (1.4, 1.4, .3), (0, 0, .95), "Ba"), cyl("a", .23, .9, (0, 0, .95), "A"))', {}, ['A mz0..0.7'], None, None),
     ('a stubby pin whose head is pushed into its plate', UNION + 'r = rig([("Ba", None, (0, 0, 0)), ("A", "Ba", (0, 0, .5))]); m = cyl("a", .23, .9, (0, 0, .95), "A"); joined(m, cyl("head", .4, .1, (0, 0, 1.45)), g="A"); skin(r, box("plate", (1.4, 1.4, .3), (0, 0, .95), "Ba"), m)', {}, ['A mz-0.6..0'], ['Ba>A'], (-.35, -.27)),
+    *[(f"a fist into the block behind an opening {w} x {h}", RING + f'r = rig([("T", None, (0, 0, 0)), ("A", "T", (0, -1.4, 1))]); skin(r, ring("fr", 1.2, 1.2, {w}, {h}, .2, "T", y=-.2), box("bk", (1.2, .6, 1.2), (0, .2, 1), "T"), box("fist", (.2, .8, .2), (0, -1, 1), "A"))', {}, ["A my0..0.9"], ["A>T"], (.49, .52)) for w, h in ((.3, .3), (.35, .8), (.8, .35))],
+    ('a bar whose cross piece goes into the plate', UNION + 'm = box("a0", (.48, .22, .85), (0, 0, 1.185), "A"); joined(m, box("a1", (.12, .44, .11), (0, 0, 1.365), "A"), g="A"); r = rig([("Ba", None, (0, 0, 0)), ("A", "Ba", (0, 0, 1))]); skin(r, box("p0", (1.4, 1.4, .3), (0, 0, 1), "Ba"), m)', {}, ['A mz-0.35'], ['A>Ba'], None),
+    ('a door bolt with a handle on one side', UNION + 'm = box("a0", (.2, .24, .89), (0, 0, .865), "A"); joined(m, box("a1", (.35, .12, .08), (.175, 0, 1.257), "A"), g="A"); r = rig([("Ba", None, (0, 0, 0)), ("A", "Ba", (0, 0, 1))]); skin(r, box("p", (1.6, 1.6, .24), (0, 0, .92), "Ba"), m)', {}, ['A mz0..0.5'], None, None),
+    ('a button cap through the face plate of its console', UNION + 'm = cyl("a", .06, .65, (0, 0, .825), "A"); joined(m, cyl("cap", .15, .06, (0, 0, 1.15), "A"), g="A"); r = rig([("Ba", None, (0, 0, 0)), ("A", "Ba", (0, 0, 1))]); skin(r, box("body", (1.4, 1.4, .3), (0, 0, .85), "Ba"), box("face", (1, 1, .08), (0, 0, 1.04), "Ba"), m)', {}, ['A mz-0.2'], ['Ba>A'], None),
+    *[(f"a piston level with the deck it comes out of, {d}", f'r = rig([("Ba", None, (0, 0, 0)), ("A", "Ba", (0, 0, .5))]); skin(r, box("plate", (1.4, 1.4, .3), (0, 0, .95), "Ba"), cyl("o", .3, 1, (0, 0, .5), "Ba"), cyl("a", .23, .9, (0, 0, {.65 + d}), "A"))', {}, ["A mz0..0.7"], None, None) for d in (0, -.004)],
     ('one bone named twice in a move', 'r = rig([("Ba", None, (0, 0, 0)), ("Wh", "Ba", (1.3, 0, .5))]); skin(r, box("body", (1.8, 3.6, .6), (0, 0, .5), "Ba"), cyl("w", .4, .3, (1.3, 0, .5), "Wh", (0, math.pi / 2, 0)))', {}, ['Wh mx-0.5, Wh x20'], ['Ba>Wh'], None),
     ('a rod through a housing of three stacked blocks', 'r = rig([("Fr", None, (0, 0, 0)), ("P", "Fr", (0, 0, 1))]); obs = [box(f"b{i}", (.4, .4, .5), (0, 0, .25 + i * .5)) for i in range(3)]; [o.select_set(o in obs) for o in bpy.context.scene.objects]; bpy.context.view_layer.objects.active = obs[0]; bpy.ops.object.join(); obs[0].vertex_groups.new(name="Fr").add(range(len(obs[0].data.vertices)), 1, "REPLACE"); skin(r, obs[0], cyl("rod", .05, 1.2, (0, 0, 1.2), "P"))', {}, ['P mz-0.5..0'], None, None),
     ('a magazine that shows at both ends of its grip', 'r = rig([("Fr", None, (0, 0, 0)), ("Mag", "Fr", (0, 0, 0))]); skin(r, box("grip", (.1, .2, .4), (0, 0, 0), "Fr"), box("mag", (.07, .14, .42), (0, 0, 0), "Mag"))', {}, ['Mag mz-0.4..0'], None, None),
@@ -1891,8 +1929,16 @@ for p in args["files"]:
     f = [H._call("p1", "turntable", token=t, agent="A", timeline=[1, 6], size=128, sheet=False, force=True, **kw)["result"]["frames"] for kw in ({}, dict(collection="M"))]
     check("a timeline without a target shows what appears later", all(same(x, y) for x, y in zip(*f)) and not same(f[0][0], f[0][1]), f)
     w = [H._call("p1", "turntable", token=t, agent="A", timeline=[1, 6], size=128, shading="wireframe", sheet=False, force=True, collection="M")["result"]["frames"]][0]
+    keyed = H._call("p1", "turntable", token=t, agent="A", views=1, size=128, shading="wireframe", sheet=False, force=True, collection="M")["result"]["frames"][0]
     run(H, "p1", t, "for o in bpy.data.objects:\n    o.animation_data_clear(); h = o.name != 'crate'; o.hide_viewport = o.hide_render = h")
     still = H._call("p1", "turntable", token=t, agent="A", timeline=[1], size=128, shading="wireframe", sheet=False, force=True, collection=None)["result"]["frames"][0]
+    alone = H._call("p1", "turntable", token=t, agent="A", views=1, size=128, shading="wireframe", sheet=False, force=True, objects=["crate"])["result"]["frames"][0]
+    check("a still wireframe leaves out what keys hide at this frame", run(H, "p1", t, """
+import numpy as np
+def px(p):
+    i = bpy.data.images.load(p); a = np.empty(len(i.pixels), np.float32); i.pixels.foreach_get(a); bpy.data.images.remove(i); a = a.reshape(-1, 4); return a, abs(a - a[0]).max(1) > .05
+(a, x), (b, y) = px(args["f"][0]), px(args["f"][1]); result = [bool((a[:, 2] - a[:, 0] > .12).any()), float(x.mean()), float(y.mean())]
+""", args={"f": [keyed, alone]})[0] is False, (keyed, alone))
     share = run(H, "p1", t, """
 import numpy as np
 result = []
@@ -1910,6 +1956,16 @@ for p in args["files"]:
         new(KIT_TOOLS + "a = group('M', True); k_ = group('Kit', True); bpy.context.scene.collection.children.unlink(k_); a.children.link(k_); w = cube('wall', 1, (0, 0, .5), (1, .8, .5), k_); q = bpy.data.collections.new('Cutters'); k_.children.link(q); c = cube('hole', .5, (.5, 0, .3), (0, 1, 0), q); m = w.modifiers.new('m', 'BOOLEAN'); m.object = c; m.solver = 'EXACT'; q.hide_viewport = q.hide_render = True; put(k_, -2, a); put(k_, 2, a); bpy.context.view_layer.update(); " + how)
         f.append([H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, shading=sh, sheet=False, force=True)["result"]["frames"][0] for sh in ("solid", "wireframe")])
     check("the cutters of a kit are not drawn when the whole model is hidden by its collections", all(same(x, y) for x, y in zip(*f)), f)
+    # a kit looks as it does in renders when the flags are on the collections of the whole model
+    kits = {"a window seated in its wall": "w = cube('wall', 1, (0, 0, .5), (1, .8, .5), k_); g = cube('glass', .5, (.5, 0, .5), (.3, .6, 1), k_); g.scale.x = .2; m = w.modifiers.new('m', 'BOOLEAN'); m.object = g; m.solver = 'EXACT'",
+            "a collision box with flags of its own": "cube('house', .8, (0, 0, .5), (1, .8, .5), k_); u = cube('UCX', 1.2, (0, 0, .5), (1, 0, 1), k_); u.hide_viewport = u.hide_render = True",
+            "a collection of cutters": "w = cube('wall', 1, (0, 0, .5), (1, .8, .5), k_); q = bpy.data.collections.new('Cutters'); k_.children.link(q); c = cube('hole', .5, (.5, 0, .3), (0, 1, 0), q); m = w.modifiers.new('m', 'BOOLEAN'); m.operand_type = 'COLLECTION'; m.collection = q; m.solver = 'EXACT'; q.hide_viewport = q.hide_render = True"}
+    for name, code in kits.items():
+        f = []
+        for how in ("hide('M')", "[setattr(c, k, True) for c in [a, *a.children_recursive] for k in ('hide_viewport', 'hide_render')]"):
+            new(KIT_TOOLS + "a = group('M', True); k_ = group('Kit', a); " + code + "; put(k_, -2, a); put(k_, 2, a); bpy.context.view_layer.update(); " + how)
+            f.append([H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, shading=sh, sheet=False, force=True)["result"]["frames"][0] for sh in ("solid", "wireframe")])
+        check(f"in a kit of a model hidden by its collections: {name}", all(same(x, y) for x, y in zip(*f)), f)
     posts = """
 s = cube('post', .06, (3, 0, 0), (1, .6, 0), group('Src', True)); hide('Src')
 cu = bpy.data.curves.new('path', 'CURVE'); cu.dimensions = '3D'; sp = cu.splines.new('POLY'); sp.points.add(2)
@@ -1930,6 +1986,9 @@ for p in args["files"]:
     x = np.nonzero(abs(a - a[0, 0]).max(2) > .05)[1]; result.append(int(np.ptp(x)) if len(x) else 0)
 """, args={"files": f})
     check("a fence whose path only places its posts is drawn and framed", all(x["ok"] for x in r) and len(f) == 4 and min(wide) > 50, (wide, [x.get("error") for x in r]))
+    new(KIT_TOOLS + "a = group('Kit', True)\n" + posts + "\nm = group('M', True); put(a, -1, m); put(a, 1, m); a.hide_viewport = True")
+    r = [H._call("p1", "turntable", token=t, agent="A", views=1, size=128, sheet=False, force=True, collection="M", shading="wireframe", **kw) for kw in ({}, dict(timeline=[1, 2]))]
+    check("wireframe of a kit that holds such a fence", all(x["ok"] for x in r), [x.get("error") for x in r])
     lamp = "a = group('M', True); cube('foot', .1, (0, 0, .05), (1, 0, 0), a); cube('head', .08, (.1, 0, .3), (0, 0, 1), a); bpy.ops.curve.primitive_bezier_curve_add(radius=.1, location=(0, 0, .2)); c = bpy.context.object; c.data.bevel_depth = .012; [x.objects.unlink(c) for x in c.users_collection]; a.objects.link(c); "
     f = []
     for more in ("", "bpy.ops.object.select_all(action='DESELECT'); c.select_set(True); bpy.context.view_layer.objects.active = c; bpy.ops.object.convert(target='MESH')"):

@@ -22,6 +22,8 @@ import time
 import bpy
 import numpy as np
 
+import live_paint
+
 MESH_TYPES = {"MESH", "CURVE", "FONT", "SURFACE", "META"}
 MAX_TRIS_OBJECT = 1_000_000   # one mesh
 MAX_TRIS_TOTAL = 2_000_000    # all different meshes together (memory)
@@ -31,7 +33,16 @@ MAX_IMAGE = 2048
 VERT = np.dtype([("p", "<f4", 3), ("n", "<i2", 4), ("uv", "<f4", 2), ("c", "u1", 4)])
 _IMG = {}       # image key -> (stamp, id): avoids hashing the same pixels on every publish
 _IMG_AT = {}    # image name -> time of the last read of unsaved pixels
-_STALE = [False]  # this pass reused pixels read less than a second ago: another pass must follow
+_STALE = [False]  # this pass reused pixels read less than a second ago, or left pictures to paint: another pass must follow
+_PAINTED = {}   # what a tree of nodes computes -> (blob id, its highest value)
+_PIXELS = {}    # images read for painting, during one pass
+_SPENT = [0.0]  # seconds painted in this pass
+MAX_PAINT_S = 0.5
+
+
+class _All:
+    def __contains__(self, _):
+        return True
 
 
 def _id(prefix, *parts):
@@ -264,23 +275,107 @@ class _Mat:
     def __init__(self, m, known, blobs):
         self.m, self.known, self.blobs = m, known, blobs
         self.approx, self.uv, self.vc = set(), None, None
+        self.busy, self.lost, self.memo = False, False, {}
 
     def miss(self, node):
         self.approx.add(getattr(node, "bl_label", None) or str(node))
 
-    @staticmethod
-    def source(sock):
-        """(node, output socket) feeding a socket, through reroutes; None when unlinked."""
-        seen = 0
-        while sock is not None and sock.is_linked and seen < 64:
-            ln = next((x for x in sock.links if not x.is_muted), None)
-            if ln is None:
-                return None
-            nd = ln.from_node
-            if nd.bl_idname != "NodeReroute":
-                return nd, ln.from_socket
-            sock, seen = nd.inputs[0], seen + 1
-        return None
+    source = staticmethod(live_paint.source)
+
+    def whole(self, f, sock, peak):
+        """What this input is: as the app can draw it by itself or, when that loses something of its images, as one picture
+        painted from its nodes. peak: values above 1 count (a glow): the leaf carries its highest one in "k"."""
+        key = (f.__name__, sock.as_pointer())
+        if self.busy:
+            if key not in self.memo:
+                self.memo[key] = f(sock)
+            return self.memo[key]
+        nodes = live_paint.upstream([sock])
+        r = self.plain(sock)
+        if r:
+            return r if f == self._leaf else {"a": r}
+        if any(n.bl_idname == "ShaderNodeTexImage" for n in nodes) and any(n.mute or n.bl_idname in live_paint.KNOWN for n in nodes):
+            was, real = (set(self.approx), self.uv, self.vc), (self.known, self.blobs)
+            self.known, self.blobs, self.lost = _All(), {}, False  # only to see whether something gets lost: no image travels for it
+            try:
+                self.raw(f, sock)
+            finally:
+                self.known, self.blobs = real
+                self.approx, self.uv, self.vc = set(was[0]), *was[1:]
+            if self.lost:
+                p = self.paint([sock], lambda P: P.at(sock), "one", sock.type == "VALUE", peak)
+                if p:
+                    return p if f == self._leaf else {"a": p}
+        return self.raw(f, sock)
+
+    def plain(self, sock):
+        """A colour computed from nothing but colours is known exactly."""
+        nodes = live_paint.upstream([sock])
+        if not nodes or not all(n.bl_idname in live_paint.KNOWN | {"ShaderNodeRGB", "ShaderNodeValue"} for n in nodes):
+            return None
+        P = live_paint.Paint([sock], {}, {})
+        v = P.at(sock)[0, 0]
+        return None if P.approx else self.const([float(x) for x in v] if len(v) > 1 else float(v[0]))
+
+    def raw(self, f, sock):
+        self.busy, self.memo = True, {}
+        try:
+            return f(sock)
+        finally:
+            self.busy = False
+
+    def paint(self, socks, get, tag, data, peak):
+        """A leaf with the picture get(Paint) computes from these inputs, or None."""
+        was, uv = set(self.approx), self.uv
+        try:
+            pics, ids, uvs = {}, [], set()
+            for n in live_paint.upstream(socks):
+                if n.bl_idname != "ShaderNodeTexImage" or n.mute or not n.image:
+                    continue
+                im, d, self.uv = n.image, {}, None
+                self.mapping(n, d)
+                uvs.add(self.uv)
+                if im.source in ("SEQUENCE", "MOVIE", "TILED") or n.projection != "FLAT":
+                    self.miss(n)
+                k = _image(im, _All(), {})
+                if k is None:
+                    raise live_paint.CannotPaint
+                d = {"id": f"{k}/{im.colorspace_settings.name}/{im.alpha_mode}", "xf": d.get("xf", [0, 0, 0, 1, 1]), "near": n.interpolation == "Closest",
+                     "ext": {"REPEAT": None, "MIRROR": "mirror", "CLIP": "clip"}.get(n.extension, "extend"), "name": im.name}
+                pics[n.as_pointer()] = d
+                ids.append(d)
+            if len(uvs) != 1 or uv and uvs != {uv}:
+                raise live_paint.CannotPaint  # no image, or two UV maps
+            self.uv = next(iter(uvs))
+            P = live_paint.Paint(socks, pics, _PIXELS)
+            key = _id("p_", repr((tag, data, peak, ids)).encode(), live_paint.signature(socks).encode())
+            hit = _PAINTED.get(key)
+            if not hit or not (hit[0] in self.known or hit[0] in self.blobs):
+                if _SPENT[0] > MAX_PAINT_S:  # the rest in the next pass
+                    _STALE[0] = True
+                    raise live_paint.CannotPaint
+                t0 = time.perf_counter()
+                a = get(P)
+                top = max(float(a.max()), 1.0) if peak else 1.0
+                px = live_paint.rgba8(a / top, data, P.w, P.h)
+                blob = b"BHI1" + struct.pack("<2I", P.w, P.h) + px.tobytes()
+                hit = _id("t_", blob), top, sorted(P.approx)
+                self.blobs[hit[0]] = blob
+                if not _STALE[0]:
+                    if len(_PAINTED) > 500:
+                        _PAINTED.clear()
+                    _PAINTED[key] = hit
+                _SPENT[0] += time.perf_counter() - t0
+            self.approx.update(hit[2])
+            r = dict(P.place, tex=hit[0], name=ids[0]["name"])
+            if data:
+                r["lin"] = True
+            if peak and hit[1] > 1:
+                r["k"] = _f(hit[1], 4)
+            return r
+        except live_paint.CannotPaint:
+            self.approx, self.uv = was, uv
+            return None
 
     @staticmethod
     def const(v):
@@ -316,14 +411,25 @@ class _Mat:
             self.miss(n)
             return
 
-    def leaf(self, sock):
+    def leaf(self, sock, peak=False):
+        return self.whole(self._leaf, sock, peak)
+
+    def color(self, sock, peak=False):
+        """A leaf, or one mix of two leaves: {"a","b","op","f"}."""
+        return self.whole(self._color, sock, peak)
+
+    def _leaf(self, sock):
         src = self.source(sock)
         if src is None:
             return self.const(sock.default_value)
         nd, out = src
         t = nd.bl_idname
+        r = self.plain(sock)
+        if r:
+            return r
         if nd.mute:
             self.miss(nd)
+            self.lost |= live_paint.has_image(sock)
             return self.const(getattr(sock, "default_value", 0.8))
         if t == "ShaderNodeTexImage":
             im = nd.image
@@ -368,7 +474,12 @@ class _Mat:
                 return self.const([x * (1 - f) + (1 - x) * f for x in r["c"][:3]])
             if nd.inputs[0].default_value > 0.99:
                 return dict(r, inv=not r.get("inv"))
+        if t == "ShaderNodeMath" and nd.operation == "SUBTRACT" and not nd.inputs[0].is_linked and nd.inputs[0].default_value == 1:
+            r = self.leaf(nd.inputs[1])
+            if "c" not in r:
+                return dict(r, inv=not r.get("inv"))
         self.miss(nd)
+        self.lost |= t in live_paint.KNOWN and live_paint.has_image(sock)
         if sock.type == "VALUE" and t in ("ShaderNodeValToRGB", "ShaderNodeMath", "ShaderNodeMapRange", "ShaderNodeClamp"):
             for i in nd.inputs:
                 if i.is_linked:
@@ -392,7 +503,7 @@ class _Mat:
         if t in ("ShaderNodeMix", "ShaderNodeMixRGB") and (t == "ShaderNodeMixRGB" or nd.data_type == "RGBA"):
             x = self.color(sock)  # a mix inside a mix: one leaf for both
             a, b, f = x["a"], x["b"], x["f"]
-            w = f["c"][0] if "c" in f else 0.0  # a painted mask: the surface is mostly what is under it
+            w = f["c"][0] if "c" in f else 0.0  # a mask that cannot be painted: the surface is mostly what is under it
             if "c" in a and "c" in b and x["op"] in ("mix", "multiply"):
                 return self.const([p + (q - p) * w if x["op"] == "mix" else p * (1 - w + w * q) for p, q in zip(a["c"][:3], b["c"][:3])])
             if x["op"] == "mix":
@@ -410,14 +521,14 @@ class _Mat:
                 return i.default_value
         return 1.0 if sock.name == "Emission Strength" else getattr(sock, "default_value", 0.8)  # something drives it: it is not dark
 
-    def color(self, sock):
-        """A leaf, or one mix of two leaves: {"a","b","op","f"}."""
+    def _color(self, sock):
         src = self.source(sock)
         if src and src[0].bl_idname in ("ShaderNodeMix", "ShaderNodeMixRGB") and not src[0].mute:
             nd = src[0]
             if nd.bl_idname == "ShaderNodeMix":
                 if nd.data_type != "RGBA":
                     self.miss(nd)
+                    self.lost |= live_paint.has_image(sock)
                     return {"a": self.leaf(sock)}
                 fac, a, b = nd.inputs[0], next(i for i in nd.inputs if i.name == "A" and i.type == "RGBA"), \
                     next(i for i in nd.inputs if i.name == "B" and i.type == "RGBA")
@@ -427,6 +538,7 @@ class _Mat:
                   "SUBTRACT": "subtract", "LIGHTEN": "lighten", "DARKEN": "darken"}.get(nd.blend_type)
             if op is None:
                 self.miss(nd)
+                self.lost |= live_paint.has_image(sock)
             f, lb = self.leaf(fac), self.leaf(b)
             under = self.source(a)
             if op == "multiply" and "c" in lb and "c" in f and under and under[0].bl_idname in ("ShaderNodeMix", "ShaderNodeMixRGB") and not under[0].mute:
@@ -435,19 +547,27 @@ class _Mat:
                     k = [1 - f["c"][0] + f["c"][0] * v for v in lb["c"][:3]]
                     if any("c" not in x[i] for i in "ab") and min(k) < 0.98:
                         self.miss(under[0])
+                        self.lost |= live_paint.has_image(a)
                     return dict(x, **{i: self.const([p * q for p, q in zip(x[i]["c"][:3], k)]) for i in "ab" if "c" in x[i]})
             return {"a": self.leaf(a), "b": lb, "op": op or "mix", "f": f}
         return {"a": self.leaf(sock)}
 
     def glow(self, color, strength):
         """(colour, strength) of an emission; a strength that is an image or an attribute cuts the colour."""
-        em, st = self.color(color), self.leaf(strength)
+        was, uv = set(self.approx), self.uv
+        em, st = self.color(color, True), self.leaf(strength, True)
+        k = em["a"].get("k", 1.0) * st.get("k", 1.0)
         if "c" in st:
-            return em, _f(st["c"][0], 4)
+            return em, _f(st["c"][0] * k, 4)
         if "b" in em:
+            now, self.approx, self.uv = (self.approx, self.uv), was, uv
+            p = self.paint([color, strength], lambda P: P.at(color) * P.val(strength), "glow", False, True)
+            if p:
+                return {"a": p}, p.get("k", 1.0)
+            self.approx, self.uv = now
             self.miss("Emission Strength")
-            return em, 1.0
-        return {"a": em["a"], "b": st, "op": "multiply", "f": {"c": [1.0] * 4}}, 1.0
+            return em, _f(k, 4)
+        return {"a": em["a"], "b": st, "op": "multiply", "f": {"c": [1.0] * 4}}, _f(k, 4)
 
     def shader(self, sock, out, depth=0):
         src = self.source(sock)
@@ -479,7 +599,7 @@ class _Mat:
             em, st = self.glow(nd.inputs["Color"], nd.inputs["Strength"])
             out["emit"] = dict(em, s=st)
             out.setdefault("base", {"a": {"c": [0, 0, 0, 1]}})
-            out["glow"] = True
+            out["glow"] = nd.inputs["Color"], nd.inputs["Strength"]
         elif t in ("ShaderNodeBsdfDiffuse", "ShaderNodeBsdfAnisotropic", "ShaderNodeBsdfGlossy"):
             out["base"] = self.color(nd.inputs["Color"])
             if t != "ShaderNodeBsdfDiffuse":
@@ -495,7 +615,6 @@ class _Mat:
                 self.shader(nd.inputs[2] if ta else nd.inputs[1], out, depth + 1)
                 out["alpha"] = fac if ta else ({"c": [1 - fac["c"][0]] * 3 + [1.0]} if "c" in fac else dict(fac, inv=True))
             else:
-                self.miss(nd)
                 x, y = {}, {}
                 self.shader(nd.inputs[1], x, depth + 1)
                 self.shader(nd.inputs[2], y, depth + 1)
@@ -503,14 +622,21 @@ class _Mat:
                 if y.get("glow") and not x.get("glow") or x.get("glow") and not y.get("glow"):  # a glow painted over a surface
                     e, o = (y, x) if y.get("glow") else (x, y)
                     out.update(o)
+                    f = fac if e is y else (dict(fac, inv=not fac.get("inv")) if "c" not in fac else {"c": [1 - fac["c"][0]] * 3 + [1.0]})
+                    out["cover"] = f  # what the glow hides of the surface
                     if "b" not in e["emit"]:
-                        f = fac if e is y else (dict(fac, inv=True) if "c" not in fac else {"c": [1 - fac["c"][0]] * 3 + [1.0]})
                         out["emit"] = {"a": e["emit"]["a"], "b": f, "op": "multiply", "f": {"c": [1.0] * 4}, "s": e["emit"]["s"]}
-                        if "b" not in out.get("base", {"b": 1}):
-                            out["base"] = {"a": out["base"]["a"], "b": {"c": [0, 0, 0, 1]}, "op": "mix", "f": f}
+                    elif "c" in f:
+                        out["emit"] = dict(e["emit"], s=_f(e["emit"]["s"] * f["c"][0], 4))
                     else:
-                        out["emit"] = e["emit"]
+                        c, s, m = *e["glow"], nd.inputs[0]
+                        p = self.paint([c, s, m], (lambda P: P.at(c) * P.val(s) * P.val(m).clip(0, 1)) if e is y else (lambda P: P.at(c) * P.val(s) * (1 - P.val(m).clip(0, 1))),
+                                       "over" if e is y else "under", False, True)
+                        if not p:
+                            self.miss(nd)
+                        out["emit"] = {"a": p, "s": p.get("k", 1.0)} if p else e["emit"]
                 else:
+                    self.miss(nd)
                     out.update(y if heavy else x)
         elif t == "ShaderNodeAddShader":
             self.shader(nd.inputs[0], out, depth + 1)
@@ -537,6 +663,7 @@ class _Mat:
             out["base"] = {"a": self.const(m.diffuse_color)}
             out.setdefault("rough", self.const(m.roughness))
             out.setdefault("metal", self.const(m.metallic))
+        out.pop("glow", None)
         a = out.get("alpha")
         if a and a.get("c", [0])[0] >= 0.999:
             out.pop("alpha")
@@ -568,7 +695,8 @@ def export(known, agent_of, stop):
     blobs, mats, geo, nodes, used = {}, {}, {}, [], {}
     unique = drawn = total = 0
     omitted, bad = [], set()
-    _STALE[0] = False
+    _STALE[0], _SPENT[0] = False, 0.0
+    _PIXELS.clear()
     dg = bpy.context.evaluated_depsgraph_get()
     rendered = _rendered_objects()
     mat_id = {}
@@ -672,6 +800,7 @@ def export(known, agent_of, stop):
             add(node, shape((ob.data.as_pointer(), uvs, vcs), ob.data, uvs, vcs))
         else:
             waiting[key] = (node, orig, uvs, vcs)
+    _PIXELS.clear()
     for key, (node, orig, uvs, vcs) in waiting.items():
         if key in came:
             continue  # else no mesh came: a curve without bevel, only edges
