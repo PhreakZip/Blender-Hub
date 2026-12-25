@@ -106,7 +106,8 @@ class World:
     def find(self, label=None, blend=None):
         """Hub.resume: (box, "continues" | "used" | None)"""
         want = "" if not label or H.is_generic(label) else H.work_name(label)
-        for b in self.boxes:
+        found = []
+        for i, b in enumerate(self.boxes):
             if not b.alive:
                 continue
             h = b.log.holds()
@@ -118,8 +119,9 @@ class World:
             else:
                 ok = named
             if ok:
-                return b, "used" if b.live else "continues"
-        return None, None
+                found.append((h.changed[0], not h.emptied, h.changed[1], -i, b))   # the newest work wins (hub._State)
+        best = max(found, key=lambda f: f[:4], default=(None,))[-1]
+        return best, best and ("used" if best.live else "continues")
 
     def ask(self, label=None, blend=None):
         """What hub_acquire would give: (kind, objects). Changes nothing."""

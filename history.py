@@ -38,9 +38,13 @@ DEFAULTS = {"cube", "sphere", "icosphere", "cylinder", "cone", "torus", "plane",
 # A review number: "review 3", "rev. 3", "revisão 3" anywhere; "r3" and "round 3" only where a name ends (R6, R8 and R15 are not:
 # those are rigs, cars and the like, so a capital R counts up to 5, and r15 never).
 _A, _Z = r"(?<![^\W_])", r"(?![^\W_])"
-_END = r"(?=\s*(?:$|[()\[\]:,;|/]|[-\u2013\u2014]\s))"
+_WORD = r"(?i:fix(?:es)?|corrections?|corre[c\u00e7](?:[a\u00e3]o|[o\u00f5]es)|changes?|ajustes?|adjustments?|updates?|polish|feedback|check|reviewer|revisor|re-?review)"
+_END = r"(?=\s*(?:$|(?:" + _WORD + r"\s*)+$|[()\[\]:,;|/]|[-\u2013\u2014]\s))"
 _REVIEW = re.compile(_A + r"(?:(?i:rev|review|revision|revis[aã]o)[\W_]{0,2}(\d{1,3})" + _Z + r"|(?i:review|revision|revis[aã]o)" + _Z +
                      r"|(?i:round|rodada)[\W_]{0,2}(\d{1,3})" + _Z + _END + r"|(?:r(?!15)(\d{1,2})|R([1-5]))" + _Z + _END + ")")
+
+
+_OF = re.compile(r"^\s*(?i:(?:the|a|uma?)\s+)?(?i:(?:re-?)?review|revis[a\u00e3]o|revision)\s+(?i:of|de|d[oa]s?)\s+(?i:(?:the|an?|os?|as?|uma?)\s+)?(?=\w)")   # "review of the well"
 
 
 # ---------------------------------------------------------------- names
@@ -56,10 +60,10 @@ def _name(label):
 
 def _reviews(label):
     """(the label without its review numbers, the numbers)"""
-    label, found = clean(label), []
+    label, found = _OF.sub("", clean(label)), []
     while True:
         m = next((m for m in _REVIEW.finditer(label) if re.search(r"\w", label[:m.start()])), None)
-        if m and re.match(r"[\s)\]]*[(\[:,;|/\-\u2013\u2014]", label[m.end():]):
+        if m and re.match(r"[\s)\]]*[(\[:,;|/\-\u2013\u2014]|\s*(?:" + _WORD + r"\s*)+$", label[m.end():]):
             label = label[:m.end()]
         found += [int(x) for m in _REVIEW.finditer(label) for x in m.groups() if x]
         less = _REVIEW.sub(" ", label)

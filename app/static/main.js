@@ -234,9 +234,8 @@ async function details(id) {
 function follow() {
   if (!S.open || !S.rev) return;
   const j = S.jobs.find(x => x.id === S.open), swap = id => { const m = models.get(S.open); if (m) models.set(id, { ...m, mseq: -1 }); S.open = id; partsKey = actKey = photoKey = nowKey = null; render(); sync(); poke(); };
-  if (j) {  // the agent went on to another model: what was picked on the one before says nothing here
+  if (j) {
     const id = j.model?.id || S.model;
-    if (S.model && id !== S.model) { S.hidden = new Set(); S.only = S.sel = null; partsKey = null; }
     S.model = id; return;
   }
   if (!S.model) return close();
@@ -286,7 +285,6 @@ function side(j) {
   if (dl.childElementCount !== rows.length) dl.replaceChildren(...rows.map(() => el('div', {}, el('dt'), el('dd'))));
   rows.forEach(([k, v], i) => { const d = dl.children[i]; put(d.firstChild, t(k)); put(d.lastChild, v); d.title = k === 'worktime' ? t('worktimeWhy') : k === 'reviews' ? t('reviewsWhy') : ''; });
   photo(j);
-  if (S.only && m && !m.nodes.some(n => S.only.has(n.id))) S.only = null;  // built anew with other names
   const pk = [m?.key, S.find, S.sel, [...S.hidden].join(), S.only && [...S.only].join(), getLang()].join('~');
   if (pk !== partsKey) { partsKey = pk; parts(m); }
   const ak = j.history.length + '/' + (j.history.at(-1)?.at ?? 0) + getLang() + Math.floor(now() / 30);
@@ -377,6 +375,10 @@ async function sync() {
         else if (old.posing && old.framed) next.framed = next.key;
       }
       if (!wanted(id)) return;
+      next.last = next.nodes.length ? next.sigs : old?.last;  // what was there before it was cleared
+      if (id === S.open && old?.last && next.nodes.length && !next.nodes.some(n => old.last.has(n.id))) {  // another model: seen whole, whatever was picked or turned before
+        S.hidden = new Set(); S.only = S.sel = null; cam.touched = false; next.framed = null; partsKey = null;
+      }
       models.set(id, next); render(); thumbs(); redraw();
     }).then(() => { misses.delete(id); damaged.delete(id); }, e => { const n = (misses.get(id) || 0) + 1; misses.set(id, n); if (n > 2 && / 404$/.test(e.message)) damaged.add(id); }).finally(() => { loading.delete(id); const j = jobOf(id); if (j && j.mseq > (models.get(id)?.mseq ?? 0)) setTimeout(sync, Math.min(400 * 3 ** (misses.get(id) || 0), 15000)); });
   }

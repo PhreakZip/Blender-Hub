@@ -4,7 +4,7 @@ motion test of rigs (hub_measure moves=[...]).
     python tests/test_app.py <part>      (one of PARTS below; they are independent parts: they can run at the same time)
     python tests/test_app.py                             (all, one after the other)
 
-Own state folder and ports (temp folder, 9101-14453), and for the installer an own desktop folder, registry key and windows:
+Own state folder and ports (temp folder, 9101-15892), and for the installer an own desktop folder, registry key and windows:
 never touches a real session or installation. No browser needed.
 """
 import contextlib
@@ -24,9 +24,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "which", "record", "history", "models", "files", "sets", "mixups"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "which", "record", "history", "models", "files", "sets", "mixups", "newest"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701, "sets": 14941, "which": 15181, "mixups": 15421}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701, "sets": 14941, "which": 15181, "mixups": 15421, "newest": 15661}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -55,7 +55,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "which": part_which, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files, "sets": part_sets, "mixups": part_mixups}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "which": part_which, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files, "sets": part_sets, "mixups": part_mixups, "newest": part_newest}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -4041,6 +4041,147 @@ bpy.ops.object.camera_add(location=(0, -5, 0), rotation=(1.57, 0, 0)); bpy.conte
         check("two sessions one after the other on a full computer: both get a Blender", not bad, bad)
     finally:
         hub.MAX_WORKERS = keep
+
+
+def part_newest(hub, H):
+    """The newest work wins, and what an answer says is so: copies, clears, exports, lists."""
+    call, book, model, work, days_later, CUBE = _history_tools(hub, H)
+    P = lambda n: os.path.join(STATE, n).replace("\\", "/")
+    CLEAR = "for o in list(bpy.data.objects): bpy.data.objects.remove(o)\n"
+    NAMES = "result = sorted(o.name for o in bpy.data.objects)"
+
+    def ex(g, code, agent="Ana", raw=False, **k):
+        r = call("hub_exec", worker=g["worker"], token=g["token"], agent=agent, code=code, **k)
+        assert raw or "error" not in r["result"], r
+        return r if raw else r["result"]["result"]
+
+    def fail(g, code):
+        try:
+            return str(ex(g, code, raw=True))
+        except Exception as e:
+            return str(e)
+
+    def acq(label, blend=None, **k):
+        return call("hub_acquire", label=label, gui=False, **({"blend": P(blend)} if blend else {}), **k)
+
+    def rel(g, **k):
+        out = call("hub_release", worker=g["worker"], token=g["token"], **k)
+        time.sleep(0 if k else .3)
+        return out
+
+    def save(g, name):
+        call("hub_save", worker=g["worker"], token=g["token"], path=P(name))
+
+    # a reviewer opened the file while the builder went on
+    for i, first in enumerate(("builder", "reviewer")):
+        n = f"Golem{'AB'[i]}"
+        a = acq(n)
+        ex(a, CUBE % "body")
+        save(a, n + ".blend")
+        r = acq(n + " review", n + ".blend")
+        ex(r, NAMES, agent="Rev")
+        ex(a, CUBE % "moss")
+        for g in (a, r) if first == "builder" else (r, a):
+            rel(g)
+            time.sleep(1.2)
+        c = acq(n + " r2")
+        check(f"the next round gets the work, not the copy a reviewer had open ({first} first)", ex(c, NAMES) == ["body", "moss"], c)
+        rel(c, done=True)
+        c = acq(n + " r3")
+        check(f"also when the work is closed and the copy still open ({first} first)", ex(c, NAMES) == ["body", "moss"], c)
+        rel(c, done=True)
+        H.stop_worker(r["worker"])
+
+    # the path of an approval, after the model went on
+    a = acq("Tower")
+    ex(a, CUBE % "wall")
+    old = rel(a, done=True)["saved"]
+    a = acq("Tower r2")
+    ex(a, CUBE % "roof")
+    rel(a, done=True)
+    b = call("hub_acquire", label="Tower r3", blend=old, gui=False)
+    check("the path of an approval opens what was approved, and says where later work is", ex(b, NAMES) == ["wall"] and "later work" in str(b["continues"].get("newer")), b)
+    H.stop_worker(b["worker"], b["token"])
+
+    # cleared, with its lights and camera left; saved to a file before
+    a = acq("Idol")
+    ex(a, CUBE % "body" + "bpy.ops.object.camera_add(); bpy.ops.object.light_add(type='SUN')")
+    save(a, "idol.blend")
+    rel(a)
+    b = acq("Idol r2")
+    fail(b, "for o in list(bpy.data.objects):\n    if o.type == 'MESH': bpy.data.objects.remove(o)\nraise ValueError('x')")
+    rel(b)
+    for i in (3, 4):
+        b = acq(f"Idol r{i}")
+        check(f"only its camera and light are left: said, with the file that has it all (look {i - 2})", "idol.blend" in str(b["continues"].get("emptied")), b)
+        rel(b)
+    b = acq("Idol r5", "idol.blend")
+    check("and by its file it is opened from the file", "body" in ex(b, NAMES), b)
+    rel(b, done=True)
+
+    # what is no change after a save, by another agent too
+    TEX = ("im = bpy.data.images.new('tex', 32, 32); im.pixels.foreach_set([.5] * 4096); m = bpy.data.materials.new('m'); m.use_nodes = True; t = m.node_tree.nodes.new('ShaderNodeTexImage'); t.image = im\n"
+           "m.node_tree.links.new(t.outputs[0], m.node_tree.nodes['Principled BSDF'].inputs[0]); bpy.context.object.data.materials.append(m)\n")
+    a = acq("Mask")
+    ex(a, CUBE % "mask" + TEX + "bpy.context.object.modifiers.new('b', 'BEVEL')")
+    save(a, "mask.blend")
+    ex(a, f"bpy.ops.object.select_all(action='SELECT'); bpy.ops.object.duplicate(); bpy.ops.object.convert(target='MESH'); bpy.ops.export_scene.fbx(filepath={P('m.fbx')!r}, use_selection=True); bpy.ops.object.delete()")
+    check("exported through a temporary copy: no change", _not_in(hub, H, a["worker"]) is None)
+    rel(a)
+    b = acq("Mask r2")
+    e = ex(b, f"im = bpy.data.images['tex']; im.filepath_raw = {P('tex.png')!r}; im.file_format = 'PNG'; im.save()", agent="Bia", raw=True)
+    rel(b)
+    d = rel(a, done=True)
+    check("another agent delivers the texture as PNG: no violation, and the builder's approval closes", not e.get("violations") and d["closed"] and not d.get("not_in"), (e, d))
+    a = acq("Veil")
+    ex(a, CUBE % "veil" + TEX)
+    rel(a)
+    b = acq("Veil r2")
+    e = ex(b, "bpy.data.images['tex'].pixels.foreach_set([.1] * 4096)", agent="Bia", raw=True)
+    e2 = ex(b, "im = bpy.data.images.new('other', 8, 8); bpy.data.materials['m'].node_tree.nodes['Image Texture'].image = im", agent="Bia", raw=True)
+    check("a picture swapped in somebody else's material is still a violation", bool(e2.get("violations")), (e, e2))
+    rel(b, done=True)
+    a = acq("Knight")
+    ex(a, CUBE % "body" + CUBE % "sword")
+    save(a, "knight.blend")
+    ex(a, "c = bpy.data.collections.new('Weapon'); bpy.context.scene.collection.children.link(c); c.objects.link(bpy.data.objects['sword'])")
+    check("sorted into collections after the save: the file lacks that", _not_in(hub, H, a["worker"]) == "knight.blend", _not_in(hub, H, a["worker"]))
+    call("hub_export_collection", worker=a["worker"], token=a["token"], agent="Ana", collection="Weapon", path=P("sword.blend"))
+    rel(a, done=True)
+    days_later()
+    b = acq("Sword", "sword.blend")
+    check("an exported part, opened by its file, is in the scene", ex(b, "result = [o.name for o in bpy.context.view_layer.objects]") == ["sword"], b)
+    rel(b, done=True)
+
+    # where a script failed
+    a = acq("Trace")
+    e = fail(a, "def a(): b()\ndef b(): c()\ndef c(): d()\ndef d(): e()\ndef e(): bpy.data.objects['nothing here']\na()")
+    check("an error five calls deep names the line that failed", "in e" in e and "nothing here" in e and "worker.py" not in e, e)
+
+    # many props, each saved and photographed at once: each has its 3D copy
+    balls = ["apple", "melon", "peach", "plum", "cherry", "grape"]
+    for n in balls:
+        ex(a, CLEAR + "bpy.ops.mesh.primitive_uv_sphere_add(segments=128, ring_count=96); bpy.context.object.name = '%s'" % n)
+        save(a, n + ".blend")
+        call("hub_turntable", worker=a["worker"], token=a["token"], agent="Ana", views=2, size=64)
+        time.sleep(1.5)  # nobody writes the next command faster
+    for _ in range(40):
+        have = {x["title"]: os.path.exists(os.path.join(STATE, "history", m, "model.zip")) for m, x in book().items() if x and x["title"].lower() in balls}
+        if len(have) == 6 and all(have.values()):
+            break
+        time.sleep(.5)
+    check("six props in a row: a 3D copy of each", len(have) == 6 and all(have.values()), have)
+
+    # the lists
+    rel(a)
+    H.start_worker("spare")
+    st = call("hub_list_workers")
+    check("hub_list_workers says whose work it is, and what is free", st[a["worker"]].get("work") == "Trace" and st[a["worker"]]["objects"] == 1 and st["spare"].get("free") is True, st)
+    ar = call("hub_list_archives")
+    t = [x for x in ar["archives"] if x.get("work", "").startswith("Tower")]
+    check("hub_list_archives: short, newest first, by the name of the work too", len(t) == 3 and all("saved" not in x and x["agents"] == ["Ana"] for x in t) and call("hub_list_archives", name="tower")["archives"] == t, ar)
+    back = call("hub_restore_archive", archive=t[-1]["archive"], name="back")
+    check("and the short name restores it", back["name"] == "back" and H.status("back")["objects"] == 1, back)
 
 
 def _not_in(hub, H, w):

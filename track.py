@@ -186,7 +186,7 @@ class Track:
         with self.lock:
             self.log.seen(now, objs, self._cut(lease), lease, agent)
             if objs:
-                self.log.now.count, self.log.now.tris = count or len(objs), tris
+                self.log.now.count, self.log.now.tris = count or len(objs), tris or getattr(self.log.now, "tris", None)   # of its last 3D copy
             if self.running:
                 self.touched_at = now
             self._new()
@@ -407,13 +407,20 @@ class Track:
                         k.stop(f["begin"], f["agent"], f["why"])
                         continue
                     n = f["lease"]
-                    k.step(f, H.review_number(self.log.label(n)) if n is not None and n not in used and self.log.told(n, c) else 0)
+                    k.step(f, H.review_number(self.log.label(n)) if n is not None and n not in used and self.log.told(n, c) and self._older(n, mid) else 0)
                     used.add(n)
                 if f and not k.stopped and r["next"] < len(ids) and ids[r["next"]] != mid:  # this Blender went on to something else
                     k.stop(r["spans"][-1][1], agent, "released")
                 out[r["file"]] = {"n": k.n, "armed": k.armed, "stopped": k.stopped, "changers": k.changers[:20]}
             self.counts[1][mid] = out
         return self.counts[1][mid]
+
+    def _older(self, n, mid):
+        """Can the number in the label of lease n be of this model? One more prop, begun in the second round of a set, had no first round."""
+        cs, at = self.log.chapters, self.log.leases[n].at
+        if self.book.before(mid) or any(c.id == mid and (c.mark or c.start < at or any(f.kind == "open" for f in c.files)) for c in cs):
+            return True
+        return next((c.id for c in cs if n in c.by), mid) == mid   # or the rounds before were done without the hub
 
     def _record(self, r):
         cs, mid, facts = r["cs"], r["id"], list(self._facts(r))

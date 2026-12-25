@@ -1,6 +1,6 @@
 """The acceptance table: facts in order -> models of the history, what hub_acquire answers, not_in. python -B which_model.py [-v] [name]"""
 import sys
-from world import World, DAY, H, I, sec  # noqa: F401
+from world import Box, World, DAY, H, I, sec  # noqa: F401
 
 T = []
 def case(ref, text):
@@ -457,6 +457,42 @@ def redesigned_twice(w, c):
 @case("[425]", "a script clears the scene and fails: the Blender still says whose it was")
 def cleared(w, c):
     b, s = w.acq("golem"); s.ex(5, B("body", "head")); s.rel(); s = w.lease(b, "golem r2"); s.ex(1, C); s.rel(); h = b.log.holds(); c.eq("labels", h.labels, []); c.eq("emptied", [H.work_name(x) for x in h.emptied], ["golem", "golem"])
+
+# ------------------------------------------------------------ rev21
+KN = ("Head", "Torso", "ArmL", "ArmR", "Sword")
+@case("[453]", "walker and crawler, both made from base_rig.blend in one lease")
+def from_a_base(w, c):
+    b, s = w.acq("Base rig"); prop(s, KN, 4, "base_rig.blend"); s.rel(True); closed(w)
+    b, s = w.acq("Zombie pack", P("base_rig.blend")); s.ex(8, M); s.hub_save(P("walker.blend")); s.ex(0, O("base_rig.blend")); s.ex(8, M); s.hub_save(P("crawler.blend")); s.rel(True)
+    c.eq("models", models(w), [("Base rig", 4, ["base_rig.blend"]), ("Crawler", 8, ["crawler.blend"]), ("Walker", 8, ["walker.blend"])])
+@case("[453]", "a backup in the same work is not one more model")
+def backup(w, c):
+    b, s = w.acq("Pedestal"); prop(s, ("foot",), 5, "plinth.blend"); s.rel(True); closed(w)
+    b, s = w.acq("Marble stand", P("plinth.blend")); s.ex(3, M); s.hub_save(P("Marble project/backup.blend")); s.rel(); c.eq("one", len(models(w)), 1)
+@case("[479]", "numbers attached to the name: knight.blend, knight2.blend; wip2.blend, fruit_stand.blend; a rig called r15 is itself")
+def attached(w, c):
+    b, s = w.acq("Knight"); prop(s, KN, 5, "knight.blend"); s.rel(); s = w.lease(b, "Knight r2"); prop(s, KN, 5, "knight2.blend"); s.rel(True)
+    b, s = w.acq("Fruit stall"); prop(s, ("post", "cloth", "box"), 5, "wip2.blend"); s.ex(5, C, B("post", "cloth", "box", "sign")); s.hub_save(P("fruit_stand.blend")); s.rel(True)
+    c.eq("models", models(w), [("Fruit stall", 10, ["fruit_stand.blend", "wip2.blend"]), ("Knight", 10, ["knight.blend", "knight2.blend"])]); c.eq("words", (I.words("r15 rig"), I.words("castleV2")), ({"r15", "rig"}, {"castle"}))
+@case("[480]", "r2 rebuilds the knight, exports its sword, then saves the whole")
+def part_exported_first(w, c):
+    for i, n in enumerate(("Knight", "Cavaleiro")):
+        f = n.lower() + ".blend"; b, s = w.acq(n); prop(s, KN, 30, f); s.rel(bool(i))
+        if i: closed(w)
+        b, s = w.acq(n + " r2") if i else (b, w.lease(b, n + " r2")); s.ex(5, C, B(*KN)); s.export(P(n + "_sword.blend")); s.ex(5, M); s.hub_save(P(f)); s.rel(True)
+    c.eq("models", [m[:2] for m in models(w)], [("Cavaleiro", 40), ("Knight", 40)])
+@case("[470]", "one more prop, begun in the second round of a set, had no first round")
+def born_in_round_two(w, c):
+    b, s = w.acq("Lanterns"); prop(s, ("post", "glass"), 5, "lantern.blend"); s.rel(); s = w.lease(b, "Lanterns r2"); s.ex(3, M); s.hub_save(P("lantern.blend")); prop(s, ("chain", "bulb"), 5, "lampiao.blend"); s.rel()
+    n = {e["title"]: e["n"] for e in w.book().values()}; c.eq("reviews", n, {"Lantern": 2, "Lampiao": 0})
+@case("[459]", "cleared by a lease that ended, then restarted")
+def cleared_restart(w, c):
+    b, s = w.acq("golem"); s.ex(5, B("body", "head")); s.rel(); s = w.lease(b, "golem r2"); s.ex(1, C); s.rel(); b.restart(); h = b.log.holds(); c.eq("emptied", {H.work_name(x) for x in h.emptied}, {"golem"}); w.lease(b, "golem r3").rel(); b.restart(); c.eq("again", bool(b.log.holds().emptied), True)
+@case("[460]", "a copy that was only opened, or whose scene was cleared, never wins over the work")
+def newest_wins(w, c):
+    b, s = w.acq("Golem"); prop(s, ("body", "head"), 5, "golem.blend"); r = Box(w, P("golem.blend")); t = w.lease(r, "Golem review", P("golem.blend")); s.ex(5, B("horns")); s.rel(); w.t += 3; t.rel()
+    c.eq("by label", w.ask("Golem r2"), ("continues", ["body", "head", "horns"]))
+    t = w.lease(r, "Golem r2"); t.ex(1, C); t.rel(); c.eq("the other one was cleared", w.ask("Golem r3"), ("continues", ["body", "head", "horns"]))
 
 if __name__ == "__main__":
     only, bad = [a for a in sys.argv[1:] if a != "-v"], 0
