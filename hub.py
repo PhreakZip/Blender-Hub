@@ -39,8 +39,6 @@ REGISTRY = os.path.join(STATE_DIR, "registry.json")
 PORT_BASE = int(os.environ.get("BLENDER_HUB_PORT_BASE", "9881"))
 PORT_MAX = PORT_BASE + 200
 ADDON_PORT = 9876  # the user's windowed Blender (official addon): never use it
-MAX_WORKERS = int(os.environ.get("BLENDER_HUB_MAX_WORKERS", "10"))
-MIN_FREE_MB = int(os.environ.get("BLENDER_HUB_MIN_FREE_MB", "1500"))
 IDLE_S = os.environ.get("BLENDER_HUB_IDLE", "7200")  # an idle background worker costs ~230 MB and no CPU
 AUTOSAVE_S = os.environ.get("BLENDER_HUB_AUTOSAVE", "5")  # s after a change (never more than ~20% of the time)
 # The user always sees the work. With the Blender Hub app installed, MCP tools work in background Blenders and every model
@@ -49,9 +47,71 @@ AUTOSAVE_S = os.environ.get("BLENDER_HUB_AUTOSAVE", "5")  # s after a change (ne
 GUI_DEFAULT = os.environ.get("BLENDER_HUB_GUI_DEFAULT", "").strip().lower()
 
 
-MAX_WINDOWS = int(os.environ.get("BLENDER_HUB_MAX_WINDOWS", "10"))
 # a window nobody works in or looks at saves and closes too: it costs ten times more than a background worker. 0 = never
 WINDOW_IDLE_S = os.environ.get("BLENDER_HUB_WINDOW_IDLE", "3600")
+def _memory():
+    """(total, free) RAM in MB."""
+    import ctypes
+    from ctypes import wintypes
+
+    class MS(ctypes.Structure):
+        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+    m = MS()
+    m.dwLength = ctypes.sizeof(MS)
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
+    return round(m.ullTotalPhys / 1048576), round(m.ullAvailPhys / 1048576)
+
+
+def free_mb():
+    return _memory()[1]
+
+
+def _video_mb():
+    """Memory of the largest graphics card, from its driver's registry entry; 0 = unknown."""
+    best = 0
+    with contextlib.suppress(ImportError, OSError):
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}") as cards:
+            for i in range(winreg.QueryInfoKey(cards)[0]):
+                with contextlib.suppress(OSError, TypeError, ValueError):
+                    with winreg.OpenKey(cards, winreg.EnumKey(cards, i)) as card:
+                        best = max(best, int(winreg.QueryValueEx(card, "HardwareInformation.qwMemorySize")[0]) >> 20)
+    return best
+
+
+WORKER_MB, WINDOW_MB, WINDOW_VIDEO_MB = 700, 2400, 1290  # a background job with a model in it; a window (measured)
+
+
+def capacity(total_mb, threads, video_mb):
+    """How many Blenders this computer takes with room to spare for everything else: (jobs, windows among them, RAM that
+    must stay free). A quarter of the RAM (4 GB at least), two processor threads and a fifth of the video memory are not ours."""
+    ours = total_mb - max(4096, total_mb // 4)
+    jobs = max(2, min(ours // WORKER_MB, threads - 2, 64))
+    windows = ours // WINDOW_MB
+    if video_mb >= 3072:  # less: a card that borrows its memory from the RAM
+        windows = min(windows, int(video_mb * 0.8) // WINDOW_VIDEO_MB)
+    return jobs, max(1, min(windows, jobs)), max(1500, total_mb // 10)
+
+
+_CAP = capacity(_memory()[0], os.cpu_count() or 4, _video_mb())  # each variable replaces its own number
+MAX_WORKERS = int(os.environ.get("BLENDER_HUB_MAX_WORKERS") or _CAP[0])
+MAX_WINDOWS = int(os.environ.get("BLENDER_HUB_MAX_WINDOWS") or _CAP[1])
+MIN_FREE_MB = int(os.environ.get("BLENDER_HUB_MIN_FREE_MB") or _CAP[2])
+
+
+def _no_room(gui=False):
+    """Why another Blender does not fit right now, or None."""
+    free, need = free_mb(), WINDOW_MB if gui else 300
+    if free - need < MIN_FREE_MB:
+        return (f"the computer is full: {free} MB of RAM free, {'a window' if gui else 'a Blender'} takes ~{need} MB and {MIN_FREE_MB} MB stay "
+                "free for other programs. Close finished work (hub_release done=true) or wait")
+    return None
+
+
 _FALSE = ("0", "false", "no", "off", "")
 
 
@@ -310,22 +370,6 @@ def _port_free(port):
             return False
 
 
-def free_mb():
-    import ctypes
-    from ctypes import wintypes
-
-    class MS(ctypes.Structure):
-        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
-                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
-    m = MS()
-    m.dwLength = ctypes.sizeof(MS)
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-    return round(m.ullAvailPhys / 1048576)
-
-
 # ---------------------------------------------------------------- connection
 class Conn:
     def __init__(self, port, timeout=1900):
@@ -568,8 +612,8 @@ class Hub:
         if not NAME_RE.fullmatch(name or ""):
             raise ValueError("worker name: letters, digits, _ and - (max 32)")
         blend = os.path.abspath(blend) if blend else None
-        if check_ram and free_mb() < MIN_FREE_MB:
-            raise MemoryError(f"free RAM {free_mb()} MB < {MIN_FREE_MB} MB: not starting another Blender")
+        if check_ram and _no_room(gui):
+            raise MemoryError(_no_room(gui) or "try again")
         if blend and not os.path.exists(blend):
             raise FileNotFoundError(blend)
         cur = self.workers(clean=True).get(name)
@@ -843,17 +887,18 @@ class Hub:
                 return dict(r["result"], reused=True)
         if gui:  # before the pool-full branch: recycling may boot the replacement as a window
             self.check_window_cap()
-        if len(reg) >= MAX_WORKERS:
+        full = _no_room(gui)
+        if len(reg) >= MAX_WORKERS or full:  # an idle one is saved and makes room
             rec = self._recycle_one(reg, blend, gui=gui)
             if rec:
                 r = self.call(rec["name"], "lease", mode=mode, label=label, ttl=ttl)
                 if r.get("ok"):
                     return dict(r["result"], reused=False, recycled=rec)
             why = getattr(self, "_last_recycle_error", None)
+            if full and len(reg) < MAX_WORKERS:
+                raise MemoryError(full + self._windows_hint())
             raise RuntimeError(f"worker limit of {MAX_WORKERS} reached and none is free; free one (hub_release/hub_stop_worker)"
                                + (f" [did not recycle, to avoid losing work: {why}]" if why else "") + self._windows_hint())
-        if free_mb() < MIN_FREE_MB:
-            raise MemoryError(f"free RAM {free_mb()} MB < {MIN_FREE_MB} MB: not starting another Blender")
         for i in range(MAX_WORKERS * 2):
             name = f"w{i}"
             reg = self.workers()

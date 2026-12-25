@@ -16,6 +16,7 @@ Modeling without Blender's window, followed in one light app.
 - Autosaves ~5 s after a change in the background too (20 kept), and they now include **images painted or generated in memory**, which a `.blend` alone does not store (each version is stored once). An autosave that fails is reported to the agent.
 - **One Blender per model, across reviews:** `hub_acquire` with the same label (review numbers do not count) or the same file goes on in the Blender that already has the work, instead of opening another one next to it. It also tells about open Blenders with work that nobody uses.
 - **Closed when approved:** `hub_release(done=true)` saves and closes the Blender, with or without a window, also after the lease ran out. A forgotten window now saves and closes after 1 h without a lease, a change or the user in it (`BLENDER_HUB_WINDOW_IDLE`, `0` = never). A Blender whose work cannot be saved stays open.
+- **The limit of Blenders follows the computer** instead of a fixed 10: RAM, processor and video memory, with room left for other programs. When the RAM is short at that moment, an idle worker is saved and recycled, or the agent is told. `BLENDER_HUB_MAX_WORKERS`, `BLENDER_HUB_MAX_WINDOWS` and `BLENDER_HUB_MIN_FREE_MB` still decide when set.
 - Background workers exit after 2 h idle (was 30 min).
 - Status replies, tool definitions and a typical session stay close to the 0.14 token budget (~11,850 vs ~11,770).
 - Tests: `tests/test_app.py`; `tests/test_suite.py --part` runs independent parts side by side.

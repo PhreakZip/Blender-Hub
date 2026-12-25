@@ -274,7 +274,7 @@ Environment variables (set them in the MCP entry's `env`):
 |---|---|---|
 | `BLENDER_EXE` | auto-detect | Blender executable |
 | `BLENDER_HUB_STATE` | `%LOCALAPPDATA%\blender-hub` | registry, logs, autosaves, archives, renders |
-| `BLENDER_HUB_MAX_WINDOWS` | `10` | cap on open windows |
+| `BLENDER_HUB_MAX_WINDOWS` | from the computer | cap on open windows: what fits in three quarters of the RAM (~2.4 GB each) and four fifths of the video memory (~1.3 GB each) |
 | `BLENDER_HUB_WINDOW_IDLE` | `3600` | a window saves and closes after N s with no lease, no command, no change by hand and not in front; `0` = never |
 | `BLENDER_HUB_MODULES` | — | `NAME=PATH;...` Python files preloaded into every `hub_exec` (see Shared modules) |
 | `BLENDER_HUB_OVERLAY` | `1` | live panel in windows (who is working); `0` hides it |
@@ -283,8 +283,8 @@ Environment variables (set them in the MCP entry's `env`):
 | `BLENDER_HUB_SHARED_RENDER` | `1` | background jobs send their sheets to one shared render worker; `0` = each renders in its own process |
 | `BLENDER_HUB_RENDER_IDLE` | `180` | seconds without a sheet until the shared render worker leaves |
 | `BLENDER_HUB_PORT_BASE` | `9881` | first worker port (9876 is always skipped) |
-| `BLENDER_HUB_MAX_WORKERS` | `10` | pool limit |
-| `BLENDER_HUB_MIN_FREE_MB` | `1500` | do not start a worker below this free RAM |
+| `BLENDER_HUB_MAX_WORKERS` | from the computer | pool limit: what fits in three quarters of the RAM (~0.7 GB per job; at least 4 GB stay for the rest), at most the processor threads minus 2. E.g. 32 GB and 20 threads: 18 |
+| `BLENDER_HUB_MIN_FREE_MB` | a tenth of the RAM, 1500 at least | RAM that stays free: below it no other Blender starts (an idle one is saved and closed to make room) |
 | `BLENDER_HUB_IDLE` | `7200` | background worker exits after N s with no lease and no command |
 | `BLENDER_HUB_AUTOSAVE` | `5` | seconds after a change until the autosave (longer on files that take long to save); images painted in memory are saved too |
 | `BLENDER_HUB_LIVE_EVERY` | `0.25` | window mode: seconds between redraws while a command runs; `0` = only between commands |

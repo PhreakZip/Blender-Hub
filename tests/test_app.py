@@ -2322,6 +2322,17 @@ def part_reviews(hub, H):
     names = {a: hub._work_name(a) for a in ("Castle r2", "castle (review 3)", "Revisão 2: castle", "castle - rev. 1", "castle v2", "r2", "")}
     check("the review number is not part of the work's name; a version is", list(names.values()) == ["castle"] * 4 + ["castle v2", "", ""], names)
 
+    caps = [hub.capacity(*x) for x in ((32661, 20, 8192), (8061, 4, 0), (16261, 16, 2048), (65437, 32, 24576), (4000, 2, 0))]
+    check("the limit of Blenders follows the computer", caps == [(18, 5, 3266), (2, 1, 1500), (14, 5, 1626), (30, 15, 6543), (2, 1, 1500)], caps)
+    keep, hub.MIN_FREE_MB = hub.MIN_FREE_MB, 10 ** 9
+    try:
+        call("hub_acquire", label="full", gui=False)
+        bad = "started"
+    except MemoryError as x:
+        bad = str(x)
+    hub.MIN_FREE_MB = keep
+    check("a full computer starts no other one and says why", "computer is full" in bad and not alive(), bad)
+
     a = call("hub_acquire", label="Castle r1", gui=False)
     make(a, "Ana", "tower")
     b = call("hub_acquire", label="castle r2", gui=False)
