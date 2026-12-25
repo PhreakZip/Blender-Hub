@@ -19,6 +19,7 @@ STAGE |= set(H.work_name(os.path.basename(os.path.expanduser("~"))).split())    
 STEP = {"before", "pre", "after", "antes", "depois", "pos"}      # before_decimate.blend, pre_boolean.blend: a copy on the way
 THING = {"safe", "stage", "step", "steps", "part", "piece", "session", "pass"}      # alone, and without a number, it is a thing: a safe, a stage
 BASE = {"base", "rig", "template", "starter", "blank"}      # made to be opened again for others: npc_base -> npc_guard
+FLOOR = {"floor", "ground", "plane", "backdrop", "chao", "ch\u00e3o", "piso", "plano", "fundo"}
 TASK = STAGE | set("fix fixes review revisao rebuild redo update improve".split())
 STUDIO = {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"}      # the worker leaves these out of `objs` when anything else is there
 
@@ -62,6 +63,11 @@ def elsewhere(label, names):
     """The label is the name of other work than what these names tell."""
     names = [n for n in names if n and not H.is_generic(n)]
     return bool(label) and not H.is_generic(label) and bool(names) and not any(H.related(n, label) for n in names)
+
+
+def is_floor(name):
+    """What a model stands on for a picture."""
+    return bool(FLOOR & set(re.findall(r"[^\W\d_]+", H.clean(name).lower())))
 
 
 def is_base(name):
@@ -119,14 +125,14 @@ class Log:
         return n
 
     def _most_of_it(self, c):
-        """A file with at least half of the model, asked for under the model's name: that is the model (it was exported without its floor)."""
+        """A file with at least half of the model, asked for under the model's very name ("knight armor" is a part of the knight): that is the model (it was exported without its floor)."""
         L = self.label(c.lease)
-        if c.piece and c.of >= .5 and L and not H.is_generic(L) and any(H.related(L, x) for x in self.book.names(c.piece)):
+        if c.piece and c.of >= .5 and L and not H.is_generic(L) and H.work_name(L) in map(H.work_name, self.book.names(c.piece)):
             c.mark, c.piece = c.piece, None
 
     def chapter(self, start, how, lease, **k):
         c = Obj(own=H.new_id(), start=start, how=how, lease=lease, by=[], names=[], made=[], gone=[], left=set(), anchor=set(), have={}, last=[], empty=None, empty_by=None, clean=True, files=[],
-                parts={}, mark=None, forked=None, sealed=None, sure=None, guess=None, moved=False, since=None, changed_at=None, id=None, link=None, not_about=set(), kept=False, weak=False, inner=False, whole=False, was_at=None, first=None, piece=None, of=0, back=False, fresh=False)
+                parts={}, mark=None, forked=None, sealed=None, sure=None, guess=None, moved=False, since=None, changed_at=None, id=None, link=None, not_about=set(), kept=False, weak=False, inner=False, whole=False, was_at=None, first=None, piece=None, of=0, back=False, fresh=False, out=[])
         c.__dict__.update(k)
         self.chapters.append(c)
         return c
@@ -192,17 +198,18 @@ class Log:
             c.sure = mid
         return self.who()
 
-    def saving(self, now, path, lease, export=False, agent=None, whole=False, every=False):
+    def saving(self, now, path, lease, export=False, agent=None, whole=False, every=False, left=None):
         """save_pre. Returns the id that goes into the file. Everything about models that change hands is here.
-        whole: an export of the model, not of a part. every: nothing that is here is missing in it."""
+        whole: an export of the model, not of a part. every: nothing that is here is missing in it. left: {uid: name} of what an export leaves out."""
         c = self.now
         if c is None or c.empty is not None:                # an empty scene is saved: the file is remembered, no model yet
             c = self.chapter(now if c is None else c.empty, "built", lease, moved=True)
         me, k, L = self.leases[lease] if lease is not None else None, key(path), self.label(lease)
         f = Obj(path=k, full=path, at=now, kind="export" if export else "save", lease=lease, moved=c.fresh, mtime=None, whole=whole, every=every)
         owner = self.book.owner(k)
-        if owner and owner != c.id and not export and owner == self.taken_from(c.id):   # back into the file it was taken from: what was saved in between was a copy on the way
-            if is_base(stem(path)):                          # the character also brings its base up to date
+        if owner and owner != c.id and (not export or whole) and owner == self.taken_from(c.id):   # back into the file it was taken from: what was saved in between was a copy on the way
+            own = [x.full for y in self.chapters if y.id == c.id for x in y.files if x.kind in ("save", "export")] + list(self.book.files(c.id))
+            if is_base(stem(path)) and any(words(stem(x)) for x in own):   # the character, which has a file with a name, also brings its base up to date
                 f.kind, f.as_ = "foreign", owner
                 c.files.append(f)
                 return owner
@@ -243,6 +250,11 @@ class Log:
             c.sealed, c.last = c.id, list(c.names)
             for x in self.chapters:
                 x.kept = True
+        if not export:
+            c.out = []
+        elif whole:   # what is new here since its last file and not in this one: the first time nothing is known, and a floor may stay out
+            before = len(c.files) > 1 or c.how in ("opened", "fork")
+            c.out = [n for u, n in (left or {}).items() if n in c.out or before and u not in c.anchor]
         c.anchor, c.since = set(c.have), None
         return c.id
 
@@ -253,7 +265,7 @@ class Log:
         f.mtime = self.wrote[f.path] = mtime
         if f.kind == "save":
             c.moved = False
-        if self.all_of_it(f):
+        if self.all_of_it(f) and not c.out:
             c.fresh = False
         return f
 
@@ -510,8 +522,14 @@ class Log:
         out.changed = [max([at or 0, *(f.mtime for f in c.files if f.mtime is not None and (f.kind == "open" or self.all_of_it(f)))]), bool(at) and (c.empty is not None or c.changed_at is not None)]   # how new the work is, and whether somebody did it here
         if c.empty is not None and c.whole and on_disk:
             out.whole = on_disk[-1].full                          # nothing was lost with the scene
-        elif out.last_file and c.moved and (c.fresh or [f.path for f in c.files if self.all_of_it(f)][-1:] != [out.last_file.path]):   # exported there since: it has them
-            out.not_in = os.path.basename(out.last_file.full)
+        else:
+            whole = next((f for f in reversed(c.files) if self.all_of_it(f) and f.mtime is not None), None)
+            f = out.last_file or whole                            # delivered only by exports
+            if f and c.moved and (c.fresh or not whole or whole.path != f.path):   # exported there since: it has them
+                out.not_in = os.path.basename(f.full)
+                if c.out and whole and whole.path == f.path:
+                    names = re.sub(r"[/\\]", "_", ", ".join(c.out[:3]))
+                    out.not_in += f" (exported without {names}{', ...' if len(c.out) > 3 else ''})"
         return out
 
     # ---- across a restart (keys.json)

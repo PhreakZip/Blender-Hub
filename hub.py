@@ -28,7 +28,7 @@ import threading
 import zlib
 import contextlib
 
-from history import is_generic as _is_generic, title_of as _title_of, related as _related, shorter_name as _shorter_name, work_name as _work_name
+from history import is_generic as _is_generic, title_of as _title_of, related as _related, shorter_name as _shorter_name, work_name as _work_name, other_reading as _other_reading
 
 VERSION = "0.15.0"
 # the hub runs without a console (pythonw.exe): console children like taskkill would each flash a window
@@ -656,6 +656,14 @@ class _State:
     def called(self):
         return [_title_of(x) for x in self.st.get("labels") or [] if x] + [x.replace("_", " ") for x in self.files().values()]
 
+    def way(self):
+        """How to open it when it was closed long ago: by its own file, while that has all of it."""
+        for p, t in (self.st.get("wrote") or {}).items():
+            k = os.path.normcase(p)
+            if k in (self.st.get("saved") or {}) and (self.exported.get(k) or (0, True))[1] and t >= self.when - 0.01 and abs(_mtime(p) - t) < 0.01 and not _autosave_folder(p):
+                return f"hub_acquire(blend={p!r})".replace("\\\\", "/")
+        return self.how
+
     @property
     def how(self):
         return f"hub_restore_archive(archive={os.path.basename(self.archive)!r})" if self.archive else f"hub_restart_worker(name={self.name!r})"
@@ -992,17 +1000,17 @@ class Hub:
                                  "or pass gui=false to work in the background"
                                + " (the cap can be exceeded by one when two sessions open windows at the same instant)")
 
-    def acquire(self, mode="exclusive", label=None, blend=None, ttl=900, gui=False, skip=None):
-        """Pool: takes a free worker (no lease) or boots a new one, and leases it. skip: a name that something closed still has."""
+    def acquire(self, mode="exclusive", label=None, blend=None, ttl=900, gui=False, skip=None, keep=None):
+        """Pool: takes a free worker (no lease) or boots a new one, and leases it. skip: a name that something closed still has. keep: the last one to close for room."""
         for left in range(7, -1, -1):
             try:
-                return self._acquire(mode, label, blend, ttl, gui, skip)
+                return self._acquire(mode, label, blend, ttl, gui, skip, keep)
             except _TakenMeanwhile as e:  # another session was faster: look again, there may be room elsewhere
                 if not left:
                     raise RuntimeError(str(e)) from None
                 time.sleep(random.uniform(0.05, 0.4))
 
-    def _acquire(self, mode, label, blend, ttl, gui, skip):
+    def _acquire(self, mode, label, blend, ttl, gui, skip, keep=None):
         in_use = lambda r: "worker in use" in str(r.get("error")) or "exclusive mode" in str(r.get("error"))
         # no label: the worker names the lease after its first agent
         reg = self.workers(clean=True)
@@ -1025,7 +1033,7 @@ class Hub:
             self.check_window_cap()
         full = _no_room(gui)
         if len(reg) >= MAX_WORKERS or full:  # an idle one is saved and makes room
-            rec = self._recycle_one(reg, blend, gui=gui, short=max(0, MIN_FREE_MB + WINDOW_START_MB - free_mb()) if full and gui else 0)
+            rec = self._recycle_one(reg, blend, gui=gui, short=max(0, MIN_FREE_MB + WINDOW_START_MB - free_mb()) if full and gui else 0, keep=keep)
             if rec:
                 try:
                     r = self.call(rec["name"], "lease", mode=mode, label=label, ttl=ttl, blend=blend, _w=rec.pop("_w"))
@@ -1080,8 +1088,10 @@ class Hub:
         own = _autosave_of(blend)  # the `saved` path of an answer: that Blender itself, not a copy without its labels and keys
         was = _read_json(os.path.join(STATE_DIR, "autosave", own, "keys.json"), {}) if own else {}
 
+        rest = _other_reading(label) if want == full and not blend else None  # "structural review: well": the well, or something called "structural"
+
         def is_same(labels, st, folder=None):  # a worker keeps the first 200 letters of a label
-            named = bool(want) and want in (_work_name(x)[:150] for x in labels)
+            named = bool(want) and any(want == _work_name(x)[:150] and (not rest or _other_reading(x) in (None, rest)) for x in labels)
             if own:  # also the Blender that it was opened in since, while nothing changed there
                 return folder == own or st.get("restored") == own and bool(was.get("changed")) and (st.get("changed") or [0])[0] <= was["changed"][0] + 0.01
             return _as_opened(st, blend, named) if blend else named
@@ -1117,6 +1127,8 @@ class Hub:
             return look(closing=closing - 1)
         states += shut
         now = time.time()
+        if rest and any(rest[:150] in s.files() or rest[:150] in (_work_name(x)[:150] for x in s.st.get("labels") or []) for s in states):
+            return look(want=rest[:150], waited=False)
         if want and not blend and not any(s.same for s in states):  # no lease was called that, but the file of the work is
             for s in states:
                 s.same = want in s.files()
@@ -1133,9 +1145,11 @@ class Hub:
                 if found or None in others or "closed" in others:
                     return found, others
             if full and want == full and not blend and None not in free:
-                hint = self._mentioned(label, states, free)
+                hint, s, title = self._mentioned(label, states, free)
                 if hint:
                     free["closed"] = (None, hint)
+                if s and s.open:
+                    free["near"] = (s.name, title)  # not this one, when one has to close to make room
             return None, free
         akin = [s for s in states if s is not best and (s.same or s.mid and s.mid == best.mid)]
         newer = max((s for s in akin if s.rank[0] > best.rank[0] + 0.01), key=lambda s: s.rank, default=None)
@@ -1160,8 +1174,18 @@ class Hub:
             went_on = lambda s: any(x.name in before and x.name == s.st.get("restored") and s.when > x.when + 0.01 for x in states)  # from the same archive as this one
             other = max((s for s in akin if s.name not in before and s.st.get("restored") != best.name and now - s.at < 86400 and (best.lacks(s) or went_on(s))), key=lambda s: s.rank, default=None)
             hint = other and told(other, "also has changes that are not in this one")
+            if not hint and not blend:  # two people asked for the same thing
+                other = max((s for s in akin if s.same and s.worked and s.mid and best.mid and s.mid != best.mid and s.name not in before and now - s.at < 86400), key=lambda s: s.rank, default=None)
+                if other:
+                    file = next((p.replace("\\", "/") for p in reversed(list(other.st.get("wrote") or {})) if os.path.normcase(p) in (other.st.get("saved") or {})), None)
+                    hint = told(other, "is another model of this name" + (f" ({file})" if file else ""))
             part = next((s for s in states if s is not best and (s.gave(best) or (0, True))[1] is False), None)
             hint = hint or part and told(part, f"is what {os.path.basename(best.base[0])} was exported from, and has more than that file")
+        if want and not blend and best.files() and want not in best.files() and _work_name(best.last)[:150] != want:  # it went on as a variant ("ruby axe"): the file of that name is older, and not what is here
+            own_file = next((p for p in reversed(list(best.st.get("wrote") or {})) if _work_name(_stem(p)) == want and os.path.exists(p) and not _autosave_folder(p)), None)
+            if own_file:
+                own_file = own_file.replace("\\", "/")
+                best.file_of = f"{_title_of(label)!r} itself is {own_file}, this is {next(iter(best.files().values()))}: hub_acquire(blend={own_file!r}) opens the first"
         best.changed = [p for p, t in (best.st.get("wrote") or {}).items() if _mtime(p) > t + 0.01 and not any(abs(_mtime(p) - (s.st.get("wrote") or {}).get(p, 0)) < 0.01 for s in states)]
         if best.open:
             name, st = best.name, best.st
@@ -1192,7 +1216,9 @@ class Hub:
         if any(at_work(s) and s.rank[0] > best.rank[0] - 0.01 for s in states):  # not when they only look at an older copy
             return None, free
         if now - best.at >= 86400:
-            free["closed"] = (best.name, f"{best.label!r}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(best.at))}: {best.how}")
+            way = best.way()
+            same_file = blend and f"blend={os.path.abspath(blend)!r}".replace("\\\\", "/").lower() in way.lower()  # it is about to be opened
+            free["closed"] = (best.name, None if same_file else f"{best.label!r}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(best.at))}: {way}")
             return None, free
         if not waited:  # one at a time: two sessions that want the same work must not open it twice
             with _file_lock(os.path.join(STATE_DIR, "opening", f"{zlib.crc32(os.path.basename(best.archive or best.name).encode()) % 64}.lock"), 150):
@@ -1239,23 +1265,27 @@ class Hub:
 
     @staticmethod
     def _mentioned(label, states, free):
-        """Nothing is called like that, but there is a file of that name, or work whose whole name is in the label ("fix the stone well"): said, not opened."""
+        """Nothing is called like that, but there is a file of that name, or work whose whole name is in the label ("fix the stone well"): said, not opened.
+        -> (what to say or None, that work, its name)"""
         name, found = _work_name(label), {}
         for p in [*glob.glob(os.path.join(STATE_DIR, "autosave", "*", "keys.json")), *glob.glob(os.path.join(STATE_DIR, "keys", "*.json"))]:
             log = _read_json(p, {}).get("log") or {}
             for c in log.get("chapters") or []:  # its Blender went on to other work
                 called = {_work_name(log["leases"][n].get("label") or "") for n in c.get("by") or []}
                 for f in c.get("files") or []:
-                    if f["kind"] == "save" and (name in called or name == _work_name(_stem(f["full"]))) and os.path.exists(f["full"]) and not _autosave_folder(f["full"]):
-                        found[f["full"].replace("\\", "/")] = f.get("mtime") or 0
+                    whole, own = f["kind"] == "save" or f["kind"] == "export" and f.get("whole"), name == _work_name(_stem(f["full"]))
+                    if (own and f["kind"] in ("save", "export") or whole and name in called) and os.path.exists(f["full"]) and not _autosave_folder(f["full"]):
+                        found[f["full"].replace("\\", "/")] = (own, f.get("mtime") or 0)
         if found:
             path = max(found, key=found.get)
-            return f"{_title_of(label)!r} was saved in {path}: hub_acquire(blend={path!r})"
+            return f"{_title_of(label)!r} was saved in {path}: hub_acquire(blend={path!r})", None, None
         near = [(len(n.split()), s.rank[0], t, s) for s in states for t in s.called() for n in [_work_name(t)] if set(n.split()) < set(name.split()) and _related(n, name) and not _is_generic(n)]
         if near:
             _, _, title, s = max(near, key=lambda x: x[:2])
             if not s.open or title.lower() not in free.get(s.name, "").lower():
-                return f"{title!r} may be the work you mean: hub_acquire(label={title!r})"
+                return f"{title!r} may be the work you mean: " + (f"hub_acquire(label={title!r})" if s.open or time.time() - s.at < 86400 else s.way()), s, title
+            return None, s, title
+        return None, None, None
 
     def _window_fits(self, window):
         """May this job get a window now? Raises when the user asked for one and there is no room: nothing was touched yet."""
@@ -1282,6 +1312,8 @@ class Hub:
             out["emptied"] = "its scene was cleared" + (f"; the model is in {last}" if last else "")
         if newer:
             out["newer"] = newer
+        if getattr(s, "file_of", None):
+            out["file"] = s.file_of
         if getattr(s, "changed", None):
             path = s.changed[0].replace("\\", "/")
             out["file_changed"] = f"{os.path.basename(path)} was changed outside the hub since: what is here lacks that; hub_acquire(blend={path!r}) opens the file"
@@ -1377,7 +1409,7 @@ class Hub:
         path = max(found)[1] if found else None
         return path and os.path.basename(os.path.dirname(path)), path
 
-    def _recycle_one(self, reg, blend=None, gui=False, short=0, boot=True):
+    def _recycle_one(self, reg, blend=None, gui=False, short=0, boot=True, keep=None):
         """Limit reached: the unleased worker idle for the longest is stopped (autosave) and booted clean.
 
         The work it held is archived in autosave/<name>-<date>/ (keys included). short: RAM (MB) that closing it must give back.
@@ -1394,8 +1426,8 @@ class Hub:
             if st.get("leased") is False and (99 if st.get("uptime_s") is None else st["uptime_s"]) < 20:
                 continue  # just opened: the session that did it is about to lease it
             if not st.get("participants") and not st.get("busy") and (st.get("rss_mb") or 0) >= short:
-                free.append((st.get("idle_s") or 0, name))
-        for _, name in sorted(free, reverse=True):
+                free.append((name != keep, st.get("idle_s") or 0, name))
+        for *_, name in sorted(free, reverse=True):
             try:
                 before = self.status(name, w=reg[name])
                 self.stop_worker(name, w=reg[name])
@@ -1648,7 +1680,7 @@ TOOLS = [
     ("hub_agent_key", "New agent_key for an agent your token still uses (the old one stops working). No such token: an exclusive lease reissues it.",
      {"worker": S, "token": TOKEN, "agent": S}, ["worker", "token", "agent"]),
     ("hub_list_archives", "Closed work, newest first; hub_acquire with its label is the usual way back.", {"name": S}, []),
-    ("hub_restore_archive", "Boot a new worker from an archive (newest autosave + keys); then hub_lease (shared) and pass your agent_key.",
+    ("hub_restore_archive", "Boot a new worker from an archive (newest autosave + keys); then hub_lease(worker, label).",
      {"archive": S, "name": S, "gui": {"type": "boolean"}}, ["archive"]),
     ("hub_kill_worker", "Kill a hung worker and boot it from autosave (sole lease holder, or its job is past timeout + grace).",
      {"name": S, "token": TOKEN}, ["name"]),
@@ -1755,9 +1787,13 @@ def _tool_call(hub, name, args):
         g, mode, ttl = _gui_arg(args), args.get("mode", "exclusive"), args.get("ttl", 900)
         out, free = hub.resume(args.get("label"), args.get("blend"), mode, ttl, window=g and ("asked" if args.get("gui") is not None else "default"))
         if not out:
-            closed = free.pop("closed", (None, None))
-            out = hub.acquire(mode, args.get("label"), args.get("blend"), ttl, gui=g, skip=closed[0])
+            closed, near = free.pop("closed", (None, None)), free.pop("near", (None, None))
+            out = hub.acquire(mode, args.get("label"), args.get("blend"), ttl, gui=g, skip=closed[0], keep=near[0])
             free.pop(out["worker"], None)
+            if out.get("recycled") and out["worker"] in (near[0], free.get(None)):  # that very work had to close for this one
+                title = near[1] if out["worker"] == near[0] else _title_of(args.get("label"))
+                closed = (None, closed[1] or f"{title!r} was closed to make room: hub_acquire(label={title!r})")
+                free = {k: v for k, v in free.items() if k is not None or v != out["worker"]}
             if None in free:
                 out["same_work_open_in"] = free.pop(None)  # its holder can hand worker + token over instead
             if closed[1]:

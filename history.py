@@ -44,9 +44,13 @@ _REVIEW = re.compile(_A + r"(?:(?i:rev|review|revision|revis[aã]o)[\W_]{0,2}(\d
                      r"|(?i:round|rodada)[\W_]{0,2}(\d{1,3})" + _Z + _END + r"|(?:r(?!15)(\d{1,2})|R([1-5]))" + _Z + _END + ")")
 
 
-_KIND = r"first|second|third|final|last|independent|visual|art|code|quality|qa|peer|design|primeira|segunda|terceira|[u\u00fa]ltima"
-_OF = re.compile(r"^\s*(?i:(?:the|an?|uma?|[ao])\s+)?(?i:(\d{1,3})(?:st|nd|rd|th|[a\u00aa\u00ba])?\s+|(?:" + _KIND + r")\s+)?"
-                 r"(?i:(?:(?:re-?)?review|revis[a\u00e3]o|revision|round|rodada)(?:[\W_]{0,2}(\d{1,3}))?(?:\s+(?:final|geral|visual|independente))?|r(\d{1,2}))(?:\s+(?i:of|de|d[oa]s?)\s+|\s*[:\u2013\u2014]\s*|\s+-\s+)(?i:(?:the|an?|os?|as?|uma?)\s+)?(?=\w)")   # "review 2 of the well", "final review: well"
+# What a review is of, or how it is done; before "review", never a model. "castle review: new roof" is the castle.
+_SUBJECT = (r"art|arte|visual|design|code|quality|qualidade|qa|animations?|anima[c\u00e7][a\u00e3]o|motion|textures?|texturas?|materials?|materia(?:l|is)|lighting|ilumina[c\u00e7][a\u00e3]o|rig|rigging|uvs?|topology|topologia|"
+            r"geometry|geometria|mesh|malha|shading|colou?rs?|cor|cores|sculpt|sculpting|escultura|proportions?|propor[c\u00e7](?:[a\u00e3]o|[o\u00f5]es)|silhouette|silhueta|scale|escala|style|estilo|3d|export|gameplay|performance|desempenho|security")
+_KIND = (_SUBJECT + r"|first|second|third|final|last|independent|peer|technical|blind|quick|fast|full|complete|detailed|general|overall|internal|external|senior|lead|expert|fresh|new|another|cold|critical|adversarial|"
+         r"primeira|segunda|terceira|[u\u00fa]ltima|nova|cega|geral|t[e\u00e9]cnica|completa|r[a\u00e1]pida|detalhada|independente|cr[i\u00ed]tica")
+_OF = re.compile(r"^\s*(?i:(?:the|an?|uma?|[ao])\s+)?(?i:(\d{1,3})(?:st|nd|rd|th|[a\u00aa\u00ba])?\s+|(?:(?:" + _KIND + r")[\s-]+){1,2})?"
+                 r"(?i:(?:(?:re-?)?review|revis[a\u00e3]o|revision|round|rodada)(?:[\W_]{0,2}(\d{1,3}))?(?:\s+(?:(?:de|da|do)\s+)?(?:" + _KIND + r"))?|r(\d{1,2}))(?:\s+(?i:of|de|d[oa]s?)\s+|\s*[:\u2013\u2014]\s*|\s+-\s+)(?i:(?:the|an?|os?|as?|uma?)\s+)?(?=\w)")   # "review 2 of the well", "final review: well"
 
 
 # ---------------------------------------------------------------- names
@@ -84,8 +88,14 @@ def work_name(label):
 def shorter_name(label):
     """The name inside "stone well final review" and "reviewing the stone well", or None. work_name keeps the word, because "castle final" may be a work of its own."""
     less = re.sub(r"(?i)^\s*(?:reviewing|checking|inspecting|revisando|revisar|conferindo|conferir)\s+(?:(?:the|an?|os?|as?|d[oa]s?)\s+)?(?=\w)", "", clean(label))
-    less = re.sub(r"(?i)(?<=\w)[\W_]+(?:\d{1,2}(?:st|nd|rd|th)|" + _KIND + r")[\W_]+(?=(?:review|revision|revis[a\u00e3]o)\b)", " ", less)
+    less = re.sub(r"(?i)(?<=\w)[\W_]+(?:\d{1,2}(?:st|nd|rd|th)|(?:(?:" + _KIND + r")[\W_]+){0,1}(?:" + _KIND + r"))[\W_]+(?=(?:review|revision|revis[a\u00e3]o)\b)", " ", less)
     return work_name(less) if less != clean(label) else None
+
+
+def other_reading(label):
+    """"<word or two> review: well": the well, when nobody knows what the first words mean. None when there is only one reading."""
+    m = None if _OF.match(clean(label)) else re.match(r"(?i)\s*[^\W_][\w-]*(?:\s+[^\W_][\w-]*)?\s+(?:review|revis[a\u00e3]o)(?:[\W_]{0,2}\d{1,3})?\s*(?::|\s[-\u2013\u2014]\s)\s*(?=\w)", clean(label))
+    return m and work_name(clean(label)[m.end():]) or None
 
 
 def review_number(label):
@@ -105,6 +115,8 @@ def related(a, b):
 
 
 def is_generic(label):
+    if re.fullmatch(r"(?i)[\W_]*(?:(?:" + _KIND + r")[\W_]+){1,2}(?:review|reviewer|revis[a\u00e3]o|revisor)[\W_]*\d*[\W_]*|[\W_]*revis[a\u00e3]o\s+(?:(?:de|da|do)\s+)?(?:" + _KIND + r")[\W_]*", clean(label)):   # "animation review": of what?
+        return True
     words = [w for w in work_name(label).split() if not w.isdigit()]
     return len("".join(words)) < 3 or all(w in GENERIC for w in words)
 

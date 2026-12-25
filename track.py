@@ -263,18 +263,20 @@ class Track:
         ids = {c.id for c in self.log.chapters}
         return next((c.id for c in self.log.chapters if c.own == mid and mid not in ids), None) or self.book.real(mid)
 
-    def saving(self, now, path, lease, agent=None, export=False, whole=0, every=True):
+    def saving(self, now, path, lease, agent=None, export=False, whole=0, every=True, left=None):
         """Before the scene is written to a file of an agent or the user. Returns the mark for that file.
         whole: how much of what is here is exported, 0 to 1. Without its floor or a helper it is still the model, when the file is called like it.
-        every: no action or other thing without an object stays behind."""
+        every: no action or other thing without an object stays behind. left: {uid: name} of the objects that do."""
         with self.lock:
             self.book.fresh()
             self._real()
             of = whole
             if export and self.log.now:
                 called = [I.words(x) for x in [*self.log.names(self.log.now.id), self.log.label(lease)] if x]
-                whole = whole >= 1 or whole >= .5 and bool(I.words(I.stem(path))) and I.words(I.stem(path)) in called
-            mid = self.log.saving(now, path, lease, export, agent or self.agent, whole, of >= 1 and every)  # hub_save does not say who
+                name, here = I.words(I.stem(path)), os.path.basename(path).lower()
+                only = bool(left) and all(I.is_floor(n) for n in left.values()) and not any(os.path.basename(x).lower() != here for x in [*self.book.files(self.log.now.id), *(f.full for f in self.log.now.files)])
+                whole = whole >= 1 or whole >= .5 and bool(name) and (any(name <= x for x in called) or only)   # only: just the floor stays out, and no other file has the model
+            mid = self.log.saving(now, path, lease, export, agent or self.agent, whole, of >= 1 and every, left)  # hub_save does not say who
             self.touched_at = self.cut_from = now
             self._new()
             if self.log.now.files[-1].kind == "foreign":

@@ -206,16 +206,19 @@ const visible = m => m.nodes.filter(n => !S.hidden.has(n.id) && !(S.only && !S.o
 // is this box whole on the screen?
 const whole = (b, slack = 1.02) => { const f = cam.dir, l = Math.hypot(f[0], f[1]) || 1e-6, r = [f[1] / l, -f[0] / l, 0], u = [r[1] * f[2], -r[0] * f[2], r[0] * f[1] - r[1] * f[0]], T = Math.tan(cam.fov / 2) * slack, A = cam.aspect();
   for (let i = 0; i < 8; i++) { const p = [0, 1, 2].map(k => b[i >> k & 1][k] - cam.eye[k]), d = v => p[0] * v[0] + p[1] * v[1] + p[2] * v[2], z = d(f); if (z <= 0 || Math.abs(d(r)) > z * T * A || Math.abs(d(u)) > z * T) return false; } return true; };
+// is all of this box out of the middle of the screen?
+const out = b => { const f = cam.dir, l = Math.hypot(f[0], f[1]) || 1e-6, r = [f[1] / l, -f[0] / l, 0], u = [r[1] * f[2], -r[0] * f[2], r[0] * f[1] - r[1] * f[0]], T = Math.tan(cam.fov / 2) * .8, A = cam.aspect(), n = [0, 0, 0, 0, 0];
+  for (let i = 0; i < 8; i++) { const p = [0, 1, 2].map(k => b[i >> k & 1][k] - cam.eye[k]), d = v => p[0] * v[0] + p[1] * v[1] + p[2] * v[2], z = d(f), x = d(r), y = d(u); n[0] += z <= 0; n[1] += x > z * T * A; n[2] += -x > z * T * A; n[3] += y > z * T; n[4] += -y > z * T; } return n.includes(8); };
 const again = m => { cam.keep = cam.keep || cam.touched; cam.touched = false; m.framed = null; };
 // The scene was replaced: the view the user turned stays, unless what is there now is of another size or somewhere else.
 function refit(m) {
   if (!m.nodes.every(n => !n.g || R.geo.get(n.g))) return;
-  const box = bounds(m.nodes, R.geo); if (!box) return;
+  const box = bounds(m.nodes, R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo); if (!box) return;
   if (m.was) {
     const len = b => Math.hypot(...b[1].map((v, i) => v - b[0][i])), k = len(box) / Math.max(len(m.was), 1e-6);
     const off = Math.hypot(...box[0].map((v, i) => (v + box[1][i] - m.was[0][i] - m.was[1][i]) / 2));
     if (m.fresh ? k > 1.25 || k < .8 || off > len(box) / 5 : k > 2 || k < .5 || off > len(box) / 2) again(m);
-    if (m.fresh && m.framed) m.swap = true; m.was = null; m.fresh = false;
+    if (m.fresh && m.framed) { if (performance.now() - (m.other || -1e9) < 8000) { if (cam.touched && !whole(box)) again(m); } else m.swap = true; } if (m.fresh) m.other = 0; m.was = null; m.fresh = false;
   }
   if (m.all && String(m.box) !== String(box) && cam.touched && !m.posing && !whole(box, 1.25)) again(m);  // all of it was in view, and now it grew out of it
   m.box = box;
@@ -225,11 +228,12 @@ function drawModel() {
   const m = models.get(S.open); if (!m || document.hidden) return;
   const [w, h] = size(), b = bounds(visible(m), R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo);
   refit(m);
-  if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && m.posing)) { cam.frame(b, false, !!cam.keep); m.framed = m.key; } }
+  if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && m.posing)) { cam.frame(bounds(m.nodes, R.geo, n => n.disp === 'wire') || b, false, !!cam.keep); m.framed = m.key; } }
   const t0 = performance.now(), D = m.diff, k = D && !m.posing ? Math.max(0, 1 - (t0 - D.at) / 2600) : 0;
   const tint = k > 0 && S.mode !== 4 ? id => D.add.has(id) ? [.16, .62, .31, .62 * k] : D.mod.has(id) ? [.89, .54, .08, .55 * k] : null : null, sel = S.sel, lit = id => id === sel && S.mode !== 4 ? [.95, .66, .16, .3] : tint ? tint(id) : null;
   m.whole = R.draw(m, cam.view(), { mode: S.mode, unlit: S.unlit, through: S.through, hidden: S.hidden, only: S.only, tint: lit, selected: sel, w, h, bg: BG[S.mode], bounds: b });
-  m.all = !!m.box && !cam.fly && !m.posing ? whole(m.box) : m.all;
+  if (m.box && !cam.fly && !m.posing) { const at = [cam.eye, cam.yaw, cam.pitch].join(); if (whole(m.box)) { m.all = true; m.at = at; } else if (m.at !== at) m.all = false; }
+  m.away = m.whole && visible(m).length > 0 && visible(m).every(n => { const q = bounds([n], R.geo); return !q || out(q); });
   if (k > 0) redraw();
   if (m.whole) tidy();
   hint();
@@ -256,7 +260,7 @@ function follow() {
   const j = S.jobs.find(x => x.id === S.open), swap = id => { const m = models.get(S.open); if (m) models.set(id, { ...m, mseq: -1 }); S.open = id; partsKey = actKey = photoKey = nowKey = null; render(); sync(); poke(); };
   if (j) {
     const id = j.model?.id || S.model, m = models.get(S.open);
-    if (id !== S.model && m?.swap) { m.swap = false; if (cam.touched && !whole(m.box)) { again(m); redraw(); } }  // another model: a close-up of the last one says nothing about it
+    if (id !== S.model && m?.swap) { m.swap = false; if (cam.touched && !whole(m.box)) { again(m); redraw(); } } else if (m && S.model && id !== S.model) m.other = performance.now();  // another model: a close-up of the last one says nothing about it
     S.model = id; return;
   }
   if (!S.model) return close();
@@ -276,12 +280,12 @@ function modes() {
   $('#keys').replaceChildren(...t('keys').split('|').map(x => el('span', { textContent: x })));
 }
 
-function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel && m.nodes.filter(n => n.id === S.sel); cam.frame(bounds(s && s.length ? s : visible(m), R.geo) || bounds(m.nodes, R.geo)); }
+function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel && m.nodes.filter(n => n.id === S.sel); if (s?.length || S.only) cam.touched = true; cam.frame(bounds(s && s.length ? s : visible(m), R.geo) || bounds(m.nodes, R.geo)); }
 
 function hint() {
   const m = models.get(S.open), j = jobOf(S.open);
   $('#gl').style.opacity = m ? '' : 0;  // the canvas still holds what was drawn last: another model
-  put($('#hint'), !m ? (saved(j) ? t(j.mseq && !spoiled(j.id) ? 'loading' : 'no3d') : j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
+  put($('#hint'), !m ? (saved(j) ? t(j.mseq && !spoiled(j.id) ? 'loading' : 'no3d') : j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : m.away ? t('away') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
   if (!m) { put($('#note'), ''); $('#note').dataset.k = ''; return; }
   const used = new Set(m.nodes.flatMap(n => n.mats)), bad = Object.entries(m.mats).filter(([k, x]) => used.has(k) && x.approx), list = [...new Set(bad.flatMap(([, x]) => x.approx))].slice(0, 4);
   let why = list.join(', ');
@@ -398,7 +402,7 @@ async function sync() {
       }
       if (!wanted(id)) return;
       next.last = next.nodes.length ? next.sigs : old?.last;  // what was there before it was cleared
-      next.box = old?.box; next.all = old?.all; next.swap = old?.swap; next.was = old?.was; next.fresh = old?.fresh;
+      next.box = old?.box; next.all = old?.all; next.swap = old?.swap; next.at = old?.at; next.other = old?.other; next.was = old?.was; next.fresh = old?.fresh;
       if (id === S.open && old?.last && next.nodes.some(n => !old.last.has(n.id)) && [...old.last.keys()].filter(k => next.sigs.has(k)).length * 2 <= old.last.size) {  // replaced: at most half of it is left (the rule of identity.py)
         S.hidden = new Set(); S.only = S.sel = null; partsKey = null; next.was = old.box || old.was; next.fresh = true;
       } else if (id === S.open && old?.last && next.nodes.length && !next.posing && !old.posing && ![...old.last].some(([k, g]) => next.sigs.get(k) === g)) next.was = old.box || old.was;  // same names, but nothing is left as it was

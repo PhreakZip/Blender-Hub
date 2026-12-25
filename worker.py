@@ -399,27 +399,40 @@ def _mesh_hash(me, ob=None):
         dt = "i" if at.data_type in ("INT", "INT8", "INT32_2D") else ("b" if at.data_type == "BOOLEAN" else "f")
         parts += [at.name, at.domain, at.data_type, _arr(at.data, field, len(at.data), w, dt)]
     if me.shape_keys:
+        moving = _animated_paths(me.shape_keys)
         for kb in me.shape_keys.key_blocks:
-            parts += [kb.name, kb.value, _arr(kb.data, "co", len(kb.data), 3)]
+            parts += [kb.name, None if moving and kb.path_from_id("value") in moving else kb.value, _arr(kb.data, "co", len(kb.data), 3)]
     if ob is not None and ob.vertex_groups:
         parts.append(tuple(vg.name for vg in ob.vertex_groups))
         parts.append(tuple((v.index, tuple((g.group, round(g.weight, 6)) for g in v.groups)) for v in me.vertices if v.groups))
     return _h(*parts)
 
 
+def _still_props(x, moving):
+    """Its props but for those that an animation or a driver sets: they change with the frame that somebody looks at."""
+    if not moving:
+        return _rna_props(x)
+    base = ""
+    with contextlib.suppress(Exception):
+        base = x.path_from_id()
+    return [p for p in _rna_props(x) if (f"{base}.{p[0]}" if base else p[0]) not in moving]
+
+
 def _tree_hash(tree, seen):
     if tree is None or tree.name in seen:
         return None
     seen.add(tree.name)
-    parts = [tree.name]
+    parts, moving = [tree.name], _animated_paths(tree)
     for n in tree.nodes:
-        parts += [n.name, n.bl_idname, _rna_props(n)]
+        parts += [n.name, n.bl_idname, _still_props(n, moving)]
         for s in list(n.inputs) + list(n.outputs):
             dv = getattr(s, "default_value", None)
+            if moving and dv is not None and s.path_from_id("default_value") in moving:
+                continue
             if dv is not None and hasattr(dv, "__len__") and not isinstance(dv, str):
                 dv = tuple(dv)
             parts.append((s.identifier, dv))
-        if getattr(n, "color_ramp", None):
+        if getattr(n, "color_ramp", None) and not any(p.startswith(n.path_from_id() + ".color_ramp") for p in moving):
             parts.append(tuple((e.position, tuple(e.color)) for e in n.color_ramp.elements))
         if getattr(n, "node_tree", None):
             parts.append(_tree_hash(n.node_tree, seen))
@@ -496,7 +509,7 @@ def _repainted(name, was, since):
     if now == was:
         return False
     if was[2] and now[:3] == was[:3]:  # packed: a file that somebody else writes does not matter, unless Blender wrote these pixels there
-        return _only_here(im)
+        return _image_key(im)[1] != before if before and im.size[0] and np is not None else _only_here(im)
     if before and im.size[0] and np is not None:
         return _image_key(im)[1] != before
     if im.is_dirty:
@@ -522,8 +535,8 @@ def _memory_too(pics):
     for n, was in pics.items():
         im = bpy.data.images.get(n) if was[1] and np is not None else None
         if im and im.size[0]:
-            if n not in PAINTED:
-                PAINTED[n] = _image_key(im)[1]
+            if n not in PAINTED:  # _settle looked at it when another agent came
+                PAINTED[n] = not UNSEEN["by"] and (UNSEEN["sig"] or {}).get(("i", n)) or _image_key(im)[1]
             pics[n] = (*was, PAINTED[n])
     return pics
 
@@ -559,7 +572,7 @@ def _gn_inputs(m):
 
 
 def _material_hash(mat):
-    return _h(mat.name, _rna_props(mat), _idprops(mat), _tree_hash(mat.node_tree, set()) if mat.node_tree else None)
+    return _h(mat.name, _still_props(mat, _animated_paths(mat)), _idprops(mat), _tree_hash(mat.node_tree, set()) if mat.node_tree else None)
 
 
 def _anim_hash(idb):
@@ -1206,6 +1219,12 @@ def cmd_release(req):
             STATUS["ended"] = {"why": "released", "at": time.time(), "label": _own_label(p)}
         for ag in [a for a, o in AGENTS.items() if o == tok]:
             AGENTS.pop(ag)
+        nobody = not PARTS
+    if nobody and TRACK and ARGS["role"] != "render":  # the next hub_acquire asks right now what this Blender has
+        with contextlib.suppress(Exception):
+            _settle()
+        with contextlib.suppress(Exception):
+            _told()
     return {"released": True}
 
 
@@ -4032,7 +4051,8 @@ def cmd_export_collection(req):
     if TRACK:
         with contextlib.suppress(Exception):
             mine, all_ = {o.session_uid for o in coll.all_objects}, _things()
-            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll))
+            left = {u: n for u, n in all_.items() if u not in mine}
+            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll))
             if mark:
                 coll["hub_model"] = mark  # the file holds no scene to carry it
     tmp = f"{os.path.splitext(path)[0]}.hub-{os.getpid()}.blend"  # beside it: its own file may be the one that is open here
@@ -4054,6 +4074,9 @@ def cmd_export_collection(req):
         with contextlib.suppress(Exception):
             TRACK.saved(time.time(), path, os.path.getmtime(path))
             _told()
+            out = TRACK.log.now.out if TRACK.log.all_of_it(TRACK.log.now.files[-1]) else []
+            if out:
+                kept = dict(kept, left_out=out[:8])  # new here, and not in this collection
     return dict({"path": path, "objects": len(coll.all_objects)}, **kept)
 
 
@@ -4334,20 +4357,23 @@ def _shape():
     if np is None:
         return None
     form, place = hashlib.blake2b(digest_size=12), hashlib.blake2b(digest_size=12)
-    shown = lambda x: [p for p in _rna_props(x) if not str(p[0]).startswith("show_")]
+    flat = lambda m: [round(v, 4) for r in m for v in r]
+    shown = lambda x: [p for p in _still_props(x, moving) if not str(p[0]).startswith("show_")]
     datas, mats = {}, {}
     for o in sorted((o for o in bpy.data.objects if o.library is None and o.type not in STUDIO), key=lambda o: o.name):
-        d = o.data
+        d, moving, ad = o.data, _animated_paths(o), o.animation_data
         if d is not None and d.name_full not in datas:
-            datas[d.name_full] = (_mesh_hash(d) if o.type == "MESH" else [(b.name, tuple(b.head_local), tuple(b.tail_local)) for b in d.bones] if o.type == "ARMATURE" else
-                                  [_rna_props(d), [(_arr(s.points, "co", len(s.points), 4), _arr(s.bezier_points, "co", len(s.bezier_points), 3)) for s in getattr(d, "splines", ())]], _anim_hash(getattr(d, "shape_keys", None)))
+            datas[d.name_full] = (_mesh_hash(d, o) if o.type == "MESH" else [(b.name, b.parent and b.parent.name, flat(b.matrix_local), tuple(b.tail_local), _rna_props(b)) for b in d.bones] if o.type == "ARMATURE" else
+                                  [_still_props(d, _animated_paths(d)), [tuple(p.co_deform) for p in d.points] if o.type == "LATTICE" else None, [(_arr(s.points, "co", len(s.points), 4), _arr(s.bezier_points, "co", len(s.bezier_points), 3)) for s in getattr(d, "splines", ())]])
         mats.update({s.material.name_full: s.material for s in o.material_slots if s.material})
-        form.update(repr((o.name, d and datas[d.name_full], [s.material and s.material.name for s in o.material_slots], _anim_hash(o), [g.name for g in o.vertex_groups],
+        form.update(repr((o.name, d and datas[d.name_full], [s.material and s.material.name for s in o.material_slots], _idprops(o), [g.name for g in o.vertex_groups],
+                          ad and ([(t.name, s.action and s.action.name, s.frame_start, s.frame_end) for t in ad.nla_tracks for s in t.strips], [(v.data_path, v.array_index, v.driver.expression) for v in ad.drivers]),
+                          [(b.name, c.name, c.type, shown(c)) for b in (o.pose.bones if o.pose else ()) for c in b.constraints],
                           [(m.name, m.type, shown(m), m.type == "NODES" and (_gn_inputs(m), _tree_hash(m.node_group, set()))) for m in o.modifiers], [(c.name, c.type, shown(c)) for c in o.constraints])).encode())
-        place.update(repr((o.name, o.parent and o.parent.name, [round(v, 4) for r in o.matrix_basis for v in r], [(b.name, [round(v, 4) for r in b.matrix_basis for v in r]) for b in (o.pose.bones if o.pose else ())])).encode())
+        place.update(repr((o.name, ad and ad.action and ad.action.name, o.parent and o.parent.name, flat(o.matrix_basis), [(b.name, flat(b.matrix_basis)) for b in (o.pose.bones if o.pose else ())])).encode())
     for n, m in sorted(mats.items()):
-        form.update(repr((n, _material_hash(m), sorted((k, v[0], v[1]) for k, v in _images_of(m.node_tree).items()))).encode())
-    form.update(repr(sorted(a.name for a in bpy.data.actions if a.library is None)).encode())
+        form.update(repr((n, _material_hash(m), sorted((k, v[0], v[1], v[2] and _h(v[2]), _only_here(bpy.data.images[k])) for k, v in _images_of(m.node_tree).items()))).encode())
+    form.update(repr(sorted((a.name, [(f.data_path, f.array_index, _arr(f.keyframe_points, "co", len(f.keyframe_points), 2)) for f in _fcurves(a)]) for a in bpy.data.actions if a.library is None and a.users)).encode())   # whichever of them is playing: that is `place`
     return [form.hexdigest(), place.hexdigest()]
 
 
@@ -4355,15 +4381,18 @@ def _told():
     """What may lead hub_acquire to this Blender now, and what the app shows of its model."""
     h = TRACK.log.holds()
     if h.base and h.base[2] < 2 and STATUS.get("shape0") and h.changed[1]:  # a copy of a file: is it still what it was, was something moved, or is it other work now?
-        with contextlib.suppress(Exception):
-            was = STATUS.get("base") or [None] * 3
-            if SHAPE_S[0] > 0.25 and was[:2] == h.base[:2] and was[2] == 2:  # a very large scene that is known to be other work: not after every command again
-                h.base[2] = 2
-            else:
+        was = STATUS.get("base") or [None] * 3
+        known = was[2] if was[:2] == h.base[:2] else 0
+        if SHAPE_S[0] > 0.25 and known == 2:  # a very large scene that is known to be other work: not after every command again
+            h.base[2] = 2
+        else:
+            try:
                 t0 = time.perf_counter()
                 form, place = _shape()
                 SHAPE_S[0] = time.perf_counter() - t0
                 h.base[2] = 2 if form != STATUS["shape0"][0] else int(place != STATUS["shape0"][1])
+            except Exception:  # what cannot be compared may be work
+                h.base[2] = 2
     told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[:1] * (len(h.labels) > 8) + h.labels[-(8 - (len(h.labels) > 8)):], "exported": h.exported, "not_in": h.not_in, "emptied": h.emptied[-8:], "whole": h.whole, "base": h.base, "wrote": dict(list(h.wrote.items())[-20:])}
     mid, was = TRACK.id, STATUS.get("model_id")
     if mid != was:

@@ -199,7 +199,7 @@ class Session:
         with self.command():
             self.w.t += 1e-6
             b, k = self.b, I.key(path)
-            mark = b.track.saving(sec(self.w.t), path, self.n, self.agent, export=True, whole=len(only or b.objs) / max(1, len(b.objs)))
+            mark = b.track.saving(sec(self.w.t), path, self.n, self.agent, export=True, whole=len(only or b.objs) / max(1, len(b.objs)), left={u: n for u, n in b.objs.items() if only and n not in only})
             self.w.disk[k] = {"mtime": sec(self.w.t), "mark": mark, "objs": list(only or b.objs.values())}
             b.track.saved(sec(self.w.t), path, sec(self.w.t))
         return self

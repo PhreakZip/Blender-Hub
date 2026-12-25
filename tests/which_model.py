@@ -674,6 +674,43 @@ def review_of(w, c):
     for x in ("Independent review: stone well", "final review - stone well", "Art review: stone well", "QA review \u2014 stone well", "review 2: stone well"): c.eq(x, H.work_name(x), "stone well")
     for x in ("independent review", "final review", "art review"): c.eq(x, H.is_generic(x), True)
     for x, n in (("castle: final review", "castle final"), ("oak crate review: lid", "oak crate"), ("Final boss", "final boss"), ("low-poly well", "low poly well")): c.eq(x, H.work_name(x), n)
+@case("[581]", "a round on a base that goes through wip.blend is a round on the base")
+def base_through_wip(w, c):
+    for name, f, task in (("Dragon rig", "dragon_rig.blend", "Wider wings"), ("Card template", "card_template.blend", "Arrumar as bordas")):
+        _base(w, name, f, 20); b, s = w.acq(task, P(f)); s.ex(5, M); s.hub_save(P("wip.blend")); s.ex(5, M); s.hub_save(P(f)); s.rel(True); closed(w)
+    c.eq("models", two(w), [("Card template", 30), ("Dragon rig", 30)])
+@case("[582]", "exported without its floor, the file called shorter than the label, or in another language")
+def shorter_file(w, c):
+    for name, f in (("Stone well", "well.blend"), ("Moinho de vento", "windmill.blend"), ("Round towers", "towers.blend")):
+        b, s = w.acq(name); s.ex(10, B("ring", "roof", "rope", "floor" if f != "towers.blend" else "scale_man")); s.export(P(f), only=["ring", "roof", "rope"]); s.rel(True); closed(w)
+        b, s = w.acq("Fix the bucket", P(f)); s.ex(5, M); s.export(P(f)); s.rel(True); closed(w)
+    c.eq("models", two(w), [("Moinho de vento", 15), ("Round towers", 15), ("Stone well", 15)])
+@case("[583]", "a large part with a name of its own is not the whole")
+def large_part(w, c):
+    b, s = w.acq("Paladin"); s.ex(20, B("body", "sword", "hilt")); s.export(P("blade.blend"), only=["sword", "hilt"]); s.hub_save(P("paladin.blend")); s.rel(True); closed(w)
+    b, s = w.acq("Blade r2", P("blade.blend")); s.ex(5, M); s.hub_save(P("blade.blend")); s.rel(True); c.eq("the first file is a part", two(w), [("Blade", 5), ("Paladin", 20)]); closed(w)
+    b, s = w.acq("Knight"); s.ex(20, B("body", "legs", "arms", "blade", "hilt")); s.hub_save(P("knight.blend")); s.export(P("armor.blend"), only=["body", "legs", "arms"]); s.rel(True); closed(w)
+    b, s = w.acq("Knight armor", P("armor.blend")); s.ex(5, M); s.export(P("armor.blend")); s.rel(True); c.eq("models", two(w), [("Blade", 5), ("Knight", 20), ("Knight armor", 5), ("Paladin", 20)])
+@case("[584]", "a copy that is called after its task comes back by an export")
+def export_copy_back(w, c):
+    b, s = w.acq("Tower"); s.ex(30, B("wall", "gate")); s.export(P("tower.blend")); s.rel(True); closed(w)
+    b, s = w.acq("New roof", P("tower.blend")); s.ex(5, M); s.hub_save(P("new_roof.blend")); s.rel(True); closed(w)
+    b, s = w.acq("New roof r2", P("new_roof.blend")); s.ex(4, M); s.export(P("tower.blend")); s.rel(True); c.eq("one", two(w), [("Tower", 39)])
+@case("[592] [607]", "done: the exported file lacks the last changes, or a new part")
+def export_lacks(w, c):
+    b, s = w.acq("Vase"); s.ex(5, B("body", "floor")); s.export(P("vase.blend"), only=["body"]); c.eq("a floor stays out", b.log.holds().not_in, None)
+    s.ex(1, B("lid")); c.eq("changed since", s.rel(True), "vase.blend")
+    b, s = w.acq("Pot"); s.ex(5, B("body", "spout")); s.export(P("pot.blend")); s.rel(True); closed(w)
+    b, s = w.acq("Pot r2", P("pot.blend")); s.ex(5, B("lid")); s.export(P("pot.blend"), only=["body", "spout"]); c.eq("without the lid", s.rel(True), "pot.blend (exported without lid)")
+    b, s = w.acq("Jug"); s.ex(5, B("body", "spout")); s.hub_save(P("jug.blend")); s.ex(2, B("lid")); s.export(P("jug.blend"), only=["body", "spout"]); c.eq("saved, then exported without", b.log.holds().not_in, "jug.blend (exported without lid)")
+    s.export(P("jug.blend"), only=["body", "spout"]); c.eq("twice", b.log.holds().not_in, "jug.blend (exported without lid)"); s.export(P("jug.blend")); c.eq("with it", s.rel(True), None)
+@case("[589] [608]", "reviews of one kind for several models, and words nobody knows")
+def review_kinds(w, c):
+    for x in ("Technical review: %s", "Animation review: %s", "Geometry review - %s", "Final art review: %s", "3D review: %s", "Texture review of the %s", "Revis\u00e3o de anima\u00e7\u00e3o: %s", "Revis\u00e3o t\u00e9cnica: %s", "Revis\u00e3o da textura do %s"):
+        c.eq(x, H.work_name(x % "golem"), "golem")
+    for x, n in (("castle review: new roof", "new roof"), ("structural review: golem", "golem"), ("castle r2: new roof", None), ("review 2: golem", None), ("golem", None), ("blind review: golem", None)): c.eq(x, H.other_reading(x), n)
+    for x in ("animation review", "Revis\u00e3o de textura", "blind review 2"): c.eq(x, H.is_generic(x), True)
+    for x, n in (("castle review: new roof", "castle"), ("Texture pack", "texture pack"), ("mesh gate", "mesh gate"), ("color wheel", "color wheel")): c.eq(x, (H.work_name(x), H.is_generic(x)), (n, False))
 
 if __name__ == "__main__":
     only, bad = [a for a in sys.argv[1:] if a != "-v"], 0
