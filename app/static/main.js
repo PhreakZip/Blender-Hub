@@ -1,6 +1,6 @@
 import { Renderer, bounds, srgb } from './gl.js';
 import { Camera } from './camera.js';
-import { t, num, dur, getLang, setLang } from './i18n.js';
+import { t, num, dur, clock, day, moment, monthOf, getLang, setLang } from './i18n.js';
 
 const $ = s => document.querySelector(s);
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids.filter(k => k !== null && k !== undefined && k !== false)); return e; };
@@ -16,11 +16,13 @@ const api = async (path, body, signal) => {
 };
 
 // ---- state
-const S = { rev: 0, jobs: [], skew: 0, open: null, mode: 0, unlit: false, through: false, follow: false, hidden: new Set(), only: null, sel: null, find: '', seenFocus: {} };
+const S = { rev: 0, jobs: [], recent: [], total: 0, view: 'bench', model: null, skew: 0, open: null, mode: 0, unlit: false, through: false, follow: false, hidden: new Set(), only: null, sel: null, find: '', seenFocus: {} };
 const models = new Map(); // job id -> {mseq, nodes, mats, key, tris, partial, diff}
 const cards = new Map();
 const now = () => Date.now() / 1000 + S.skew;
-const jobOf = id => S.jobs.find(j => j.id === id);
+const recs = new Map(); // model id -> what the history says of it (a card or, for the model page, all of it)
+const jobOf = id => S.jobs.find(j => j.id === id) || recs.get(id);
+const saved = j => !!j && /^m_/.test(j.id);
 const BG = { 0: srgb('#111214'), 1: srgb('#2a2c30'), 2: srgb('#16181a'), 3: [.537, .547, .566], 4: srgb('#050507') }; // 3 = the hub's grey world (0.25, 0.26, 0.28)
 
 let R;
@@ -29,11 +31,14 @@ catch (e) { document.body.append(el('p', { className: 'empty', textContent: 'Web
 
 // ---- words for a job
 function title(j) {
+  const known = saved(j) ? j.title : j.model?.title; if (known) return known;
+  if (!j.labels) return j.agents[0] || t('noname');
   const a = j.agents[0], src = (a && a.task) || (j.labels[0] && j.labels[0].label) || j.label || j.file || (a && a.name) || j.worker;
   const head = src.split(/:\s| — | - /)[0].trim();
   return head.length >= 3 && head.length <= 38 ? head : src.length <= 60 ? src : src.slice(0, 58) + '…';
 }
 function state(j) {
+  if (saved(j)) return j.end === 'expired' ? ['closed', t('s_expired')] : j.end || j.old ? ['done', t('s_released')] : ['closed', t('s_closed')];
   if (j.state === 'closed') return ['closed', t('s_closed')];
   if (j.busy && j.overdue) return ['stuck', t('s_stuck')];
   if (j.rendering || j.busy === 'turntable' || j.busy === 'render_commit') return ['busy', t('s_photo')];
@@ -41,26 +46,36 @@ function state(j) {
   if (j.busy) return ['busy', t('s_busy') + ' ' + dur(now() - j.busy_since)];
   if (!j.labels.length) return j.ended ? (j.ended.why === 'released' ? ['done', t('s_released')] : ['closed', t('s_expired')]) : ['closed', t('s_free')];
   const quiet = now() - j.last_at;
-  return quiet > 600 ? ['closed', t('s_quiet', { n: dur(quiet) })] : ['think', t('s_think')];
+  return quiet > 300 ? ['closed', t('s_quiet', { n: dur(quiet) })] : ['think', t('s_think')];
 }
 const running = j => j.state === 'on' && (j.labels.length > 0 || j.busy);
 const empty = j => !running(j) && !j.mseq && !j.history.length && !j.agents.length;
 const step = j => { const a = j.agents[0]; return a && a.step ? a.step : ''; };
-const tris = j => models.get(j.id)?.tris ?? j.live.tris;
+const tris = j => models.get(j.id)?.tris ?? (j.live ? j.live.tris : j.tris);
 const many = (n, k) => `${num(n)} ${t(n === 1 ? k + '1' : k)}`;
-const facts = j => [tris(j) != null && many(tris(j), 'tris'), j.objects && many(models.get(j.id)?.count ?? j.objects, 'objs'), j.state === 'on' && j.ram && `${num(j.ram)} MB`,
-  j.born && dur((j.state === 'closed' ? j.end || j.last_at : now()) - j.born)].filter(Boolean);
+// how long agents worked on the model in all, running while one does; it never goes back, not even when Blender crashes
+const best = new Map();
+function spent(j) {
+  const w = j.model?.work; if (!w) return saved(j) ? j.s : null;
+  const s = Math.max(w.s + Math.max(0, Math.min(now(), w.until) - w.at), best.get(j.model.id) || 0); best.set(j.model.id, s); return s;
+}
+const took = j => { const s = spent(j); return s == null ? j.old && saved(j) ? t('notime') : null : j.since ? t('sinceT', { t: dur(s), d: day(j.since) }) : saved(j) ? dur(s) : clock(s); };
+const reviews = j => { const n = saved(j) ? j.n : j.model?.n; return n == null ? null : n === 1 ? t('rev1') : n ? t('revs', { n: num(n) }) : t('rev0'); };
+const facts = (j, all) => [tris(j) != null && many(tris(j), 'tris'), j.objects && many(models.get(j.id)?.count ?? j.objects, 'objs'), all && j.ram && `${num(j.ram)} MB`,
+  !all && took(j), !all && reviews(j)].filter(Boolean);
 
 // ---- bench
 function bench() {
-  const root = $('#bench'), list = S.jobs.filter(j => !empty(j)), groups = [['running', list.filter(running)], ['finished', list.filter(j => !running(j)).reverse()]];
+  const root = $('#bench'), list = [...S.jobs.filter(j => running(j) && !empty(j)), ...S.recent], groups = [['running', list.filter(j => !saved(j))], ['recent', S.recent]];
   if (!list.length) { cards.clear(); root.replaceChildren(el('div', { className: 'empty' }, el('b', { textContent: t('empty') }), el('p', { textContent: t('emptyHint') }))); return; }
   const want = [];
   for (const [name, js] of groups) {
     if (!js.length) continue;
-    let h = root.querySelector(`h2[data-g=${name}]`) || el('h2'), g = root.querySelector(`.grid[data-g=${name}]`) || el('div', { className: 'grid' });
-    h.dataset.g = g.dataset.g = name; put(h, `${t(name)} (${js.length})`);
-    const nodes = js.map(card); if (nodes.length !== g.children.length || nodes.some((n, i) => g.children[i] !== n)) g.replaceChildren(...nodes);
+    let h = root.querySelector(`h2[data-g=${name}]`), g = root.querySelector(`.grid[data-g=${name}]`) || el('div', { className: 'grid' });
+    if (!h) { h = el('h2', {}, el('span')); if (name === 'recent') h.append(el('button', { className: 'ghost', onclick: () => api('seen', { all: true }).catch(() => {}) })); }
+    h.dataset.g = g.dataset.g = name; put(h.firstChild, `${t(name)} (${js.length})`);
+    if (name === 'recent') { put(h.lastChild, t('seeall')); h.lastChild.hidden = !js.some(c => c.new); }
+    const nodes = js.map(j => saved(j) ? keepsake(j, cards) : card(j)); if (nodes.length !== g.children.length || nodes.some((n, i) => g.children[i] !== n)) g.replaceChildren(...nodes);
     want.push(h, g);
   }
   if (want.length !== root.children.length || want.some((n, i) => root.children[i] !== n)) root.replaceChildren(...want);
@@ -70,12 +85,11 @@ function bench() {
 function card(j) {
   let c = cards.get(j.id);
   if (!c) {
-    const cv = el('canvas', { width: 480, height: 360 }), none = el('div', { className: 'none' }), st = el('div'), b = el('b'), p = el('p'), s = el('p', { className: 'step' }), f = el('div', { className: 'facts' }), r = el('div', { className: 'ruler' }), x = el('button', { className: 'forget' }), q = el('div', { className: 'partial', hidden: true });
-    x.onclick = e => { e.stopPropagation(); api('forget', { job: j.id }).catch(() => {}); };
-    const root = el('div', { className: 'card', tabIndex: 0 }, el('div', { className: 'shot' }, cv, none, st, x, q), el('div', { className: 'info' }, b, p, s, f, r));
+    const cv = el('canvas', { width: 480, height: 360 }), none = el('div', { className: 'none' }), st = el('div'), b = el('b'), p = el('p'), s = el('p', { className: 'step' }), f = el('div', { className: 'facts' }), r = el('div', { className: 'ruler' }), q = el('div', { className: 'partial', hidden: true });
+    const root = el('div', { className: 'card', tabIndex: 0 }, el('div', { className: 'shot' }, cv, none, st, q), el('div', { className: 'info' }, b, p, s, f, r));
     root.setAttribute('role', 'button');
     root.onclick = () => open(j.id); root.onkeydown = e => { if (e.target === root && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); open(j.id); } };
-    c = { root, cv, none, st, b, p, s, f, r, x, q, drawn: null }; cards.set(j.id, c); thumbs();
+    c = { root, cv, none, st, b, p, s, f, r, q, drawn: null }; cards.set(j.id, c); thumbs();
   }
   const [cls, txt] = state(j), a = j.agents[0], m = models.get(j.id);
   if (c.st.className !== 'state ' + cls) c.st.className = 'state ' + cls;
@@ -85,11 +99,71 @@ function card(j) {
   const fs = facts(j); if (c.f.childElementCount !== fs.length) c.f.replaceChildren(...fs.map(() => el('span'))); fs.forEach((x, i) => put(c.f.children[i], x));
   const hk = j.history.length + '/' + (j.history.at(-1)?.at ?? 0);
   if (c.hk !== hk) { c.hk = hk; c.r.replaceChildren(...j.history.slice(-44).map(e => { const n = (e.added || 0) + (e.changed || 0) + (e.removed || 0), i = el('i', { className: !e.ok ? 'bad' : e.cmd === 'turntable' || e.cmd === 'screenshot' ? 'pic' : '', title: what(e) + (e.note ? ': ' + e.note : '') }); i.style.height = Math.min(20, 3 + 4 * Math.log2(1 + n)) + 'px'; return i; })); }
-  c.x.hidden = !!running(j); put(c.x, t('forget'));
   const geo = !!m && m.nodes.some(n => n.g);
   c.q.hidden = !(geo && m.partial); if (!c.q.hidden) { put(c.q, t('partialCard')); c.q.title = t('partial', { x: (m.omitted || []).join(', ') }); }
   c.none.hidden = geo && !!c.shown; if (!c.none.hidden) put(c.none, j.old ? t('old') : m ? t(!m.nodes.length ? 'nothing' : geo ? 'loading' : 'tooBig') : j.mseq || j.state === 'on' ? t('loading') : t('nopreview'));
   return c.root;
+}
+
+// a model that nobody works on now: under "Recent" and in the history
+function keepsake(j, into) {
+  let c = into.get(j.id);
+  if (!c) {
+    const cv = el('canvas', { width: 480, height: 360 }), none = el('div', { className: 'none' }), pic = el('img', { alt: '', hidden: true }), st = el('div'), neu = el('div', { className: 'neu' }), x = el('button', { className: 'forget' }), b = el('b'), p = el('p'), s = el('p', { className: 'step' }), f = el('div', { className: 'facts' });
+    x.onclick = e => { e.stopPropagation(); api('forget', { id: j.id }).catch(() => {}); };
+    const root = el('div', { className: 'card', tabIndex: 0 }, el('div', { className: 'shot' }, cv, none, pic, st, neu, x), el('div', { className: 'info' }, b, p, s, f));
+    root.setAttribute('role', 'button'); root.dataset.m = j.id;
+    root.onclick = () => open(recs.get(j.id)?.job || j.id); root.onkeydown = e => { if (e.target === root && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); root.click(); } };
+    c = { root, cv, none, pic, st, neu, x, b, p, s, f, drawn: null, near: into === cards }; into.set(j.id, c); if (into === hcards) nearby.observe(root); thumbs();
+  }
+  const list = into === cards, m = models.get(j.id), [cls, txt] = j.job ? ['busy', t('livenow')] : state(j);
+  c.st.hidden = !list && !j.job; if (c.st.className !== 'state ' + cls) c.st.className = 'state ' + cls; put(c.st, txt);
+  c.neu.hidden = !j.new || !!j.job; put(c.neu, t('new')); c.x.hidden = !list; put(c.x, t('forget'));
+  put(c.b, title(j)); c.b.title = title(j);
+  put(c.p, j.agents.length ? t('by', { a: j.agents.join(', ') + (j.more ? ` +${j.more}` : '') }) : '\u00a0');
+  put(c.s, list ? t('ago', { t: dur(now() - j.last) }) : moment(j.last)); c.s.title = moment(j.last);
+  const fs = facts(j); if (c.f.childElementCount !== fs.length) c.f.replaceChildren(...fs.map(() => el('span'))); fs.forEach((x, i) => put(c.f.children[i], x));
+  const geo = j.mseq && !(m && !m.nodes.some(n => n.g));
+  if (!geo && j.photo && !c.asked) { c.asked = true; api('sheet/' + j.id).then(r => r.blob()).then(b => { c.pic.src = URL.createObjectURL(b); c.pic.onload = () => URL.revokeObjectURL(c.pic.src); c.pic.hidden = false; }).catch(() => {}); }
+  c.none.hidden = geo ? !!c.shown : false; if (!c.none.hidden) put(c.none, t(geo ? 'loading' : 'no3d'));
+  return c.root;
+}
+
+// ---- every model ever made
+const hcards = new Map(), H = { q: '', items: [], total: 0, more: false, gen: 0, busy: false, at: 0, rev: -1 };
+const nearby = new IntersectionObserver(es => { // only what is on screen, or almost, holds a 3D model
+  for (const e of es) { const id = e.target.dataset.m, c = hcards.get(id); if (!c) continue; c.near = e.isIntersecting; if (!c.near && c.drawn) { c.cv.width = c.cv.width; c.drawn = c.shown = null; c.none.hidden = false; } }
+  sync(); thumbs(); tidy();
+}, { root: $('#history'), rootMargin: '500px' });
+async function fetchHistory(more) {
+  if (more && (H.busy || !H.more)) return;
+  const my = more ? H.gen : ++H.gen, last = more && H.items.at(-1); H.busy = true;
+  try {
+    const r = await (await api('history', { q: H.q, before: last ? [last.last, last.id] : null, limit: 48 })).json(); if (my !== H.gen) return;
+    for (const x of r.items) recs.set(x.id, x);
+    const got = new Set(r.items.map(x => x.id)), end = r.items.at(-1);
+    // a refresh brings the newest ones again; what was scrolled to further down stays
+    const rest = more ? H.items.filter(x => !got.has(x.id)) : H.keep && r.more && end ? H.items.filter(x => !got.has(x.id) && (x.last < end.last || x.last === end.last && x.id > end.id)) : [];
+    H.items = more ? [...rest, ...r.items] : [...r.items, ...rest]; H.total = r.total; H.all = r.all; if (more || !rest.length) H.more = r.more; H.keep = true; H.at = Date.now(); H.rev = S.rev; H.failed = false;
+  } catch { if (my === H.gen) H.failed = true; } finally { if (my === H.gen) { H.busy = false; past(); } }
+}
+function past() {
+  if (S.view !== 'history' || S.open) return;
+  put($('#hcount'), H.q ? t('found', { n: num(H.total) }) : many(H.all ?? S.total, 'mods')); $('#hfind').placeholder = t('hsearch');
+  const root = $('#hlist');
+  if (!H.items.length) { if (H.at) root.replaceChildren(el('div', { className: 'empty' }, el('b', { textContent: H.q ? t('nohit', { q: H.q }) : t('nohistory') }), ...(H.q ? [] : [el('p', { textContent: t('nohistoryHint') })]))); return; }
+  const d0 = new Date(now() * 1000).setHours(0, 0, 0, 0) / 1000, y0 = new Date((d0 - 43200) * 1000).setHours(0, 0, 0, 0) / 1000, groups = new Map();
+  for (const x of H.items) { const k = x.last >= d0 ? t('today') : x.last >= y0 ? t('yesterday') : monthOf(x.last); if (!groups.has(k)) groups.set(k, []); groups.get(k).push(keepsake(recs.get(x.id) || x, hcards)); }
+  const want = []; let i = 0;
+  for (const [k, nodes] of groups) { const h = root.children[i]?.tagName === 'H2' ? root.children[i] : el('h2'), g = root.children[i + 1]?.className === 'grid' ? root.children[i + 1] : el('div', { className: 'grid' }); i += 2; put(h, k); if (nodes.length !== g.children.length || nodes.some((n, q) => g.children[q] !== n)) g.replaceChildren(...nodes); want.push(h, g); }
+  if (want.length !== root.children.length || want.some((n, q) => root.children[q] !== n)) root.replaceChildren(...want);
+  for (const [id, c] of hcards) if (!H.items.some(x => x.id === id)) { nearby.unobserve(c.root); hcards.delete(id); }
+  if (H.more && $('#hend').getBoundingClientRect().top < innerHeight + 700) fetchHistory(true);
+}
+function go(view) {
+  S.view = view; $('#bench').hidden = view !== 'bench'; $('#history').hidden = view !== 'history'; $('#model').hidden = true;
+  for (const c of cards.values()) c.drawn = null; if (view === 'history') { H.keep = H.items.length > 0; fetchHistory(); }
+  render(); sync(); poke(); thumbs();
 }
 
 // ---- the small previews: drawn with the same renderer, only when the model changed
@@ -98,8 +172,8 @@ function thumbs() { if (!S.open && !thumbTimer) thumbTimer = setTimeout(() => { 
 const portrait = b => { const ctr = [0, 1, 2].map(i => (b[0][i] + b[1][i]) / 2), rad = Math.max(Math.hypot(...b[1].map((v, i) => v - b[0][i])) / 2, 1e-3), fov = .6, f = Camera.fit(ctr, rad, fov, 4 / 3); return { eye: f.eye, dir: f.dir, fov, near: Math.max(f.d - rad * 1.3, rad * .02), far: f.d + rad * 1.3 }; };
 function drawThumbs() {
   if (S.open || document.hidden) return;
-  for (const [id, c] of cards) {
-    const m = models.get(id); if (!m || !m.nodes.length || c.drawn === m.key) continue;
+  for (const [id, c] of S.view === 'history' ? hcards : cards) {
+    const m = models.get(id); if (!m || !m.nodes.length || c.drawn === m.key || c.near === false) continue;
     for (const n of m.nodes) if (n.g) R.geometry(n.g);
     const b = bounds(m.nodes, R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo); if (!b) continue;
     const ok = R.draw(m, portrait(b), { mode: 0, w: 480, h: 360, bg: BG[0], bounds: b });
@@ -109,12 +183,13 @@ function drawThumbs() {
   tidy();
 }
 // video memory: old versions of what changed are freed a moment after the new one is on screen
+const wanted = id => id === S.open || S.jobs.some(j => j.id === id) || (S.view === 'history' ? !!hcards.get(id)?.near : S.recent.some(c => c.id === id));
 let tidyTimer = 0;
 function tidy() {
   if (tidyTimer) return;
   tidyTimer = setTimeout(() => {
     tidyTimer = 0; const keep = new Set(), walk = o => { for (const v of Object.values(o)) if (v && typeof v === 'object') { if (typeof v.tex === 'string') keep.add(v.tex); walk(v); } };
-    if (S.rev) for (const id of models.keys()) if (!jobOf(id)) models.delete(id);
+    if (S.rev) for (const id of models.keys()) if (!wanted(id)) models.delete(id);
     for (const m of models.values()) { for (const n of m.nodes) if (n.g) keep.add(n.g); walk(m.mats); }
     R.sweep(keep);
   }, 2000);
@@ -142,11 +217,28 @@ function drawModel() {
 function open(id) {
   S.open = id; S.hidden = new Set(); S.only = null; S.sel = null; S.find = ''; $('#find').value = '';
   cam.touched = false; cam.enabled = true; const m = models.get(id); if (m) { m.framed = null; m.diff = null; }
-  const j = jobOf(id); S.seenFocus[id] = j?.view?.seq || 0;
-  $('#bench').hidden = true; $('#model').hidden = false; $('#back').hidden = false; partsKey = actKey = photoKey = null;
+  const j = jobOf(id); S.seenFocus[id] = j?.view?.seq || 0; S.model = saved(j) ? id : j?.model?.id || null; S.asked = 0;
+  if (saved(j)) details(id);
+  $('#bench').hidden = $('#history').hidden = true; $('#model').hidden = false; $('#back').hidden = false; partsKey = actKey = photoKey = null;
   modes(); render(); poke(); $('#gl').focus({ preventScroll: true }); redraw();
 }
-function close() { S.open = null; cam.enabled = false; $('#bench').hidden = false; $('#model').hidden = true; $('#back').hidden = true; for (const c of cards.values()) c.drawn = null; render(); sync(); poke(); thumbs(); }
+function close() { if (S.model) api('seen', { id: S.model }).catch(() => {}); S.open = S.model = null; cam.enabled = false; go(S.view); }
+
+// everything about a model of the history, for its page; asked again whenever something changed
+async function details(id) {
+  try { const d = await (await api('saved/' + id)).json(); recs.set(id, d); if (S.open === id) { render(); sync(); } }
+  catch { if (S.open === id && !recs.get(id)?.saved) close(); }
+}
+// the model on the page was finished, or somebody works on it again: the page stays and shows the other source
+function follow() {
+  if (!S.open || !S.rev) return;
+  const j = S.jobs.find(x => x.id === S.open), swap = id => { const m = models.get(S.open); if (m) models.set(id, { ...m, mseq: -1 }); S.open = id; partsKey = actKey = photoKey = nowKey = null; render(); sync(); poke(); };
+  if (j) { S.model = j.model?.id || S.model; return; }
+  if (!S.model) return close();
+  const live = S.jobs.find(x => running(x) && x.model?.id === S.model);
+  if (live) return swap(live.id);
+  if (S.open !== S.model) { const id = S.model; api('saved/' + id).then(r => r.json()).then(d => { recs.set(id, d); if (S.model === id && S.open !== id) swap(id); }).catch(() => { if (S.model === id && ++S.asked > 5) close(); else setTimeout(follow, 700); }); }
+}
 
 function modes() {
   $('#stage').classList.toggle('light', S.mode === 3); $('#stage').classList.toggle('mid', S.mode === 0);
@@ -163,7 +255,7 @@ function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel
 
 function hint() {
   const m = models.get(S.open), j = jobOf(S.open);
-  put($('#hint'), !m ? (j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
+  put($('#hint'), !m ? (saved(j) ? t(j.mseq ? 'loading' : 'no3d') : j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
   if (!m) { put($('#note'), ''); $('#note').dataset.k = ''; return; }
   const used = new Set(m.nodes.flatMap(n => n.mats)), bad = Object.entries(m.mats).filter(([k, x]) => used.has(k) && x.approx), list = [...new Set(bad.flatMap(([, x]) => x.approx))].slice(0, 4);
   let why = list.join(', ');
@@ -180,10 +272,13 @@ function side(j) {
   const nk = [j.id, a && a.task, step(j), getLang()].join('~');
   if (nk !== nowKey) { // the texts only when they change: their full version is in a tooltip
     nowKey = nk; const st = el('span'); st.style.cssText = 'position:static;display:inline-flex;margin-bottom:7px';
-    $('#now').replaceChildren(st, ...(a && a.task ? [el('p', { textContent: a.task, title: a.task })] : []), ...(step(j) ? [el('p', { className: 'step', title: step(j) }, el('span', { textContent: t('step') + ': ', style: 'color:var(--dim)' }), step(j))] : []), el('div', { className: 'facts' }));
+    $('#now').replaceChildren(st, ...(a && a.task ? [el('p', { textContent: a.task, title: a.task })] : []), ...(step(j) && !saved(j) ? [el('p', { className: 'step', title: step(j) }, el('span', { textContent: t('step') + ': ', style: 'color:var(--dim)' }), step(j))] : []), el('div', { className: 'facts' }), el('dl'), ...(saved(j) ? [erase(j.id)] : []));
   }
   const st = $('#now').firstChild; if (st.className !== 'state ' + cls) st.className = 'state ' + cls; put(st, txt);
-  $('#now .facts').replaceChildren(...facts(j).map(x => el('span', { textContent: x })));
+  $('#now .facts').replaceChildren(...facts(j, true).map(x => el('span', { textContent: x })));
+  const born = saved(j) ? j.first : j.model?.born, rows = [['worktime', took(j)], ['reviews', reviews(j)], ['made', born && moment(born)], ['lastwork', saved(j) && moment(j.last)]].filter(r => r[1]), dl = $('#now dl');
+  if (dl.childElementCount !== rows.length) dl.replaceChildren(...rows.map(() => el('div', {}, el('dt'), el('dd'))));
+  rows.forEach(([k, v], i) => { const d = dl.children[i]; put(d.firstChild, t(k)); put(d.lastChild, v); d.title = k === 'worktime' ? t('worktimeWhy') : k === 'reviews' ? t('reviewsWhy') : ''; });
   photo(j);
   const pk = [m?.key, S.find, S.sel, [...S.hidden].join(), S.only && [...S.only].join(), getLang()].join('~');
   if (pk !== partsKey) { partsKey = pk; parts(m); }
@@ -195,6 +290,16 @@ function side(j) {
       f.replaceChildren(el('span', { textContent: t('focus', { x: v.names.length > 2 ? `${v.names[0]} +${v.names.length - 1}` : v.names.join(', ') }) }), el('button', { textContent: t('go'), onclick: () => { goTo(v.names); done(); } }), el('button', { className: 'ghost', textContent: t('close'), onclick: done })); }
     if (S.follow) { goTo(v.names); S.seenFocus[j.id] = v.seq; f.hidden = true; }
   } else f.hidden = true;
+}
+function erase(id) {
+  const b = el('button', { className: 'ghost erase', textContent: t('erase') }); let armed = 0;
+  b.onclick = async () => {
+    if (!armed) { put(b, t('eraseSure')); b.classList.add('sure'); armed = setTimeout(() => { armed = 0; put(b, t('erase')); b.classList.remove('sure'); }, 5000); return; }
+    clearTimeout(armed); armed = 0;
+    try { await api('delete', { id }); recs.delete(id); H.items = H.items.filter(x => x.id !== id); S.recent = S.recent.filter(x => x.id !== id); S.model = null; close(); }
+    catch (e) { put(b, t(/ 409$/.test(e.message) ? 'eraseOpen' : 'eraseFail')); }
+  };
+  return b;
 }
 function goTo(names) { const m = models.get(S.open); if (m) { cam.touched = true; cam.frame(bounds(m.nodes.filter(n => names.includes(n.name) || names.includes(n.by)), R.geo)); } }
 
@@ -235,18 +340,19 @@ function line(e) {
 // ---- everything on screen
 function render() {
   document.body.classList.toggle('in-model', !!S.open);
-  let j = S.open && jobOf(S.open); if (S.open && !j && S.rev) { close(); return; }
-  put($('#back'), t('back')); put($('#lang'), t('lang'));
-  put($('#title'), j ? title(j) : 'Blender Hub'); document.title = j ? `${title(j)} · Blender Hub` : 'Blender Hub';
-  put($('#sub'), j && j.agents[0] ? t('by', { a: j.agents[0].name }) : '');
+  if (S.open && !jobOf(S.open) && S.rev && !S.model) { close(); return; }
+  const j = S.open && jobOf(S.open); if (S.open && !j) return;
+  $('#back').hidden = !S.open && S.view === 'bench'; put($('#back'), t(S.open && S.view === 'history' ? 'history' : 'back')); $('#tohistory').hidden = !!S.open || S.view === 'history'; put($('#tohistory'), t('history') + (S.total ? ` (${num(S.total)})` : '')); put($('#lang'), t('lang'));
+  put($('#title'), j ? title(j) : S.view === 'history' ? t('history') : 'Blender Hub'); document.title = j ? `${title(j)} · Blender Hub` : 'Blender Hub';
+  put($('#sub'), j && j.agents[0] ? t('by', { a: j.agents[0].name || j.agents[0] }) : '');
   const run = S.jobs.filter(running); put($('#totals'), run.length ? `${run.length} ${t('running').toLowerCase()}  ·  ${num(S.jobs.filter(x => x.state === 'on').reduce((a, x) => a + (x.ram || 0), 0))} MB` : '');
-  if (j) { side(j); hint(); } else bench();
+  if (j) { if (j.history) { side(j); hint(); } } else if (S.view === 'history') past(); else bench();
 }
 
 // ---- models: manifest in, difference out
 const loading = new Set(), misses = new Map();
 async function sync() {
-  const ids = S.open ? [S.open] : S.jobs.filter(j => !empty(j)).map(j => j.id);
+  const ids = S.open ? [S.open] : S.view === 'history' ? [...hcards].filter(([, c]) => c.near).map(([id]) => id) : [...S.jobs.filter(j => running(j) && !empty(j)), ...S.recent].map(j => j.id);
   for (const id of ids) {
     const j = jobOf(id), m = models.get(id); if (!j || !j.mseq || m && m.mseq === j.mseq || loading.has(id)) continue;
     loading.add(id);
@@ -262,6 +368,7 @@ async function sync() {
         if (add.size + mod.size) { next.diff = { at: performance.now(), add, mod }; if (S.follow && id === S.open) setTimeout(() => { cam.touched = true; cam.frame(bounds(next.nodes.filter(n => add.has(n.id) || mod.has(n.id)), R.geo)); }, 260); }
         else if (old.posing && old.framed) next.framed = next.key;
       }
+      if (!wanted(id)) return;
       models.set(id, next); render(); thumbs(); redraw();
     }).then(() => misses.delete(id), () => misses.set(id, (misses.get(id) || 0) + 1)).finally(() => { loading.delete(id); const j = jobOf(id); if (j && j.mseq > (models.get(id)?.mseq ?? 0)) setTimeout(sync, Math.min(400 * 3 ** (misses.get(id) || 0), 15000)); });
   }
@@ -270,7 +377,7 @@ const hash = s => { let a = 0xdeadbeef, b = 0x41c6ce57; for (let i = 0; i < s.le
 
 // ---- one long poll: it also tells the server which models are on screen, so nothing else is extracted
 let gen = 0, fails = 0, gone = false, boot = null, line_ = null; // line_: the one open long poll (browsers allow 6 connections)
-function watch() { const w = {}; if (S.open) w[S.open] = 'full'; else for (const j of S.jobs) if (j.state === 'on' && !j.old) w[j.id] = 'thumb'; return w; }
+function watch() { const w = {}; if (S.open) { if (!/^m_/.test(S.open)) w[S.open] = 'full'; } else if (S.view === 'bench') for (const j of S.jobs) if (running(j) && !j.old) w[j.id] = 'thumb'; return w; }
 async function poll(my) {
   while (my === gen && !gone) {
     try {
@@ -278,7 +385,7 @@ async function poll(my) {
       if (my !== gen) return;
       if (boot !== r.boot) { if (boot) for (const m of models.values()) m.mseq = -1; boot = r.boot; } // another app server took over
       S.skew = r.now - Date.now() / 1000; fails = 0; $('#offline').hidden = true;
-      if (r.jobs) { const before = S.jobs.map(j => j.id + j.state).join(); S.rev = r.rev; S.jobs = r.jobs; render(); sync(); if (before !== S.jobs.map(j => j.id + j.state).join()) { poke(); return; } }
+      if (r.jobs) { const before = S.jobs.map(j => j.id + j.state).join(); S.rev = r.rev; S.jobs = r.jobs; S.recent = r.recent; S.total = r.total; for (const c of r.recent) if (!(recs.get(c.id)?.saved && S.open === c.id)) recs.set(c.id, c); follow(); if (saved({ id: S.open || '' })) details(S.open); render(); sync(); if (S.view === 'history' && !S.open) setTimeout(() => { if (S.view === 'history' && !S.open && H.rev !== S.rev && !H.busy) fetchHistory(); }, Math.max(0, 3000 - (Date.now() - H.at))); if (before !== S.jobs.map(j => j.id + j.state).join()) { poke(); return; } }
       else S.rev = r.rev;
     } catch {
       if (my !== gen) return;
@@ -294,18 +401,22 @@ document.addEventListener('visibilitychange', () => { poke(); if (!document.hidd
 addEventListener('pagehide', () => { gone = true; fetch('/api/bye', { method: 'POST', headers: auth, body: '{}', keepalive: true }).catch(() => {}); });
 addEventListener('pageshow', e => { if (e.persisted) { gone = false; poke(); } });
 new ResizeObserver(redraw).observe($('#stage'));
-$('#back').onclick = close;
-$('#lang').onclick = () => { setLang(getLang() === 'pt' ? 'en' : 'pt'); cards.clear(); partsKey = actKey = photoKey = null; $('#note').dataset.k = ''; delete $('#focus').dataset.seq; if (S.open) modes(); render(); thumbs(); };
+$('#back').onclick = () => S.open ? close() : go('bench');
+$('#tohistory').onclick = () => go('history');
+let typing_ = 0; $('#hfind').oninput = e => { H.q = e.target.value; clearTimeout(typing_); typing_ = setTimeout(() => { H.keep = false; $('#history').scrollTop = 0; fetchHistory(); }, 180); };
+$('#history').onscroll = () => { if (H.more && !H.busy && $('#hend').getBoundingClientRect().top < innerHeight + 700) fetchHistory(true); };
+$('#lang').onclick = () => { setLang(getLang() === 'pt' ? 'en' : 'pt'); cards.clear(); for (const c of hcards.values()) nearby.unobserve(c.root); hcards.clear(); partsKey = actKey = photoKey = null; $('#note').dataset.k = ''; delete $('#focus').dataset.seq; if (S.open) modes(); render(); thumbs(); };
 $('#find').oninput = e => { S.find = e.target.value; partsKey = null; render(); };
 $('#showall').onclick = () => { S.hidden.clear(); S.only = null; upd(); };
 $('#big').onclick = () => $('#big').close();
 cam.onPick = (ray, clicks) => { const m = models.get(S.open); if (!m) return; const [w, h] = size(), r = R.canvas.getBoundingClientRect(), k = w / R.canvas.clientWidth; const x = cam.pickAt[0] - r.left, y = cam.pickAt[1] - r.top; S.sel = R.pick(m, cam.view(), { hidden: S.hidden, only: S.only, w, h }, x * k, y * k); if (clicks > 1 && S.sel) frame(); upd(); };
 addEventListener('keydown', e => {
+  if (!S.open && S.view === 'history' && e.key === 'Escape') { if ($('#hfind').value) { $('#hfind').value = ''; $('#hfind').oninput({ target: $('#hfind') }); } else go('bench'); return; }
   if (!S.open || $('#big').open || e.ctrlKey || e.altKey || e.metaKey) return;
   const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName);
   if (e.key === 'Escape') { if (typing && S.find) { $('#find').value = S.find = ''; upd(); } else if (S.sel) { S.sel = null; upd(); } else close(); return; }
   if (typing) return;
   if (e.code === 'KeyF') { frame(); e.preventDefault(); } else if (/^Digit[1-5]$/.test(e.code)) { S.mode = +e.code[5] - 1; modes(); redraw(); }
 });
-window.__hub = { S, models, cam, R, redraw }; // for the tests
+window.__hub = { S, H, models, cam, R, redraw }; // for the tests
 setLang(getLang()); render(); poke();

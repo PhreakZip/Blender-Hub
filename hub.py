@@ -25,6 +25,8 @@ import subprocess
 import threading
 import contextlib
 
+from history import work_name as _work_name
+
 VERSION = "0.15.0"
 # the hub runs without a console (pythonw.exe): console children like taskkill would each flash a window
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -136,12 +138,6 @@ def _gui_arg(args):
     """gui from the tool call; when omitted: BLENDER_HUB_GUI_DEFAULT, else a window only if there is no app to watch in."""
     v = args.get("gui")
     return gui_default() if v is None else _parse_bool(v)
-
-
-def _work_name(label):
-    """A label without its review number: "Castle r2", "castle (review 3)" and "castle" are the same work; "castle v2" is not."""
-    s = re.sub(r"\b(?:r|rev|review|revision|revis[aã]o|round|rodada)\W{0,2}\d+\b|\b(?:review|revision|revis[aã]o)\b", " ", str(label or "").lower())
-    return " ".join(re.findall(r"\w+", s))
 
 
 def _meta_path(folder):

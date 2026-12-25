@@ -15,10 +15,16 @@
   <p id="sub"></p>
   <span class="grow"></span>
   <p id="totals"></p>
+  <button id="tohistory" class="ghost"></button>
   <button id="lang" class="ghost"></button>
 </header>
 <div id="offline" hidden role="alert"></div>
 <main id="bench"></main>
+<main id="history" hidden>
+  <div id="hbar"><input id="hfind" type="search" autocomplete="off" spellcheck="false" maxlength="80"><p id="hcount"></p></div>
+  <div id="hlist"></div>
+  <div id="hend"></div>
+</main>
 <main id="model" hidden>
   <section id="stage">
     <canvas id="gl" tabindex="0"></canvas>

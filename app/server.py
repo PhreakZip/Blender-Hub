@@ -24,20 +24,25 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+import history  # noqa: E402
+sys.path.pop(0)
 STATIC = os.path.join(HERE, "static")
 VERSION = "0.15.0"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TITLE = "Blender Hub"
 QUIET_AFTER_CLOSE_S = 8 * 3600   # the user closed the app: agents do not pop it up again for this long
-KEEP_FINISHED = 24               # finished models that stay on the bench
+RECENT = 12                      # finished models under the live ones: a week, or a day once they were opened
 CACHE_MB = 768
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
         ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
 BLOB_RE = re.compile(r"[gt]_[0-9a-f]{32}")
 JOB_RE = re.compile(r"[A-Za-z0-9_\-]{1,32}@\d{6,20}")
+MODEL_RE = history.ID_RE
 
 
 def _arg(name, default=None):
@@ -132,6 +137,31 @@ def _no_folders(text):
     return re.sub(r"\b[A-Za-z]:[\\/]+(?=\S)", "", FOLDER_RE.sub(last, text)) if isinstance(text, str) else text
 
 
+def _model(m):
+    """Which model of the history this is, with its running clock."""
+    if not isinstance(m, dict) or not MODEL_RE.fullmatch(str(m.get("id"))):
+        return None
+    return {"id": m["id"], "title": _no_folders(m.get("title")), "n": m.get("n") or 0, "born": m.get("born"), "work": m.get("work")}
+
+
+INDEX = os.path.join(CACHE, "history.json")  # the records as last read
+PREFS_LOCK, PREFS_NEW = threading.Lock(), {}
+
+
+def _prefs(**change):
+    PREFS_NEW.update(change)  # written by the loop: a slow disk must not hold up the page's requests
+
+
+def _write_prefs():
+    with PREFS_LOCK, contextlib.suppress(OSError):
+        new = dict(PREFS_NEW)
+        if new:
+            _store(PREFS, dict(_load(PREFS, {}), **new))
+            for k, v in new.items():
+                if PREFS_NEW.get(k) is v:
+                    PREFS_NEW.pop(k)
+
+
 def _public(name, st):
     """What the page may see of a worker. Everything else (secrets, tokens, folders, keys) stays here."""
     info = st.get("agents_info") or {}
@@ -151,11 +181,162 @@ def _public(name, st):
             "last_at": round(max([*last.values(), 0]) or st.get("last_activity") or 0, 1),
             "history": [{k: _no_folders(v) for k, v in e.items()} for e in (st.get("history") or [])[-60:]],
             "view": st.get("view") or {}, "live_error": _no_folders(st.get("live_error")),
-            "live": st.get("live") or {}, "live_paused": bool(st.get("live_paused")), "old": "history" not in st}
+            "model": _model(st.get("model")), "live": st.get("live") or {}, "live_paused": bool(st.get("live_paused")), "old": "history" not in st}
+
+
+class Library:
+    """The history of every model (history.py), read from disk again only where something changed."""
+
+    def __init__(self):
+        self.items, self.stamps = {}, {}
+        self.where = {}  # blob -> a model whose 3D copy has it
+        p = _load(PREFS, {})
+        self.seen, self.dismissed = (dict(p.get(k) or {}) if isinstance(p.get(k), dict) else {} for k in ("seen", "dismissed"))
+        self.imported = False
+        self.lock, self.full_at, self.kept_at, self.unkept = threading.Lock(), 0.0, 0.0, False
+        with contextlib.suppress(Exception):  # no index, or a damaged one: everything is read again
+            i = _load(INDEX, {})
+            if i["v"] == history.INDEX:
+                self.items = {m: x for m, (_, x) in i["models"].items() if x and x["id"] == m and x["last"] and x["mseq"] >= 0 and isinstance(x["agents"], list)}
+                self.stamps = {m: t for m, (t, x) in i["models"].items() if not x or m in self.items}
+        for m, t in list(self.stamps.items()):  # what changed or was deleted meanwhile is not shown as it was
+            try:
+                same = os.stat(history.folder(STATE, m)).st_mtime_ns == t
+            except (OSError, ValueError, TypeError):
+                same = False
+            if not same:
+                self.stamps.pop(m)
+                self.items.pop(m, None)
+
+    def keep(self):
+        """What was read, for the next start: opening a thousand records takes seconds."""
+        with self.lock:
+            if self.unkept:
+                self.unkept, self.kept_at = False, time.time()
+                with contextlib.suppress(OSError):
+                    os.makedirs(CACHE, exist_ok=True)
+                    _store(INDEX, {"v": history.INDEX, "models": {m: (t, self.items.get(m)) for m, t in self.stamps.items()}})
+
+    def scan(self):
+        """True when something changed. New models and those of the last hour every time, the others every 10 s."""
+        with self.lock:
+            changed = self._scan()
+            self.unkept = self.unkept or changed
+        if self.unkept and time.time() - self.kept_at > 30:
+            self.keep()
+        return changed
+
+    def _scan(self):
+        if not self.imported:
+            self.imported = True
+            with contextlib.suppress(Exception):
+                history.import_old(STATE, set(_load(os.path.join(STATE, "registry.json"), {})))
+        found, changed = set(), False
+        with contextlib.suppress(OSError):
+            found = {n for n in os.listdir(os.path.join(STATE, "history")) if MODEL_RE.fullmatch(n)}
+        now, more = time.time(), False
+        full = now - self.full_at > 10
+        for mid in found:
+            if not full and mid in self.stamps and not (mid in self.items and now - self.items[mid]["last"] < 3600):
+                continue
+            if time.time() - now > 0.5:  # many at once (the first start): the page shows them as they come
+                more = True
+                break
+            d = history.folder(STATE, mid)
+            try:
+                stamp = os.stat(d).st_mtime_ns
+                if self.stamps.get(mid) == stamp:
+                    continue
+                gone = os.path.exists(os.path.join(d, "removed"))
+                x = None if gone else history.merged(history.sessions(STATE, mid), history.load(os.path.join(d, "old.json")))
+                z = os.path.join(d, "model.zip")
+                if x:
+                    x.pop("events", None)
+                    x["mseq"] = os.stat(z).st_mtime_ns // 1000000 if os.path.exists(z) else 0
+            except (OSError, ValueError, KeyError, TypeError):
+                continue
+            if not x and not gone:  # its first record is being written: look again next time
+                continue
+            self.stamps[mid], changed = stamp, True
+            if x:
+                self.items[mid] = x
+            else:
+                self.items.pop(mid, None)
+        for mid in [m for m in self.stamps if m not in found]:
+            self.stamps.pop(mid)
+            changed = self.items.pop(mid, None) is not None or changed
+        if full and not more:
+            self.full_at = now
+        return changed
+
+    def card(self, x, job=None):
+        return {"id": x["id"], "title": _no_folders(x.get("title")), "first": x.get("first"), "last": x["last"], "s": x.get("s"), "since": x.get("since"), "n": x.get("n"),
+                "agents": [a["name"] for a in x["agents"][:3]], "more": max(0, len(x["agents"]) - 3), "objects": x.get("objects"), "tris": x.get("tris"),
+                "end": x.get("end"), "mseq": x["mseq"], "photo": bool(x.get("picture")), "old": bool(x.get("old")), "job": job,
+                "new": not (x.get("old") and x.get("s") is None) and (self.seen.get(x["id"]) or 0) < x["last"]}
+
+    def recent(self, busy, still=()):
+        """still: models whose Blender is open. Released a moment ago, their record does not say so yet."""
+        now = time.time()
+        out = [c for c in (self.card(x) for x in list(self.items.values()) if x["id"] not in busy and x.get("s") is not None)
+               if (self.dismissed.get(c["id"]) or 0) < c["last"] and now - c["last"] < (7 * 86400 if c["new"] else 86400)]
+        for c in out:
+            if not c["end"] and c["id"] in still:
+                c["end"] = "released"
+        return sorted(out, key=lambda c: -c["last"])[:RECENT]
+
+    def page(self, q, before, limit, busy):
+        """Newest work first. before: (last, id) of the last card the page has."""
+        words = _plain(q).split()
+        hit = [x for x in list(self.items.values()) if not words or all(w in _plain(" ".join(
+            [x.get("title") or "", *x.get("labels", ()), *x.get("files", ()), *(a["name"] for a in x["agents"])])) for w in words)]
+        hit.sort(key=lambda x: (-x["last"], x["id"]))
+        rest = [x for x in hit if (-x["last"], x["id"]) > (-before[0], before[1])] if before else hit
+        return {"items": [self.card(x, busy.get(x["id"])) for x in rest[:limit]], "total": len(hit), "all": len(self.items), "more": len(rest) > limit}
+
+    def saved(self, mid):
+        """A model of the history in the shape of a live job, for the same page."""
+        x = self.items.get(mid)
+        if not x:
+            return None
+        d = history.folder(STATE, mid)
+        events = (history.merged(history.sessions(STATE, mid), history.load(os.path.join(d, "old.json"))) or {}).get("events") or ()
+        return dict(self.card(x), state="closed", saved=True, labels=[], file=next(iter(x.get("files") or ()), None), history=[
+            {k: _no_folders(v) for k, v in e.items()} for e in events], live={"tris": x.get("tris")}, view={}, sheet=(x.get("picture") or {}).get("at"),
+            agents=[{k: _no_folders(v) for k, v in a.items()} for a in x["agents"]])
+
+    def manifest(self, mid):
+        x = self.items.get(mid)
+        m = history.read_manifest(STATE, mid) if x and x["mseq"] else None
+        if m:
+            if len(self.where) > 100000:
+                self.where.clear()
+            self.where.update(dict.fromkeys(Bench._refs(m), mid))
+            m["mseq"] = x["mseq"]
+        return m
+
+    def picture(self, mid):
+        p = ((self.items.get(mid) or {}).get("picture") or {}).get("file")
+        base = os.path.realpath(os.path.join(STATE, "renders"))
+        f = os.path.realpath(os.path.join(base, str(p))) if p else ""
+        return f if f.startswith(base + os.sep) and f.lower().endswith(".png") else None
+
+    def look(self, ids):
+        now = {m: self.items[m]["last"] for m in ids if m in self.items}
+        self.seen = dict(sorted({**self.seen, **now}.items(), key=lambda e: e[1])[-1000:])
+        _prefs(seen=self.seen)
+
+    def dismiss(self, mid):
+        self.dismissed = dict(sorted({**self.dismissed, mid: self.items[mid]["last"]}.items(), key=lambda e: e[1])[-1000:])
+        _prefs(dismissed=self.dismissed)
+
+
+def _plain(text):
+    return "".join(c for c in unicodedata.normalize("NFD", str(text).lower().replace("_", " ")) if not unicodedata.combining(c))
 
 
 class Bench:
-    """Every model being worked on, plus the last finished ones. `rev` grows on every visible change."""
+    """Every Blender that is open, and the history. `rev` grows on every visible change."""
 
     def __init__(self):
         self.cv = threading.Condition()
@@ -172,39 +353,14 @@ class Bench:
         self.had_client = False
         self.bye_at = 0.0
         self.stopping = False
-        self.hidden = dict(_load(PREFS, {}).get("hidden") or {})  # jid -> last_at: finished, removed from the bench, Blender still open
-        self._restore()
-
-    # ---- finished jobs on disk
-    def _job_file(self, jid):
-        return os.path.join(CACHE, "jobs", jid.replace("@", "~") + ".json")
-
-    def _restore(self):
-        os.makedirs(os.path.join(CACHE, "jobs"), exist_ok=True)
+        self.lib = Library()
+        self.scanned = 0.0
         os.makedirs(os.path.join(CACHE, "blobs"), exist_ok=True)
-        files = sorted(glob.glob(os.path.join(CACHE, "jobs", "*.json")), key=os.path.getmtime, reverse=True)
-        for p in files[KEEP_FINISHED:]:
-            with contextlib.suppress(OSError):
-                os.remove(p)
-        for p in files[:KEEP_FINISHED]:
-            d = _load(p, None)
-            jid = os.path.basename(p)[:-5].replace("~", "@")
-            if not d or not d.get("pub") or not JOB_RE.fullmatch(jid):
-                continue
-            if jid in self.hidden:  # removed from the bench
-                self._drop_file(jid)
-                continue
-            self.jobs[jid] = {"pub": d["pub"], "manifest": d.get("manifest"), "mseq": 1 if d.get("manifest") else 0,
-                              "state": "closed", "sheet": d.get("sheet"),
-                              "end": max([d.get("end") or 0, d["pub"].get("last_at") or 0] + [e.get("at") or 0 for e in d["pub"].get("history") or []]) or None, "born": d.get("born"), "label": d.get("label")}
+        shutil.rmtree(os.path.join(CACHE, "jobs"), ignore_errors=True)  # an older app kept its own list there
         self._prune()
 
-    def _drop_file(self, jid):
-        with contextlib.suppress(OSError):
-            os.remove(self._job_file(jid))
-
     def _prune(self):
-        """Disk: versions no model on the bench shows any more go when they are old or the cache is over its size."""
+        """Disk: versions no live model shows any more go when they are old or the cache is over its size."""
         self.pruned_at = time.time()
         used, blobs = set(), []
         for j in list(self.jobs.values()):
@@ -236,20 +392,6 @@ class Bench:
                 out.add(n["g"])
         walk((manifest or {}).get("mats") or {})
         return out
-
-    def _save(self, jid):
-        j = self.jobs[jid]
-        if jid in self.hidden:
-            return
-        with contextlib.suppress(OSError):
-            _store(self._job_file(jid), {"pub": j["pub"], "manifest": j["manifest"], "sheet": j.get("sheet"),
-                                         "end": j.get("end"), "born": j.get("born"), "label": j.get("label")})
-
-    def keep(self):
-        """The jobs that changed, on disk: the app may close long before their Blender does."""
-        for jid, j in list(self.jobs.items()):
-            if j.pop("unsaved", None):
-                self._save(jid)
 
     def bump(self):
         with self.cv:
@@ -306,22 +448,16 @@ class Bench:
                 if state == "closed" and j["state"] != "closed":
                     j["end"] = time.time()
                 j["pub"], j["state"], changed = pub, state, True
-                j["unsaved"] = True
-                if state == "on" and jid in self.hidden and not self._is_hidden(jid, j):
-                    self.hide(jid, None)  # somebody works there again
-        for jid, j in list(self.jobs.items()):
-            if jid not in alive and j["state"] != "closed":  # the Blender process is gone
-                j["state"], j["end"], changed = "closed", time.time(), True
-                self.reg.pop(jid, None)
-                link = self.links.pop(jid, None)
-                if link:
-                    link.close()
-                if jid in self.hidden:
-                    self.jobs.pop(jid)
-                    self._drop_file(jid)
-                    self.hide(jid, None)
-                else:
-                    self._save(jid)
+        for jid in [k for k in self.jobs if k not in alive]:  # the Blender process is gone: from now on its model is in the history
+            self.jobs.pop(jid)
+            self.reg.pop(jid, None)
+            link = self.links.pop(jid, None)
+            if link:
+                link.close()
+            changed = True
+        if time.time() - self.scanned > 2 or changed:
+            self.scanned = time.time()
+            changed = self.lib.scan() or changed
         if changed:
             self.bump()
 
@@ -394,7 +530,6 @@ class Bench:
                 self.marks[jid] = (epoch, since)
                 j = self.jobs[jid]
                 j["manifest"], j["mseq"] = m, j["mseq"] + 1
-                self._save(jid)
                 self.bump()
                 time.sleep(0.15 if level == "full" else 1.0)
         except (OSError, ValueError, RuntimeError, KeyError):
@@ -403,23 +538,18 @@ class Bench:
             if link:
                 link.close()
 
-    def _is_hidden(self, jid, j):
-        p = j["pub"] or {}
-        return jid in self.hidden and not p.get("labels") and p.get("busy") in (None, "lease", "release", "quit") \
-            and not (p.get("agents") and (p.get("last_at") or 0) > self.hidden[jid])
+    def still(self):
+        return {j["pub"]["model"]["id"] for j in list(self.jobs.values()) if j["pub"] and j["pub"]["model"] and j["state"] == "on"}
 
-    def hide(self, jid, last_at):
-        if last_at is None:
-            self.hidden.pop(jid, None)
-        else:
-            self.hidden[jid] = last_at
-        with contextlib.suppress(OSError):
-            _store(PREFS, dict(_load(PREFS, {}), hidden=dict(list(self.hidden.items())[-100:])))
+    def busy(self):
+        """model id -> the job that works on it now."""
+        return {j["pub"]["model"]["id"]: jid for jid, j in list(self.jobs.items())
+                if j["pub"] and j["pub"]["model"] and j["state"] == "on" and (j["pub"]["labels"] or j["pub"]["busy"])}
 
     def view(self):
         out = []
         for jid, j in list(self.jobs.items()):
-            if not j["pub"] or self._is_hidden(jid, j):
+            if not j["pub"]:
                 continue
             out.append(dict(j["pub"], id=jid, state=j["state"], mseq=j["mseq"], born=j.get("born"), end=j.get("end"),
                             label=j.get("label"), sheet=(j["sheet"] or {}).get("at")))
@@ -427,7 +557,7 @@ class Bench:
         return out
 
     def loop(self, stop):
-        t0 = last = saved = time.time()
+        t0 = last = time.time()
         while True:
             now = time.time()
             if now - last > 10:  # the PC slept: the page gets its time to answer again
@@ -438,15 +568,14 @@ class Bench:
                     self._prune()
             if self.had_client and now - self.client_at > 40 or not self.had_client and now - t0 > 120:
                 self.stopping = True
-                self.keep()
+                _write_prefs()
+                self.lib.keep()
                 stop()
                 return
+            _write_prefs()
             if now < self.visible_until:
                 with contextlib.suppress(Exception):
                     self.poll()
-                if now - saved > 3:
-                    saved = now
-                    self.keep()
                 time.sleep(1.0)
             else:
                 time.sleep(0.5)
@@ -514,9 +643,21 @@ class Handler(BaseHTTPRequestHandler):
                 with open(_blob_path(parts[1]), "rb") as f:
                     data = f.read()
             except OSError:
-                return self._send(404, {"error": "gone"})
+                mid = b.lib.where.get(parts[1])
+                data = history.read_blob(STATE, mid, parts[1]) if mid else None
+                if data is None:
+                    return self._send(404, {"error": "gone"})
             return self._send(200, data, "application/octet-stream", "private, max-age=31536000, immutable")
-        if len(parts) == 2 and parts[0] in ("manifest", "sheet") and JOB_RE.fullmatch(parts[1]):
+        if len(parts) == 2 and parts[0] in ("manifest", "sheet", "saved") and MODEL_RE.fullmatch(parts[1]):
+            if parts[0] == "sheet":
+                with contextlib.suppress(OSError, TypeError):
+                    with open(b.lib.picture(parts[1]), "rb") as f:
+                        return self._send(200, f.read(), "image/png")
+            else:
+                d = b.lib.manifest(parts[1]) if parts[0] == "manifest" else b.lib.saved(parts[1])
+                if d:
+                    return self._send(200, dict(d, job=b.busy().get(parts[1])) if parts[0] == "saved" else d)
+        elif len(parts) == 2 and parts[0] in ("manifest", "sheet") and JOB_RE.fullmatch(parts[1]):
             j = b.jobs.get(parts[1])
             if j and parts[0] == "manifest" and j["manifest"]:
                 return self._send(200, dict(j["manifest"], mseq=j["mseq"]))
@@ -558,8 +699,7 @@ class Handler(BaseHTTPRequestHandler):
             b.bye_at = 0.0
             b.client_at, b.had_client = now, True
             if first:
-                with contextlib.suppress(OSError):
-                    _store(PREFS, dict(_load(PREFS, {}), closed_at=0))
+                _prefs(closed_at=0)
             if req.get("visible"):
                 b.visible_until = now + 30
                 watch = req.get("watch") if isinstance(req.get("watch"), dict) else {}
@@ -572,18 +712,43 @@ class Handler(BaseHTTPRequestHandler):
                 rev = b.rev
             if not b.bye_at:  # not the last request of a page that was closed meanwhile
                 b.client_at = time.time()
-            return self._send(200, {"rev": rev, "now": time.time(), "version": VERSION, "boot": self.boot, "jobs": b.view() if rev != since else None})
-        if self.path == "/api/forget":  # remove a finished card from the bench (the .blend and autosaves stay)
-            jid = str(req.get("job"))
-            j = b.jobs.get(jid) if JOB_RE.fullmatch(jid) else None
-            if not j or j["state"] != "closed" and (j["pub"]["labels"] or j["pub"]["busy"]):
-                return self._send(409, {"error": "still working"})
-            if j["state"] == "closed":
-                b.jobs.pop(jid)
-                b._drop_file(jid)
-            else:  # delivered, but its Blender is still open: comes back if somebody works there again
-                b.hide(jid, j["pub"]["last_at"])
-                b._drop_file(jid)
+            out = {"rev": rev, "now": time.time(), "version": VERSION, "boot": self.boot, "jobs": None}
+            if rev != since:
+                out.update(jobs=b.view(), recent=b.lib.recent(b.busy(), b.still()), total=len(b.lib.items))
+            return self._send(200, out)
+        if self.path == "/api/history":
+            try:
+                q, at, limit = str(req.get("q") or "")[:80], req.get("before"), int(req.get("limit") or 48)
+                if at is not None:
+                    at = float(at[0]), str(at[1])
+                    if not MODEL_RE.fullmatch(at[1]) or at[0] != at[0]:
+                        raise ValueError
+                if not 1 <= limit <= 60:
+                    raise ValueError
+            except (ValueError, TypeError, IndexError, KeyError, OverflowError):
+                return self._send(400, {"error": "bad request"})
+            return self._send(200, b.lib.page(q, at, limit, b.busy()))
+        if self.path == "/api/seen" and req.get("all") is True:
+            b.lib.look(list(b.lib.items))
+            b.bump()
+            return self._send(200, {})
+        if self.path in ("/api/seen", "/api/forget", "/api/delete"):
+            mid = str(req.get("id"))
+            if not MODEL_RE.fullmatch(mid) or mid not in b.lib.items:
+                return self._send(404, {"error": "not found"})
+            if self.path == "/api/seen":
+                b.lib.look([mid])
+            elif self.path == "/api/forget":  # off "Recent"; it stays in the history
+                b.lib.dismiss(mid)
+            else:
+                if any(j["pub"] and (j["pub"]["model"] or {}).get("id") == mid and j["state"] == "on" for j in list(b.jobs.values())):
+                    return self._send(409, {"error": "its Blender is open"})
+                with contextlib.suppress(OSError):
+                    history.delete(STATE, mid)
+                    with b.lib.lock:
+                        b.lib.items.pop(mid, None)
+                        b.lib.stamps.pop(mid, None)
+                        b.lib.unkept = True
             b.bump()
             return self._send(200, {})
         if self.path == "/api/bye":
@@ -591,8 +756,7 @@ class Handler(BaseHTTPRequestHandler):
             b.client_at = time.time() - 25  # a reload comes back within seconds
             b.visible_until = 0
             b.set_want({})
-            with contextlib.suppress(OSError):
-                _store(PREFS, dict(_load(PREFS, {}), closed_at=time.time()))
+            _prefs(closed_at=time.time())
             return self._send(200, {})
         return self._send(404, {"error": "not found"})
 
@@ -600,6 +764,7 @@ class Handler(BaseHTTPRequestHandler):
 class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = False
+    request_queue_size = 64  # the page asks for many pieces at once: a full queue would make the browser wait and try again
 
     def handle_error(self, *a):  # a page that navigates away mid-answer is not an error
         pass

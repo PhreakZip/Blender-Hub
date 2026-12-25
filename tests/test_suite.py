@@ -1291,7 +1291,7 @@ def part_mcp():
     copy, got = os.path.join(os.environ["BLENDER_HUB_STATE"], "copy"), []
     shutil.rmtree(copy, ignore_errors=True)
     os.makedirs(os.path.join(copy, "app"))
-    for f in ("hub.py", "blender_paths.py", os.path.join("app", "server.py")):
+    for f in ("hub.py", "history.py", "blender_paths.py", os.path.join("app", "server.py")):
         shutil.copyfile(os.path.join(ROOT, f), os.path.join(copy, f))
     exe, cfg = os.path.join(copy, "app", "BlenderHub.exe"), os.path.join(copy, "app", "launcher.json")
     for has, env in (("", None), ("exe", None), ("json", None), ("state", None), ("exe", "1"), ("", "0")):

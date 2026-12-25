@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.15.0 — 2026-12-24
+## 0.15.0 — 2026-12-25
 Modeling without Blender's window, followed in one light app.
 - **Blender Hub app** (`app/`): a bench with a live 3D preview per job and a model view with texture, no texture, wireframe, rendered and emissive modes, parts list, activity and a Roblox-style camera (right button + WASD). Updates arrive right after each command and cost no tokens. `BlenderHub.exe` is compiled on your machine by the installer; no binary in the repository, no new dependency.
 - **With the app installed, background is the new default** of `hub_acquire` / `hub_start_worker`. A job takes ~230 MB of RAM and no video memory instead of ~2.4 GB + ~1.2 GB VRAM. The app is optional: without it (`install.ps1 -NoApp`, or removed with `-App -Uninstall`) each session opens a Blender window, as before. With it, windows on request: `gui=true` (the job stays in the app too), `install.ps1 -Windows` or `BLENDER_HUB_GUI_DEFAULT=1`; `0` = never a window unless asked. Entries with `BLENDER_HUB_GUI_DEFAULT=1` keep their windows; workers restarted from a 0.14 autosave do not.
@@ -16,6 +16,7 @@ Modeling without Blender's window, followed in one light app.
 - Autosaves ~5 s after a change in the background too (20 kept), and they now include **images painted or generated in memory**, which a `.blend` alone does not store (each version is stored once). An autosave that fails is reported to the agent.
 - **One Blender per model, across reviews:** `hub_acquire` with the same label (review numbers do not count) or the same file goes on in the Blender that already has the work, instead of opening another one next to it. It also tells about open Blenders with work that nobody uses.
 - **Closed when approved:** `hub_release(done=true)` saves and closes the Blender, with or without a window, also after the lease ran out. A forgotten window now saves and closes after 1 h without a lease, a change or the user in it (`BLENDER_HUB_WINDOW_IDLE`, `0` = never). A Blender whose work cannot be saved stays open.
+- **History:** the app has a page with every model the agents ever made (last shape in 3D, photo, date, agents, activity, creation time, reviews; search), a *Recent* section for what was finished while nobody looked, and a running clock with the number of reviews on the live ones. Time and reviews go on adding up when an old model is taken up again. The hub records it by itself, also without the app. Files saved by the hub carry a small `hub_model` property for it.
 - **The limit of Blenders follows the computer** instead of a fixed 10: RAM, processor and video memory, with room left for other programs. When the RAM is short at that moment, an idle worker is saved and recycled, or the agent is told. `BLENDER_HUB_MAX_WORKERS`, `BLENDER_HUB_MAX_WINDOWS` and `BLENDER_HUB_MIN_FREE_MB` still decide when set.
 - Background workers exit after 2 h idle (was 30 min).
 - Status replies, tool definitions and a typical session stay close to the 0.14 token budget (~11,850 vs ~11,770).

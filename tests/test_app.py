@@ -7,6 +7,7 @@ motion test of rigs (hub_measure moves=[...]).
 Own state folder and ports (temp folder, 9101-12773): never touches a real session. No browser needed.
 """
 import contextlib
+import glob
 import http.client
 import json
 import math
@@ -22,9 +23,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "record", "history"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -52,7 +53,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "history": part_history}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -847,8 +848,12 @@ def part_server(hub, H):
         blobz = b"".join(dumps)
         check("no secret, lease token, agent_key or folder in what the page receives",
               not any(x and x.encode() in blobz for x in (secret, t, key, STATE, STATE.replace("\\", "\\\\"), "Users")), [x for x in (secret, t, key) if x.encode() in blobz])
-        check("a running job cannot be removed from the bench", http_(port, "POST", "/api/forget", tok, {"job": jid})[0] == 409)
-        # delivered, Blender still open: it can leave the bench, and comes back when somebody works there again
+        # delivered, Blender still open: the card goes from "in progress" to "recent", can leave that too, and comes back when somebody works there again
+        def look():
+            return json.loads(http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1])
+        mid = look()["jobs"][0]["model"]["id"]
+        check("a model whose Blender is open cannot be deleted; what is worked on is not under recent", http_(port, "POST", "/api/delete", tok, {"id": mid})[0] == 409
+              and not look()["recent"] and look()["total"] == 1, look()["recent"])
         H.call("s1", "release", token=t)
 
         def bench(want):
@@ -858,12 +863,22 @@ def part_server(hub, H):
                     return True
                 time.sleep(0.5)
             return False
-        ok = bench(lambda js: js and not js[0]["labels"]) and http_(port, "POST", "/api/forget", tok, {"job": jid})[0] == 200
-        gone = ok and bench(lambda js: not js)
+
+        def until(want, tries=24):
+            for _ in range(tries):
+                d = look()
+                if want(d):
+                    return d
+                time.sleep(0.5)
+            return None
+        d = until(lambda d: d["recent"])
+        ok = d and d["recent"][0]["id"] == mid and d["recent"][0]["new"] and d["recent"][0]["end"] == "released" and d["recent"][0]["s"] > 0
+        ok = ok and http_(port, "POST", "/api/forget", tok, {"id": mid})[0] == 200 and until(lambda d: not d["recent"])
         time.sleep(2.5)
-        gone = gone and bench(lambda js: not js)
+        gone = ok and not look()["recent"] and look()["total"] == 1
         t = lease(H, "s1")
-        check("a delivered job can be removed while its Blender is open, and returns with the next lease", gone and bench(lambda js: js and js[0]["labels"]), (ok, gone))
+        H.call("s1", "exec", token=t, agent="A", code="result = 1")
+        check("a delivered model is under recent, can be taken off it, and is live again with the next lease", gone and until(lambda d: d["jobs"] and d["jobs"][0]["labels"] and not d["recent"]), (ok, gone, d and d["recent"], look()["recent"]))
         # a window that is about to open keeps the server alive
         http_(port, "POST", "/api/bye", tok, {})
         a = json.loads(http_(port, "GET", "/api/ping", tok)[1])["client"]
@@ -874,20 +889,26 @@ def part_server(hub, H):
         http_(port, "POST", "/api/state", tok, {"since": 0, "visible": False})
         # the Blender process goes away: the last model stays
         H.stop_worker("s1", token=t)
-        t0, state = time.time(), None
-        while time.time() - t0 < 12 and state != "closed":
-            d = json.loads(http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1])
-            state = next((j["state"] for j in d["jobs"] if j["id"] == jid), None)
-            time.sleep(0.5)
-        check("Blender closed: the job stays on the bench with its last model", state == "closed" and http_(port, "GET", f"/api/manifest/{jid}", tok)[0] == 200, state)
+        d = until(lambda d: not d["jobs"] and d["recent"] and d["recent"][0]["mseq"])
+        check("Blender closed: the model is under recent with its last shape", d and d["recent"][0]["id"] == mid and http_(port, "GET", f"/api/manifest/{mid}", tok)[0] == 200, d or look())
         p.kill()
         p.wait()
         p = subprocess.Popen([sys.executable, os.path.join(ROOT, "app", "server.py"), "--serve", "--state", STATE], stdout=subprocess.PIPE, text=True)
         url2 = p.stdout.readline().strip()
         check("the next app server keeps the address: a window left open reconnects", url2 == url)
-        a, b = http_(port, "GET", f"/api/manifest/{jid}", tok), http_(port, "GET", "/api/blob/" + ids[0], tok)
-        check("finished jobs survive an app restart", a[0] == 200 and b[0] == 200, (a[0], b[0]))
-        check("and can be removed", http_(port, "POST", "/api/forget", tok, {"job": jid})[0] == 200 and http_(port, "GET", f"/api/manifest/{jid}", tok)[0] == 404)
+        d = until(lambda d: d["recent"])
+        a = http_(port, "GET", f"/api/manifest/{mid}", tok)
+        b = [http_(port, "GET", "/api/blob/" + n["g"], tok)[0] for n in json.loads(a[1])["nodes"] if n.get("g")] if a[0] == 200 else []
+        check("finished models survive an app restart", d and a[0] == 200 and b and set(b) == {200}, (a[0], b))
+        http_(port, "POST", "/api/seen", tok, {"id": mid})
+        x = json.loads(http_(port, "GET", f"/api/saved/{mid}", tok)[1])
+        q = json.loads(http_(port, "POST", "/api/history", tok, {"q": "", "before": None, "limit": 48})[1])
+        check("its page and the history know it, seen by now", x["saved"] and x["history"] and x["agents"] and [i["id"] for i in q["items"]] == [mid] and not until(lambda d: d["recent"])["recent"][0]["new"], (x, q))
+        dumps[:] = [json.dumps(x).encode(), json.dumps(q).encode(), json.dumps(d).encode()]
+        check("no folder in what the history sends", not any(b"Secret" in r or b"Users" in r or b"Temp" in r for r in dumps), [r[:200] for r in dumps])
+        bad = [http_(port, "POST", "/api/" + p_, tok, {"id": i})[0] for p_ in ("seen", "forget", "delete") for i in ("m_" + "0" * 20, "../" + mid, None, 5)] + [http_(port, "GET", "/api/saved/" + i, tok)[0] for i in ("m_" + "0" * 20, "..%2f" + mid)]
+        check("an id that is no model is refused", set(bad) == {404}, bad)
+        check("and can be deleted", http_(port, "POST", "/api/delete", tok, {"id": mid})[0] == 200 and http_(port, "GET", f"/api/manifest/{mid}", tok)[0] == 404 and not look()["recent"] and look()["total"] == 0)
         # a job known only by its label; notes with and without folders; removed for good
         H.start_worker("s2")
         t = H.call("s2", "lease", label="Castle walls v2", mode="exclusive")["result"]["token"]
@@ -916,20 +937,22 @@ def part_server(hub, H):
         H.call("s2", "release", token=t)
         ok = one(lambda js: js and not js[0]["labels"])
         check("a delivered job keeps the name it was given", ok and seen["j"]["label"] == "Castle walls v2", seen["j"])
-        ok = http_(port, "POST", "/api/forget", tok, {"job": seen["j"]["id"]})[0] == 200
+        d = until(lambda d: d["recent"])
+        ok = d and http_(port, "POST", "/api/forget", tok, {"id": d["recent"][0]["id"]})[0] == 200
+        time.sleep(1.2)
         H.stop_worker("s2")
         back = []
         for _ in range(16):
-            back += json.loads(http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1])["jobs"]
+            back += look()["recent"]
             time.sleep(0.5)
         p.kill()
         p.wait()
         p = subprocess.Popen([sys.executable, os.path.join(ROOT, "app", "server.py"), "--serve", "--state", STATE], stdout=subprocess.PIPE, text=True)
         p.stdout.readline()
         for _ in range(4):
-            back += json.loads(http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}})[1])["jobs"]
+            back += look()["recent"]
             time.sleep(0.5)
-        check("a removed card stays away when its Blender closes and the app restarts", ok and not back, back[:1])
+        check("a card taken off recent stays away when its Blender closes and the app restarts, but not from the history", ok and not back and look()["total"] == 1, back[:1])
         # the app closes first, then that Blender: the card still has the last photo and the last step
         H.start_worker("s3")
         t = H.call("s3", "lease", label="Chest", mode="exclusive")["result"]["token"]
@@ -946,8 +969,10 @@ def part_server(hub, H):
         H.stop_worker("s3")
         p = subprocess.Popen([sys.executable, os.path.join(ROOT, "app", "server.py"), "--serve", "--state", STATE], stdout=subprocess.PIPE, text=True)
         p.stdout.readline()
-        back = one(lambda js: js and js[0]["id"] == was["id"] and js[0]["state"] != "on")
-        check("closed before its Blender, the app still knows the last photo and step", ok and back and seen["j"]["sheet"] and [e.get("note") for e in seen["j"]["history"]] == [e.get("note") for e in was["history"]], (ok, back, seen["j"], was))
+        back = until(lambda d: any(c["title"] == "Chest" for c in d["recent"]))
+        x = json.loads(http_(port, "GET", "/api/saved/" + next(c["id"] for c in back["recent"] if c["title"] == "Chest"), tok)[1]) if back else {}
+        check("closed before its Blender, the app still knows the last photo, step and shape", ok and x and x["sheet"] and x["mseq"] and [e.get("note") for e in x["history"]] == [e.get("note") for e in was["history"]]
+              and http_(port, "GET", "/api/sheet/" + x["id"], tok)[1][:4] == b"\x89PNG", (ok, x, was))
     finally:
         with contextlib.suppress(Exception):
             p.kill()
@@ -1484,6 +1509,7 @@ JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), 
     ("a flat bit that turns as it goes in", TWISTED + 'r = rig([("G", None, (0, 0, 0)), ("D", "G", (0, 0, 1))]); skin(r, box("house", (1.4, 1.4, 1), (0, 0, .5), "G"), twist("d", [(-.12, -.03), (.12, -.03), (.12, .03), (-.12, .03)], .7, 1.9, 2, "D"), cyl("motor", .2, .3, (0, 0, 2.05), "D"))', {}, ["D mz-0.3..0, D spin", "D z90 mz-0.3", "D z0..180 mz0..-0.3"], None, None),
     ("a gun raised 6 degrees recoils along itself", 'r = rig([("T", None, (0, 0, 0)), ("Gun", "T", (.6, 0, 1))]); g = box("gun", (1.6, .12, .12), (0, 0, 0), "Gun"); g.data.transform(Matrix.Translation((1.2, 0, 1.063)) @ Matrix.Rotation(-math.radians(6), 4, "Y") @ g.matrix_world); g.matrix_world = Matrix.Identity(4); skin(r, box("turret", (1.2, 1, .8), (0, 0, 1), "T"), g)', {}, ["Gun mx-0.3978..0 mz-0.0418..0", "Gun mx-0.3978 mz-0.0418"], None, None),
     ("a strut at 8 degrees slides through its plate", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, 1))]); g = box("strut", (.16, .16, 2), (0, 0, 0), "A"); g.data.transform(Matrix.Translation((0, 0, 1)) @ Matrix.Rotation(math.radians(8), 4, "Y") @ g.matrix_world); g.matrix_world = Matrix.Identity(4); skin(r, box("plate", (1.4, 1.4, .3), (0, 0, 1), "B"), g)', {}, ["A mx-0.0696..0 mz-0.4951..0", "A mx0.0557 mz0.3961"], None, None),
+    ("a plate with a gap, leaning and pushed in whole", 'r = rig([("B", None, (0, 0, 0)), ("S", "B", (0, 0, 1))]); skin(r, box("block", (1.4, 1.4, 1), (0, 0, .5), "B"), box("plate", (.5, .5, .05), (0, 0, 1.035), "S"))', {}, ["S y15 mz-0.2"], ["B>S"], None),
     ("a bar level with the lower side of its plate", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, 1.15))]); skin(r, box("plate", (1.4, 1.4, .45), (0, 0, .755), "B"), box("bar", (.42, .21, 1.24), (0, 0, 1.15), "A"))', {}, ["A mz-0.22..0", "A mz-0.62"], None, None),
     ("a bar level with the upper side, halfway out", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, .84))]); skin(r, box("plate", (1.4, 1.4, .24), (0, 0, .72), "B"), box("bar", (.18, .09, .51), (0, 0, .585), "A"))', {}, ["A mz0..0.34", "A mz0.255"], None, None),
     *[(f"a key cap {d} into two layers", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, 1))]); skin(r, box("body", (1.4, 1.4, .3), (0, 0, .85), "B"), box("face", (1, 1, .12), (0, 0, 1.06), "B"), box("cap", (.3, .3, .1), (0, 0, 1.18), "A"))', {}, [f"A mz-{d}"], ["B>A"], None) for d in (.14, .2)],
@@ -2409,6 +2435,321 @@ def part_reviews(hub, H):
         time.sleep(.5)
     d = os.path.join(STATE, "autosave", v["worker"])
     check("a forgotten window saves and closes", not hub._is_our_worker(w) and any(f.endswith(".blend") for f in os.listdir(d)))
+
+
+# ================================================================ the history: time, reviews and identity with a simulated clock
+def part_record(hub, H):
+    import history as hi
+    S0 = 1_800_000_000.0
+
+    def track(at=0, label="Castle", agent="Ana", pid=1):
+        k = hi.Track(STATE, "w0", pid, S0 + at)
+        k.lease(S0 + at, label)
+        k.begin(S0 + at + 10)
+        k.end(S0 + at + 20, agent, True)
+        k.begin_model(S0 + at + 20)
+        k.agents = {agent: {}}
+        return k
+
+    def do(k, at, agent="Ana", changed=True, photo=False, took=10):
+        k.begin(S0 + at)
+        k.end(S0 + at + took, agent, changed, photo)
+    k = track()
+    check("the clock starts with the lease", k.seconds() == 20, k.seconds())
+    do(k, 260)
+    check("four minutes of thinking count", k.seconds() == 270, k.seconds())
+    do(k, 270 + 3600)
+    check("of an hour of nothing, five minutes do", k.seconds() == 270 + 300 + 10, k.seconds())
+    w = k.work()
+    check("a live clock goes on for five minutes at most", (w["s"], w["at"] - S0, w["until"] - S0) == (580, 3880, 4180), w)
+    k.begin(S0 + 3900)
+    check("and through a long command, until its time limit", k.work(S0 + 5000)["until"] == S0 + 5000 and k.work(S0 + 5000)["s"] == 600, k.work(S0 + 5000))
+    k.end(S0 + 4500, "Ana", False)
+    k.stop(S0 + 4520, "released")
+    check("it stops when the work is released", k.seconds() == 1220 and k.work()["until"] == k.work()["at"], (k.seconds(), k.work()))
+    k.lease(S0 + 9000, "Castle")
+    do(k, 9030)
+    check("and goes on from there with the next lease", k.seconds() == 1260, k.seconds())
+    k.save(S0 + 9040, True)
+
+    b = hi.Track(STATE, "w1", 2, S0 + 9000)
+    b.adopt(k.id)
+    b.lease(S0 + 9010, "Castle r2")
+    do(b, 9020, "Bia", took=40)
+    b.save(S0 + 9060, True)
+    x = hi.merged(hi.sessions(STATE, k.id))
+    check("two at the same time count once", x["s"] == 1280 and b.seconds() == 1280, (x["s"], b.seconds()))
+    check("both are in one entry", [a["name"] for a in x["agents"]] == ["Ana"] and x["title"] == "Castle" and x["labels"] == ["Castle r2", "Castle"], x)
+    shutil.rmtree(hi.folder(STATE, k.id))
+    c = hi.Track(STATE, "w2", 3, S0 + 99000)
+    c.adopt(k.id, s=1280, n=2, born=S0)
+    c.lease(S0 + 99000, "Castle")
+    do(c, 99010)
+    check("without its old records the time in the .blend is what counts", c.seconds() == 1300 and c.n == 2, (c.seconds(), c.n))
+
+    def story(*steps):
+        """n after each step. (agent, changed, photo, gap, label or None = the same lease goes on)"""
+        k, at, out = track(label="Tower"), 30, []
+        for agent, changed, photo, gap, label in steps:
+            if label is not None:
+                k.stop(S0 + at, "released")
+            at += gap
+            if label is not None:
+                k.lease(S0 + at, label)
+            do(k, at + 1, agent, changed, photo)
+            at += 11
+            out.append(k.n)
+        return out
+    check("reviews: reviewer, then the fixes, then the next reviewer", story(("Rev", False, True, 60, "review"), ("Ana", True, False, 60, "Tower"), ("Rev2", False, True, 60, "review")) == [1, 1, 2],
+          story(("Rev", False, True, 60, "review"), ("Ana", True, False, 60, "Tower"), ("Rev2", False, True, 60, "review")))
+    check("reviews: numbered labels do not count twice", story(("Ana", True, False, 60, "Tower r1"), ("Ana", True, False, 900, "Tower r2"), ("Ana", True, False, 900, "Tower r3")) == [1, 2, 3])
+    check("reviews: a reviewer in the same Blender counts, another builder does not", story(("Rev", False, True, 5, None), ("Rev", False, True, 5, None), ("Bob", True, False, 5, None), ("Bob", False, True, 5, None)) == [1, 1, 1, 1])
+    check("reviews: the same agent back within minutes does not count, much later it does", story(("Ana", True, False, 60, "Tower"), ("Ana", True, False, 4000, "Tower")) == [0, 1])
+
+    # is it the same model?
+    names = {("castle", "castle final"): True, ("castle v1", "castle v2"): False, ("zombie a", "zombie b"): False, ("castle", "castle v2"): False, ("castle", "castle 2"): False,
+             ("Castle r2", "castle"): True, ("castle_final", "Castle final"): True, ("tower", "castle"): False}
+    check("names that are the same work", all(hi.related(*p) is v and hi.related(*p[::-1]) is v for p, v in names.items()), {p: hi.related(*p) for p in names})
+    check("labels that say nothing", [hi.is_generic(x) for x in ("test", "Prop r2", "r3", "review", "a1", "orc", "test castle")] == [True, True, True, True, True, False, False])
+    shutil.rmtree(os.path.join(STATE, "history"))
+    a = track(label="Wooden crate", agent="Builder", pid=10)
+    a.names = ["plank_a", "plank_b", "lid", "Cube.001"]
+    a.stop(S0 + 40, "closed")
+    a.save(S0 + 40, True)
+
+    def again(label, agent, names, at):
+        k = track(at, label, agent, 11)
+        k.names = names
+        return k.same_as(S0 + at) == a.id
+    got = [again("wooden crate r2", "Other", ["plank_a", "plank_b", "nail"], 9e6), again("wooden crate", "Builder", ["x", "y"], 100), again("wooden crate", "Builder", ["Cube", "Cube.001"], 100),
+           again("wooden crate", "Builder", ["Cube"], 9e5), again("iron crate", "Builder", ["plank_a", "plank_b"], 100)]
+    check("built again by its script: same label and parts, or the same agent within a day; else another model", got == [True, False, True, False, False], got)
+    t1 = track(label="test", pid=12)
+    t1.names = ["p", "q", "r"]
+    t1.save(S0 + 50, True)
+    t2 = track(200, "test", pid=13)
+    t2.names = ["p", "q", "r"]
+    check("a label that says nothing joins nothing", t2.same_as(S0 + 200) is None)
+    k = hi.Track(STATE, "w3", 14, S0 + 5000)
+    k.adopt(a.id)
+    check("a copy is another model only when label and file agree on a new name", [k.another(*x) for x in (("Iron chest", "C:/x/iron_chest.blend"), ("Iron chest", "C:/x/wooden crate 7.blend"),
+          ("fixes", "C:/x/iron_chest.blend"), ("Wooden crate final", "C:/x/wooden_crate_final.blend"), ("wooden crate v2", "C:/x/wooden_crate_v2.blend"))] == [True, False, False, False, True])
+
+    # files
+    m = {"nodes": [{"g": "g_" + "1" * 32}], "mats": {}}
+    ok = hi.write_model(STATE, a.id, m, {"g_" + "1" * 32}, {"g_" + "1" * 32: b"one"}) and hi.write_model(STATE, a.id, m, {"g_" + "1" * 32, "g_" + "2" * 32}, {"g_" + "2" * 32: b"two"})
+    check("the 3D copy keeps what did not change", ok and hi.read_blob(STATE, a.id, "g_" + "1" * 32) == b"one" and hi.read_blob(STATE, a.id, "g_" + "2" * 32) == b"two" and hi.read_manifest(STATE, a.id) == m)
+    keep, hi.MAX_ZIP = hi.MAX_ZIP, 100_000
+    big = hi.write_model(STATE, a.id, m, {"g_" + "3" * 32}, {"g_" + "3" * 32: os.urandom(300_000)})
+    part = hi.write_model(STATE, a.id, m, {"g_" + "4" * 32}, {})
+    hi.MAX_ZIP = keep
+    check("one that is too large, or lacks a piece, leaves the last one", not big and not part and hi.read_blob(STATE, a.id, "g_" + "2" * 32) == b"two" and not glob.glob(os.path.join(hi.folder(STATE, a.id), "*.tmp")))
+    shutil.copy(os.path.join(hi.folder(STATE, a.id), "model.zip"), hi.folder(STATE, t1.id))
+    os.utime(os.path.join(hi.folder(STATE, a.id), "model.zip"), (S0 - 1e8,) * 2)
+    hi.prune(STATE, int(1.5 * os.path.getsize(os.path.join(hi.folder(STATE, t1.id), "model.zip"))))
+    check("over the limit the oldest 3D copy goes, its record stays", not os.path.exists(os.path.join(hi.folder(STATE, a.id), "model.zip")) and os.path.exists(os.path.join(hi.folder(STATE, t1.id), "model.zip"))
+          and hi.merged(hi.sessions(STATE, a.id))["title"] == "Wooden crate")
+
+    stop, broken = [False], []
+
+    def write(i):
+        k = hi.Track(STATE, "w", 100 + i, S0)
+        k.adopt(a.id)
+        for q in range(60):
+            k.begin(S0 + q * 20)
+            k.end(S0 + q * 20 + 5, f"A{i}", True)
+            k.save(S0 + q * 20, True)
+
+    def read():
+        while not stop[0]:
+            for f in glob.glob(os.path.join(hi.folder(STATE, a.id), "*.json")):
+                try:
+                    json.loads(open(f, encoding="utf-8").read())
+                except ValueError as e:
+                    broken.append(str(e))
+                except OSError:
+                    pass
+    r = threading.Thread(target=read)
+    r.start()
+    ts = [threading.Thread(target=write, args=(i,)) for i in range(6)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    stop[0] = True
+    r.join()
+    check("six writers and a reader: never a broken file", not broken and len(hi.sessions(STATE, a.id)) == 7, (broken[:2], len(hi.sessions(STATE, a.id))))
+    hi.delete(STATE, a.id)
+    check("deleted: only a mark stays", os.listdir(hi.folder(STATE, a.id)) == ["removed"])
+
+    # the app's list: read once, then kept
+    sys.path.insert(0, os.path.join(ROOT, "app"))
+    import server
+    for i in range(60):
+        track(i * 100, f"Lamp post {chr(97 + i % 26)}{chr(97 + i // 26)}", pid=500 + i).save(S0, True)
+    a_ = server.Library()
+    a_.imported = True
+    for _ in range(40):
+        a_.scan()
+    a_.keep()
+    t0 = time.perf_counter()
+    b_ = server.Library()
+    b_.imported = True
+    took = time.perf_counter() - t0
+    names = lambda lib: sorted(x["title"] or "" for x in lib.items.values())
+    check("the app starts from its list", len(a_.items) >= 60 and names(b_) == names(a_) and took < .5, (len(a_.items), len(b_.items), took))
+    x = next(m for m, v in b_.items.items() if v["title"] == "Lamp post ba")
+    k = hi.Track(STATE, "w", 900, S0 + 9e5)
+    k.adopt(x)
+    k.agents = {"Zoe": {}}
+    k.begin(S0 + 9e5)
+    k.end(S0 + 9e5 + 50, "Zoe", True)
+    k.save(S0 + 9e5, True)
+    b_.scan()
+    check("and reads what changed since", [q["name"] for q in b_.items[x]["agents"]][0] == "Zoe" and b_.saved(x)["s"] > a_.items[x]["s"], b_.items[x])
+    p1, p2 = b_.page("LAMP", None, 25, {}), None
+    seen, last = [], None
+    while True:
+        p2 = b_.page("LAMP", last, 25, {})
+        seen += [i["id"] for i in p2["items"]]
+        last = (p2["items"][-1]["last"], p2["items"][-1]["id"])
+        if not p2["more"]:
+            break
+    check("pages: every model once, newest first", p1["total"] == 60 == len(seen) == len(set(seen)) and seen[0] == x, (p1["total"], len(seen)))
+    for bad in ("{", "[]", '{"v": 1, "models": {"m_x": 5}}', '{"v": 1, "models": 3}'):
+        open(server.INDEX, "w").write(bad)
+        c_ = server.Library()
+        c_.imported = True
+        c_.scan()
+        if len(c_.items) < 60:
+            break
+    check("a damaged list is made again", len(c_.items) >= 60, (bad, len(c_.items)))
+
+    # autosaves of 0.14
+    d = os.path.join(STATE, "autosave", "w5-20261201-101010")
+    os.makedirs(d)
+    os.makedirs(os.path.join(STATE, "renders", "w5"))
+    for i, f in enumerate(("20261201-090000-001.blend", "20261201-093000-001.blend")):
+        open(os.path.join(d, f), "w").close()
+        os.utime(os.path.join(d, f), (S0 + i * 1800,) * 2)
+    json.dump({"keys": {"Dora": "h"}}, open(os.path.join(d, "keys.json"), "w"))
+    for f, at in (("Dora_1_sheet.png", 600), ("Dora_2_sheet.png", 1700), ("Dora_3_sheet.png", 90000)):
+        open(os.path.join(STATE, "renders", "w5", f), "w").close()
+        os.utime(os.path.join(STATE, "renders", "w5", f), (S0 + at,) * 2)
+    n = hi.import_old(STATE), hi.import_old(STATE)
+    mid = hi.old_id(d)
+    x = hi.merged([], hi.load(os.path.join(hi.folder(STATE, mid), "old.json")))
+    check("models of older versions: date, agent and photo; the time is not made up; once", n == (1, 0) and x["last"] == S0 + 1800 and x["s"] is None and x["n"] is None and x["title"] == "Dora"
+          and x["picture"]["file"] == "w5/Dora_2_sheet.png", (n, x))
+
+
+# ================================================================ the history: real Blenders, the app closed all the time
+def part_history(hub, H):
+    import history as hi
+    import zipfile
+
+    def call(n, **a):
+        return hub._tool_call(H, n, a)[0]
+
+    def book():
+        d = os.path.join(STATE, "history")
+        return {m: hi.merged(hi.sessions(STATE, m)) for m in (os.listdir(d) if os.path.isdir(d) else []) if m.startswith("m_")}
+
+    def work(label, agent, code, blend=None, done=True, **k):
+        a = call("hub_acquire", label=label, gui=False, **({"blend": blend} if blend else {}))
+        r = call("hub_exec", worker=a["worker"], token=a["token"], agent=agent, code=code, note="step", **k)
+        assert "error" not in r["result"], r
+        if done:
+            assert call("hub_release", worker=a["worker"], token=a["token"], done=True)["closed"]
+        return a
+
+    def model(w):
+        e = H.workers()[w]
+        c = hub.Conn(e["port"])
+        r = c.call({"cmd": "status", "app": True, "secret": e["secret"]})["result"].get("model")
+        c.close()
+        return r
+    CUBE = "bpy.ops.mesh.primitive_cube_add(); bpy.context.object.name = '%s'\n"
+    a = work("Castle", "Ana", "result = len(bpy.data.objects)", done=False)
+    check("a Blender where nothing was made leaves nothing", not book() and model(a["worker"]) is None, book())
+    call("hub_exec", worker=a["worker"], token=a["token"], agent="Ana", note="tower", code=CUBE % "tower" + CUBE % "roof" + """
+im = bpy.data.images.new("paint", 64, 64); im.generated_type = "UV_GRID"
+m = bpy.data.materials.new("m"); m.use_nodes = True; n = m.node_tree.nodes.new("ShaderNodeTexImage"); n.image = im
+hs = m.node_tree.nodes.new("ShaderNodeHueSaturation"); m.node_tree.links.new(n.outputs[0], hs.inputs["Color"]); hs.inputs["Hue"].default_value = .8
+m.node_tree.links.new(hs.outputs[0], m.node_tree.nodes["Principled BSDF"].inputs["Base Color"]); bpy.data.objects["tower"].data.materials.append(m)""")
+    call("hub_turntable", worker=a["worker"], token=a["token"], agent="Ana", collection="Agent_Ana", views=2, size=64)
+    path = os.path.join(STATE, "castle.blend")
+    call("hub_save", worker=a["worker"], token=a["token"], path=path)
+    now = model(a["worker"])
+    mid = now["id"]
+    time.sleep(1.5)  # the record is written between commands
+    subprocess.run(["taskkill", "/PID", str(H.workers()[a["worker"]]["pid"]), "/F"], capture_output=True)
+    H.restart_worker(a["worker"])
+    after = model(a["worker"])
+    check("Blender crashed: the same model, its clock did not go back", after and after["id"] == mid and after["work"]["s"] >= now["work"]["s"] - 5 and after["n"] == 0, (now, after))
+    t = lease(H, a["worker"])
+    run(H, a["worker"], t, "result = 1", agent="Ana")
+    t0 = time.time()
+    H.stop_worker(a["worker"], t)
+    took = time.time() - t0
+    x = book()[mid]
+    z = zipfile.ZipFile(os.path.join(hi.folder(STATE, mid), "model.zip"))
+    m = json.loads(z.read("manifest.json"))
+    check("finished with the app closed: title, date, agent, photo and 3D copy are there", list(book()) == [mid] and x["title"] == "Castle" and x["agents"][0]["name"] == "Ana" and x["picture"]
+          and os.path.exists(os.path.join(STATE, "renders", x["picture"]["file"])) and sorted(n["name"] for n in m["nodes"]) == ["roof", "tower"] and x["end"] == "closed", x)
+    ids = {n["g"] for n in m["nodes"]} | {q["base"]["a"]["tex"] for q in m["mats"].values() if q["base"]["a"].get("tex")}
+    check("the copy is whole, with the picture painted from the nodes, and closing stays quick", ids <= set(z.namelist()) and any(i.startswith("t_") for i in ids) and took < 12, (ids, z.namelist(), took))
+    z.close()
+
+    s0 = book()[mid]["s"]
+    copy = os.path.join(STATE, "some other name.blend")
+    shutil.copy(path, copy)
+    work("fixes", "Bia", "bpy.data.objects['tower'].location.x = 1", blend=copy)
+    x = book()[mid]
+    check("an old model, renamed file, another agent: one entry, more time, one review", list(book()) == [mid] and x["s"] >= s0 and x["n"] == 1 and [q["name"] for q in x["agents"]][:2] == ["Bia", "Ana"], x)
+    s0 = x["s"]
+    work("castle r2", "Zed", "import time; time.sleep(.4)\n" + CUBE % "tower" + CUBE % "roof" + CUBE % "door")
+    x = book()[mid]
+    check("built again from its script in an empty Blender: still that model", list(book()) == [mid] and x["s"] > s0 and x["n"] == 2 and x["objects"] == 3, book())
+    s0 = x["s"]
+    orc = os.path.join(STATE, "orc.blend")
+    shutil.copy(path, orc)
+    work("Orc", "Bia", "bpy.data.objects['tower'].location.x = 2", blend=orc)
+    b = book()
+    new = next((i for i in b if i != mid), None)
+    check("a copy that became another model starts at zero, the first is untouched", len(b) == 2 and b[new]["title"] == "Orc" and b[new]["n"] == 0 and b[mid]["s"] == s0 and b[new]["s"] < s0, b)
+
+    c = work("Castle parts", "Ana", CUBE % "gate", done=False)
+    part = os.path.join(STATE, "gate.blend")
+    call("hub_export_collection", worker=c["worker"], token=c["token"], agent="Ana", collection="Agent_Ana", path=part)
+    left = call("hub_exec", worker=c["worker"], token=c["token"], agent="Ana", code="result = 'hub_model' in coll")["result"]["result"]
+    gate = model(c["worker"])["id"]
+    call("hub_release", worker=c["worker"], token=c["token"], done=True)
+    c = call("hub_acquire", label="assembly line", gui=False)
+    call("hub_merge", worker=c["worker"], token=c["token"], paths=[part])
+    one = model(c["worker"])
+    call("hub_merge", worker=c["worker"], token=c["token"], paths=[part])
+    call("hub_release", worker=c["worker"], token=c["token"], done=True)
+    check("an exported part carries its model; the open scene keeps no mark", not left and one and one["id"] == gate, (left, one, gate))
+    c = call("hub_acquire", label="Village square", gui=False)
+    for i, n in enumerate(("aa", "bb")):  # two different models put together
+        w = work(f"House {n}", "Ana", CUBE % f"wall_{n}", done=False)
+        p = os.path.join(STATE, n + ".blend")
+        call("hub_export_collection", worker=w["worker"], token=w["token"], agent="Ana", collection="Agent_Ana", path=p)
+        call("hub_release", worker=w["worker"], token=w["token"], done=True)
+    b = set(book())
+    call("hub_merge", worker=c["worker"], token=c["token"], paths=[os.path.join(STATE, n + ".blend") for n in ("aa", "bb")])
+    v = model(c["worker"])
+    run(H, c["worker"], c["token"], "result = 1", agent="Ana")
+    check("two models put together are a third one", v and v["id"] not in b and v["title"] == "Village square" and model(c["worker"])["id"] == v["id"], (v, b))
+    for _ in range(60):  # the mark in the scene must not make it save again and again
+        st = H.status(c["worker"])
+        if st["autosave"]:
+            break
+        time.sleep(.5)
+    d = os.path.join(STATE, "autosave", c["worker"])
+    time.sleep(1)
+    n = len(glob.glob(os.path.join(d, "*.blend")))
+    time.sleep(12)
+    check("saved once when nothing changes", len(glob.glob(os.path.join(d, "*.blend"))) == n and json.load(open(os.path.join(d, "model.json")))["id"] == v["id"], n)
 
 
 if __name__ == "__main__":
