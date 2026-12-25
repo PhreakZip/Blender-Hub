@@ -28,7 +28,7 @@ import threading
 import zlib
 import contextlib
 
-from history import is_generic as _is_generic, related as _related, shorter_name as _shorter_name, work_name as _work_name
+from history import is_generic as _is_generic, title_of as _title_of, related as _related, shorter_name as _shorter_name, work_name as _work_name
 
 VERSION = "0.15.0"
 # the hub runs without a console (pythonw.exe): console children like taskkill would each flash a window
@@ -151,6 +151,10 @@ def _as_opened(st, blend, named=False, where=None):
         have = (st.get(where) or {}) if where else {**(st.get("saved") or {}), **((st.get("vouched") or {}) if named else {})}
         return abs(os.path.getmtime(path) - have.get(os.path.normcase(path), 0)) < 0.01
     return False
+
+
+def _stem(path):
+    return os.path.splitext(os.path.basename(path))[0]
 
 
 def _autosave_of(blend):
@@ -622,20 +626,35 @@ class _State:
         self.name, self.st, self.same, self.at, self.open, self.busy, self.archive, self.label = name, st, same, at, open, busy, archive, ""
         self.mid = st.get("model_id")
         self.when, self.worked = st.get("changed") or (0, False)
-        self.when, self.base = self.when or at, st.get("base")
+        self.when, self.base, self.exported = self.when or at, st.get("base"), st.get("exported") or {}
         # how new it is; then: not cleared away, made there (not only opened), open, used last
         self.rank = (self.when, not (st.get("emptied") or st.get("used")), bool(self.worked), open, at)
 
     def beside(self, others):
         """A copy that somebody opened from a file, and that is still what the file has (something moved, a camera added), must not win over the
         work of whoever went on since it was opened. When nobody did, it is the newest there is."""
-        if self.base and self.base[2] < 2 and any(o.when > self.base[1] + 0.01 and o.at > self.base[3] for o in others if not o.base):
+        origin = [o.when - 0.001 for o in others if o.gave(self)]  # delivered with hub_export_collection: the Blender it came from has all that the file has, and perhaps more
+        if self.base and self.base[2] < 2 and origin:
+            self.rank = (min(origin), *self.rank[1:])
+        elif self.base and self.base[2] < 2 and any(o.when > self.base[1] + 0.01 and o.at > self.base[3] for o in others if not o.base):
             self.rank = (self.base[1] + 0.005 * bool(self.worked), *self.rank[1:])
+
+    def gave(self, other):
+        """Was the file that the other one was opened from exported here? -> [when, with everything] or None"""
+        x = other.base and self.exported.get(other.base[0])
+        return x if x and abs(x[0] - other.base[1]) < 0.01 else None
 
     def lacks(self, other):
         """Does the other one have work that is not in this one? They went apart at the file that one of them was opened from.
         Not a copy where nothing of the model changed: a reviewer hid a part or added a camera."""
         return bool(other.worked) and (bool(other.base and other.base[2]) or bool(self.base) and not other.base and other.when > self.base[1] + 0.01)
+
+    def files(self):
+        """What the files of this work are called; not the one it was only opened from."""
+        return {_work_name(_stem(p)): _stem(p) for p in self.st.get("saved") or {} if not (self.base and self.base[0] == p)}
+
+    def called(self):
+        return [_title_of(x) for x in self.st.get("labels") or [] if x] + [x.replace("_", " ") for x in self.files().values()]
 
     @property
     def how(self):
@@ -1098,6 +1117,11 @@ class Hub:
             return look(closing=closing - 1)
         states += shut
         now = time.time()
+        if want and not blend and not any(s.same for s in states):  # no lease was called that, but the file of the work is
+            for s in states:
+                s.same = want in s.files()
+                if s.same and s.busy:
+                    free[None] = s.name
         for s in states:
             s.beside([o for o in states if o is not s and (o.same and s.same or o.mid and o.mid == s.mid)])
         same = [s for s in states if s.same and not s.busy]
@@ -1108,6 +1132,10 @@ class Hub:
                 found, others = look(want=less[:150], waited=False)
                 if found or None in others or "closed" in others:
                     return found, others
+            if full and want == full and not blend and None not in free:
+                hint = self._mentioned(label, states, free)
+                if hint:
+                    free["closed"] = (None, hint)
             return None, free
         akin = [s for s in states if s is not best and (s.same or s.mid and s.mid == best.mid)]
         newer = max((s for s in akin if s.rank[0] > best.rank[0] + 0.01), key=lambda s: s.rank, default=None)
@@ -1132,6 +1160,8 @@ class Hub:
             went_on = lambda s: any(x.name in before and x.name == s.st.get("restored") and s.when > x.when + 0.01 for x in states)  # from the same archive as this one
             other = max((s for s in akin if s.name not in before and s.st.get("restored") != best.name and now - s.at < 86400 and (best.lacks(s) or went_on(s))), key=lambda s: s.rank, default=None)
             hint = other and told(other, "also has changes that are not in this one")
+            part = next((s for s in states if s is not best and (s.gave(best) or (0, True))[1] is False), None)
+            hint = hint or part and told(part, f"is what {os.path.basename(best.base[0])} was exported from, and has more than that file")
         best.changed = [p for p, t in (best.st.get("wrote") or {}).items() if _mtime(p) > t + 0.01 and not any(abs(_mtime(p) - (s.st.get("wrote") or {}).get(p, 0)) < 0.01 for s in states)]
         if best.open:
             name, st = best.name, best.st
@@ -1206,6 +1236,26 @@ class Hub:
             return dict(_no_holds(r["result"]), reused=True, continues=dict(self._continues(best, self.status(new, w=w), hint), reopened=True)), free
         free[None] = new  # somebody took it at once
         return None, free
+
+    @staticmethod
+    def _mentioned(label, states, free):
+        """Nothing is called like that, but there is a file of that name, or work whose whole name is in the label ("fix the stone well"): said, not opened."""
+        name, found = _work_name(label), {}
+        for p in [*glob.glob(os.path.join(STATE_DIR, "autosave", "*", "keys.json")), *glob.glob(os.path.join(STATE_DIR, "keys", "*.json"))]:
+            log = _read_json(p, {}).get("log") or {}
+            for c in log.get("chapters") or []:  # its Blender went on to other work
+                called = {_work_name(log["leases"][n].get("label") or "") for n in c.get("by") or []}
+                for f in c.get("files") or []:
+                    if f["kind"] == "save" and (name in called or name == _work_name(_stem(f["full"]))) and os.path.exists(f["full"]) and not _autosave_folder(f["full"]):
+                        found[f["full"].replace("\\", "/")] = f.get("mtime") or 0
+        if found:
+            path = max(found, key=found.get)
+            return f"{_title_of(label)!r} was saved in {path}: hub_acquire(blend={path!r})"
+        near = [(len(n.split()), s.rank[0], t, s) for s in states for t in s.called() for n in [_work_name(t)] if set(n.split()) < set(name.split()) and _related(n, name) and not _is_generic(n)]
+        if near:
+            _, _, title, s = max(near, key=lambda x: x[:2])
+            if not s.open or title.lower() not in free.get(s.name, "").lower():
+                return f"{title!r} may be the work you mean: hub_acquire(label={title!r})"
 
     def _window_fits(self, window):
         """May this job get a window now? Raises when the user asked for one and there is no room: nothing was touched yet."""

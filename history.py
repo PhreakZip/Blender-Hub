@@ -32,7 +32,7 @@ INDEX = 1                # goes up when merged() changes: the app reads every re
 ID_RE = re.compile(r"m_[0-9a-f]{20}")
 ARCHIVE_RE = re.compile(r"-\d{8}-\d{6}.*$")
 GENERIC = set("test teste tests testing prop props model models modelo modelos asset assets review reviewer revisao revisor work trabalho job "
-              "task tarefa build fix fixes blender scene cena object objeto item new novo unnamed agent agente main tmp temp demo".split())
+              "task tarefa build fix fixes blender scene cena object objeto item new novo unnamed agent agente main tmp temp demo final last second independent visual art code quality qa peer".split())
 DEFAULTS = {"cube", "sphere", "icosphere", "cylinder", "cone", "torus", "plane", "circle", "grid", "suzanne", "monkey", "empty", "light", "sun", "point",
             "spot", "area", "camera", "curve", "beziercurve", "text", "mesh", "object", "armature", "cubo", "esfera", "cilindro", "plano"}
 # A review number: "review 3", "rev. 3", "revisão 3" anywhere; "r3" and "round 3" only where a name ends (R6, R8 and R15 are not:
@@ -44,8 +44,9 @@ _REVIEW = re.compile(_A + r"(?:(?i:rev|review|revision|revis[aã]o)[\W_]{0,2}(\d
                      r"|(?i:round|rodada)[\W_]{0,2}(\d{1,3})" + _Z + _END + r"|(?:r(?!15)(\d{1,2})|R([1-5]))" + _Z + _END + ")")
 
 
-_OF = re.compile(r"^\s*(?i:(?:the|an?|uma?|[ao])\s+)?(?i:(\d{1,3})(?:st|nd|rd|th|[a\u00aa\u00ba])?\s+|(?:first|second|third|final|last|independent|visual|primeira|segunda|terceira|[u\u00fa]ltima)\s+)?"
-                 r"(?i:(?:(?:re-?)?review|revis[a\u00e3]o|revision|round|rodada)(?:[\W_]{0,2}(\d{1,3}))?(?:\s+(?:final|geral|visual|independente))?|r(\d{1,2}))\s+(?i:of|de|d[oa]s?)\s+(?i:(?:the|an?|os?|as?|uma?)\s+)?(?=\w)")   # "review 2 of the well"
+_KIND = r"first|second|third|final|last|independent|visual|art|code|quality|qa|peer|design|primeira|segunda|terceira|[u\u00fa]ltima"
+_OF = re.compile(r"^\s*(?i:(?:the|an?|uma?|[ao])\s+)?(?i:(\d{1,3})(?:st|nd|rd|th|[a\u00aa\u00ba])?\s+|(?:" + _KIND + r")\s+)?"
+                 r"(?i:(?:(?:re-?)?review|revis[a\u00e3]o|revision|round|rodada)(?:[\W_]{0,2}(\d{1,3}))?(?:\s+(?:final|geral|visual|independente))?|r(\d{1,2}))(?:\s+(?i:of|de|d[oa]s?)\s+|\s*[:\u2013\u2014]\s*|\s+-\s+)(?i:(?:the|an?|os?|as?|uma?)\s+)?(?=\w)")   # "review 2 of the well", "final review: well"
 
 
 # ---------------------------------------------------------------- names
@@ -83,7 +84,7 @@ def work_name(label):
 def shorter_name(label):
     """The name inside "stone well final review" and "reviewing the stone well", or None. work_name keeps the word, because "castle final" may be a work of its own."""
     less = re.sub(r"(?i)^\s*(?:reviewing|checking|inspecting|revisando|revisar|conferindo|conferir)\s+(?:(?:the|an?|os?|as?|d[oa]s?)\s+)?(?=\w)", "", clean(label))
-    less = re.sub(r"(?i)(?<=\w)[\W_]+(?:final|last|first|second|third|\d{1,2}(?:st|nd|rd|th)|independent|visual|[u\u00fa]ltima|primeira|segunda|terceira)[\W_]+(?=(?:review|revision|revis[a\u00e3]o)\b)", " ", less)
+    less = re.sub(r"(?i)(?<=\w)[\W_]+(?:\d{1,2}(?:st|nd|rd|th)|" + _KIND + r")[\W_]+(?=(?:review|revision|revis[a\u00e3]o)\b)", " ", less)
     return work_name(less) if less != clean(label) else None
 
 

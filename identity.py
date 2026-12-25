@@ -115,11 +115,18 @@ class Log:
             self.leases[i].company = True
         if self.now and self.now.lease is None:   # opened for it
             self.now.lease = n
+            self._most_of_it(self.now)
         return n
+
+    def _most_of_it(self, c):
+        """A file with at least half of the model, asked for under the model's name: that is the model (it was exported without its floor)."""
+        L = self.label(c.lease)
+        if c.piece and c.of >= .5 and L and not H.is_generic(L) and any(H.related(L, x) for x in self.book.names(c.piece)):
+            c.mark, c.piece = c.piece, None
 
     def chapter(self, start, how, lease, **k):
         c = Obj(own=H.new_id(), start=start, how=how, lease=lease, by=[], names=[], made=[], gone=[], left=set(), anchor=set(), have={}, last=[], empty=None, empty_by=None, clean=True, files=[],
-                parts={}, mark=None, forked=None, sealed=None, sure=None, guess=None, moved=False, since=None, changed_at=None, id=None, link=None, not_about=set(), kept=False, weak=False, inner=False, whole=False, was_at=None, first=None, piece=None)
+                parts={}, mark=None, forked=None, sealed=None, sure=None, guess=None, moved=False, since=None, changed_at=None, id=None, link=None, not_about=set(), kept=False, weak=False, inner=False, whole=False, was_at=None, first=None, piece=None, of=0, back=False, fresh=False)
         c.__dict__.update(k)
         self.chapters.append(c)
         return c
@@ -133,7 +140,8 @@ class Log:
             if c and c.have:
                 if c.empty is None:   # whole: its file has all of it; was_at: how old what was cleared away is
                     c.empty, c.empty_by, c.whole, c.was_at = cut, lease, not c.moved, c.changed_at or c.was_at
-                c.moved, c.changed_at = True, now
+                c.moved = c.fresh = True
+                c.changed_at = now
             return self.who()
         if c and c.empty is not None and set(objs) & c.anchor:   # undone
             c.empty = None
@@ -151,7 +159,8 @@ class Log:
                              gone=[] if old is None else [n for u, n in old.have.items() if u not in objs] or old.names)
             if old is not None and not old.anchor and not old.files:   # nothing ever was there
                 self.chapters.remove(old)
-        c.have, c.names, c.moved, c.changed_at = dict(objs), list(objs.values()), True, now
+        c.have, c.names, c.changed_at = dict(objs), list(objs.values()), now
+        c.moved = c.fresh = True     # since the last save; since the last file that has everything, also an export
         c.made = [n for u, n in objs.items() if u not in c.left]
         c.since = cut if c.since is None else c.since
         if lease is not None:
@@ -161,9 +170,10 @@ class Log:
 
     def opened(self, now, path, mtime, mark, objs, cut, lease, user=False, inner=False, agent=None, piece=None):
         """load_post, boot. inner: one of the hub's own autosaves. An empty file says nothing about a model.
-        piece: the model that this was exported from, when it is not all of it."""
+        piece: (the model that this was exported from, how much of it) when it is not all of it."""
         c = self.chapter(cut, "user" if user else "opened", None if user else lease, mark=self.book.real(mark) if mark and objs else None,
-                         anchor=set(objs), have=dict(objs), names=list(objs.values()), inner=inner, first=None if inner else sorted(objs.values()), was_at=mtime if inner else None, piece=piece and self.book.real(piece))
+                         anchor=set(objs), have=dict(objs), names=list(objs.values()), inner=inner, first=None if inner else sorted(objs.values()), was_at=mtime if inner else None, piece=piece and self.book.real(piece[0]), of=piece[1] if piece else 0)
+        self._most_of_it(c)
         if not inner:
             self.wrote[key(path)] = mtime
             c.files = [Obj(path=key(path), full=path, at=now, kind="open", lease=lease, moved=True, mtime=mtime)]
@@ -182,14 +192,14 @@ class Log:
             c.sure = mid
         return self.who()
 
-    def saving(self, now, path, lease, export=False, agent=None, whole=False):
+    def saving(self, now, path, lease, export=False, agent=None, whole=False, every=False):
         """save_pre. Returns the id that goes into the file. Everything about models that change hands is here.
-        whole: an export of everything that is here."""
+        whole: an export of the model, not of a part. every: nothing that is here is missing in it."""
         c = self.now
         if c is None or c.empty is not None:                # an empty scene is saved: the file is remembered, no model yet
             c = self.chapter(now if c is None else c.empty, "built", lease, moved=True)
         me, k, L = self.leases[lease] if lease is not None else None, key(path), self.label(lease)
-        f = Obj(path=k, full=path, at=now, kind="export" if export else "save", lease=lease, moved=c.moved, mtime=None, whole=whole)
+        f = Obj(path=k, full=path, at=now, kind="export" if export else "save", lease=lease, moved=c.fresh, mtime=None, whole=whole, every=every)
         owner = self.book.owner(k)
         if owner and owner != c.id and not export and owner == self.taken_from(c.id):   # back into the file it was taken from: what was saved in between was a copy on the way
             if is_base(stem(path)):                          # the character also brings its base up to date
@@ -198,16 +208,18 @@ class Log:
                 return owner
             self.join(c.id, owner)
         named = [x for x in c.files if x.kind == "save" and words(stem(x.full))]   # not steps on the way
-        # this lease, and the rounds before it that did not save it under a name yet
-        mine = {lease} | ({n for n in c.by if L and not H.is_generic(L) and H.work_name(self.label(n) or "") == H.work_name(L)} if c.how == "opened" and not named else set())
+        # this lease, and the rounds before it that did not save it under a name yet: not those that came for the file that was opened
+        origin = [x for x in (c.id and self.book.title(c.id), *(file_name(x.full) for x in c.files if x.kind == "open")) if x]
+        mine = {lease} | ({n for n in c.by if not (self.label(n) and any(H.related(self.label(n), x) for x in origin))} if c.how == "opened" and not named else set())
         first = me and self.leases[min(mine)]
         if (c.sealed or c.mark or me and c.start < me.at) and not self.knows(c.id, path):   # it was a model before this lease or this save
             told = self.names(c.id, but=mine)
             frm = stem(c.files[0].full) if c.how == "opened" and c.files and c.lease == lease and not export and not named else ""
             if not told and frm and (is_base(frm) or not words(frm) & words(stem(path))) and not H.related(L, file_name(path)):   # a base made by this lease, opened again for the next one; not a stage of one model
                 told = [file_name(f.full) for x in self.chapters if x.id == c.id for f in x.files if words(file_name(f.full))]
+            begun = not export and c.how == "opened" and not named and any(map(is_base, origin)) and not words(stem(path)) and not set(H.work_name(L).split()) & TASK   # zombie, from the base, saved as wip.blend
             new = not export or whole and c.moved and c.how == "opened" and not named      # delivered by an export
-            if elsewhere(L, told) and (H.related(L, file_name(path)) or new and self.one_more(c.id, path, mine) or owner and owner != c.id and any(H.related(L, n) for n in self.book.names(owner))):
+            if elsewhere(L, told) and (H.related(L, file_name(path)) or new and self.one_more(c.id, path, mine) or begun or owner and owner != c.id and any(H.related(L, n) for n in self.book.names(owner))):
                 if me.company:                               # others work on what is here: only the file is another model
                     f.kind, f.as_ = "foreign", owner or H.new_id()
                     c.files.append(f)
@@ -241,7 +253,14 @@ class Log:
         f.mtime = self.wrote[f.path] = mtime
         if f.kind == "save":
             c.moved = False
+        if self.all_of_it(f):
+            c.fresh = False
         return f
+
+    @staticmethod
+    def all_of_it(f):
+        """This file was written with the whole model: a save, or an export that is no piece."""
+        return f.kind == "save" or f.kind == "export" and f.whole
 
     def taken_from(self, mid):
         """The model that this one began as a copy of."""
@@ -250,6 +269,7 @@ class Log:
     def join(self, was, to):
         for i, x in enumerate(self.chapters):
             if x.id == was:
+                x.back = True
                 x.id, x.forked, x.mark, x.sealed, x.sure = to, None, x.mark and to, x.sealed and to, to
                 x.link = "same" if i and self.chapters[i - 1].id == to else "other"
         self.joined.append((was, to))
@@ -275,7 +295,7 @@ class Log:
     def knows(self, mid, path):
         """A file of the model itself."""
         k = key(path)
-        return self.book.owner(k) == mid or os.path.basename(k) in {x.lower() for x in self.book.files(mid)} and self.book.owner(k) is None \
+        return self.book.owner(k) == mid or bool(words(stem(path))) and os.path.basename(k) in {x.lower() for x in self.book.files(mid)} and self.book.owner(k) is None \
             or any(f.path == k and f.kind == "save" for c in self.chapters if c.id == mid for f in c.files)
 
     def recognize(self, c, agent, now, names=None):
@@ -383,7 +403,7 @@ class Log:
         if b.mark:                                                # its file says so ...
             f = next((f for f in b.files if f.kind == "open"), None)
             L = self.label(b.lease)
-            if f and L and not self.knows(b.mark, f.full) and elsewhere(L, self.book.names(b.mark)) and H.related(L, file_name(f.full)):
+            if f and L and not b.back and not self.knows(b.mark, f.full) and elsewhere(L, self.book.names(b.mark)) and H.related(L, file_name(f.full)):
                 b.forked = b.mark                                 # ... but label and file name agree that this copy is something else
                 return self.book.owner(f.path) or b.sure or b.own
             return b.mark
@@ -446,7 +466,7 @@ class Log:
     # ---- question 2: what leads to the scene that is here now?
     def holds(self):
         """{files, labels} that hub_acquire may answer with this Blender, and the file that done=true compares with."""
-        out, i = Obj(files={}, maybe={}, vouched={}, wrote={}, labels=[], emptied=[], whole=None, changed=[0, False], base=None, last_file=None, not_in=None, free=True), len(self.chapters) - 1
+        out, i = Obj(files={}, maybe={}, vouched={}, wrote={}, exported={}, labels=[], emptied=[], whole=None, changed=[0, False], base=None, last_file=None, not_in=None, free=True), len(self.chapters) - 1
         if i < 0:
             return out
         line = [self.chapters[i]]
@@ -455,7 +475,8 @@ class Log:
             line.insert(0, self.chapters[i])
         b = next((c for c in line if c.files and c.files[0].kind == "open" and c.first is not None), None)
         out.wrote = {f.full: self.wrote[f.path] for c in line for f in c.files if f.kind in ("save", "open", "export") and f.path in self.wrote}
-        if b and b is line[0] and not any(f.kind == "save" for c in line for f in c.files):
+        out.exported = {f.path: [f.mtime, f.every] for c in line for f in c.files if f.kind == "export" and f.mtime is not None}
+        if b and b is line[0] and not any(self.all_of_it(f) for c in line for f in c.files):
             # a copy taken from a file, nothing of it saved yet: when that was written, 2 = it has other parts now (worker.py looks closer), and when it was opened
             out.base = [b.files[0].path, b.files[0].mtime, 2 * (sorted(self.now.names) != b.first), b.files[0].at]
         if self.now.empty is not None:                            # emptied: it holds nothing of them, but this is where they were
@@ -466,7 +487,7 @@ class Log:
                 out.maybe.update(out.files)
                 out.vouched, out.files = {**out.vouched, **out.files}, {}
             for f in c.files:
-                if f.kind in ("save", "open") and f.mtime is not None:
+                if (f.kind == "open" or self.all_of_it(f)) and f.mtime is not None:
                     if f.kind == "open" and not c.mark and not file_name(f.full) and c.moved:   # template.blend: what was built in it is not it
                         out.maybe[f.path] = f.mtime
                         continue
@@ -486,10 +507,10 @@ class Log:
             out.maybe[out.last_file.path] = out.last_file.mtime
         out.free = not c.have or c.empty is not None
         at, on_disk = c.changed_at if c.empty is None and c.changed_at else c.was_at, [f for f in c.files if f.kind in ("save", "open") and f.mtime is not None]
-        out.changed = [max([at or 0, *(f.mtime for f in on_disk)]), bool(at) and (c.empty is not None or c.changed_at is not None)]   # how new the work is, and whether somebody did it here
+        out.changed = [max([at or 0, *(f.mtime for f in c.files if f.mtime is not None and (f.kind == "open" or self.all_of_it(f)))]), bool(at) and (c.empty is not None or c.changed_at is not None)]   # how new the work is, and whether somebody did it here
         if c.empty is not None and c.whole and on_disk:
             out.whole = on_disk[-1].full                          # nothing was lost with the scene
-        elif out.last_file and c.moved:
+        elif out.last_file and c.moved and (c.fresh or [f.path for f in c.files if self.all_of_it(f)][-1:] != [out.last_file.path]):   # exported there since: it has them
             out.not_in = os.path.basename(out.last_file.full)
         return out
 

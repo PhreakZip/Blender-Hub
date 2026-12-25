@@ -143,7 +143,7 @@ def _load_keys():
                 KEYS.update(data)
 
 
-KEPT = ("changer", "changer_label", "used", "full_save", "emptied", "whole", "solid", "changed", "base", "restored", "shape0", "wrote")  # of STATUS, across a restart
+KEPT = ("changer", "changer_label", "used", "full_save", "emptied", "whole", "solid", "changed", "base", "restored", "shape0", "wrote", "exported")  # of STATUS, across a restart
 
 
 def _save_keys():
@@ -488,9 +488,15 @@ def _repainted(name, was, since):
     if im is None:
         return True
     now = _image_state(im)
-    if now == was or was[2] and now[:3] == was[:3]:  # packed: the file does not matter
-        return False
     before = (UNSEEN["sig"] or {}).get(("i", name))  # looked at just before this agent came
+    if len(was) > 4 and now[1] and im.size[0]:  # only in memory, before and after
+        PAINTED[name] = _image_key(im)[1]
+        return PAINTED[name] != was[4]
+    was = was[:4]
+    if now == was:
+        return False
+    if was[2] and now[:3] == was[:3]:  # packed: a file that somebody else writes does not matter, unless Blender wrote these pixels there
+        return _only_here(im)
     if before and im.size[0] and np is not None:
         return _image_key(im)[1] != before
     if im.is_dirty:
@@ -506,6 +512,36 @@ def _repainted(name, was, since):
     with contextlib.suppress(OSError):
         return os.path.getmtime(bpy.path.abspath(im.filepath_raw, library=im.library)) < since - 1.0
     return True
+
+
+PAINTED = {}        # picture that is only in memory -> its pixels after the last command, while one agent goes on
+
+
+def _memory_too(pics):
+    """Pictures of others that no file has: their pixels too, or nobody would see that they were painted over."""
+    for n, was in pics.items():
+        im = bpy.data.images.get(n) if was[1] and np is not None else None
+        if im and im.size[0]:
+            if n not in PAINTED:
+                PAINTED[n] = _image_key(im)[1]
+            pics[n] = (*was, PAINTED[n])
+    return pics
+
+
+ONLY_HERE = {}      # packed image -> (what was compared, the answer)
+
+
+def _only_here(im):
+    """A packed picture that was painted and written with im.save(): Blender calls it saved, but what is packed, and goes into the .blend, is the old one."""
+    if im.packed_file is None or im.is_dirty or not im.has_data or not im.size[0] or np is None:
+        return False
+    st = _image_state(im)[3]
+    if not st or st[0] < BORN_NS:  # its file was not written since this Blender runs
+        return False
+    k = (st, im.packed_file.size, im.packed_file.as_pointer())
+    if ONLY_HERE.get(im.name_full, (None,))[0] != k:
+        ONLY_HERE[im.name_full] = k, not _same_picture(im, _image_file(im))
+    return ONLY_HERE[im.name_full][1]
 
 
 def _gn_inputs(m):
@@ -619,6 +655,9 @@ def _owner_map():
 def _snapshot(agent, exclusive):
     """Everything owned by someone else. With an exclusive lease, 'base' is yours."""
     objs, mats, colls = {}, {}, {}
+    if PAINTED.get(None) != agent:  # somebody else worked since
+        PAINTED.clear()
+        PAINTED[None] = agent
     omap = _owner_map()
     for ob in bpy.data.objects:
         if not ob.users_collection and not ob.users_scene:
@@ -629,7 +668,7 @@ def _snapshot(agent, exclusive):
         objs[ob.name] = (own, _object_hash(ob))
         for s in ob.material_slots:
             if s.material and s.material.name not in mats:
-                mats[s.material.name] = (own, _material_hash(s.material), _images_of(s.material.node_tree))
+                mats[s.material.name] = (own, _material_hash(s.material), _memory_too(_images_of(s.material.node_tree)))
     for coll in bpy.data.collections:
         own = _owner(coll)
         if not own or own == agent:
@@ -2183,6 +2222,7 @@ def _rig_sheet(job):
 
 
 # ---------------------------------------------------------------- unsaved images
+BORN_NS = time.time_ns()
 IMG_SEEN = {}      # image -> (path, mtime, size) of its file when its pixels were known to match it
 IMG_DIRTY = set()
 
@@ -2229,7 +2269,7 @@ def _memory_images():
     for im in bpy.data.images:
         if not im.users or im.type in ("RENDER_RESULT", "COMPOSITING") or im.source not in ("GENERATED", "FILE"):
             continue
-        if not im.is_dirty:
+        if not im.is_dirty and not _only_here(im):
             if im.source != "FILE" or im.packed_file is not None or not im.has_data:
                 continue
             if im.filepath:  # without one: written with image.save(filepath=...), which does not remember the file
@@ -3992,7 +4032,7 @@ def cmd_export_collection(req):
     if TRACK:
         with contextlib.suppress(Exception):
             mine, all_ = {o.session_uid for o in coll.all_objects}, _things()
-            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, whole=len(mine & all_.keys()) / max(1, len(all_)))
+            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll))
             if mark:
                 coll["hub_model"] = mark  # the file holds no scene to carry it
     tmp = f"{os.path.splitext(path)[0]}.hub-{os.getpid()}.blend"  # beside it: its own file may be the one that is open here
@@ -4017,6 +4057,17 @@ def cmd_export_collection(req):
     return dict({"path": path, "objects": len(coll.all_objects)}, **kept)
 
 
+def _left_behind(coll):
+    """Does something stay here that is no object? An action that is not the active one does not go into the file of a collection."""
+    goes = set()
+    for o in coll.all_objects:
+        for x in (o, o.data, getattr(o.data, "shape_keys", None)):
+            ad = getattr(x, "animation_data", None)
+            if ad:
+                goes |= {ad.action, *(s.action for t in ad.nla_tracks for s in t.strips)}
+    return any(a.library is None and a not in goes for a in bpy.data.actions)
+
+
 def _keep_changed(path):
     """The file that is about to be replaced is not as this Blender last read or wrote it: somebody else's work. It stays beside it, under a name that no save uses."""
     had = TRACK and TRACK.log.wrote.get(os.path.normcase(os.path.abspath(path)))
@@ -4034,8 +4085,11 @@ def cmd_merge(req):
         if PARTS.get(req["token"], {}).get("mode") != "exclusive":
             raise PermissionError("merge requires an exclusive lease (it is the step that assembles the final file)")
     got, lost, twice = [], [], []
+    plain = lambda n: re.sub(r"\.\d{3,}$", "", n)
+    inside = lambda c: {plain(o.name) for o in c.all_objects}
     for path in req["paths"]:
         path = os.path.abspath(path)
+        here = [(plain(c.name), inside(c)) for c in bpy.data.collections]
         with bpy.data.libraries.load(path, link=False) as (src, dst):
             dst.collections = list(src.collections)
             called = list(src.collections)
@@ -4043,7 +4097,7 @@ def cmd_merge(req):
             dst.images = list(names)
         lost += _load_images(path, dict(zip(names, dst.images)))
         loaded = [c for c in dst.collections if c]
-        twice += [n for n, c in zip(called, dst.collections) if c and c.name != n]
+        twice += [n for n, c in zip(called, dst.collections) if c and c.name != n and any(k == plain(n) and 2 * len(inside(c) & v) > len(inside(c)) for k, v in here)]  # not only the same name: Agent_Ana of two props
         kids = {ch.name for c in loaded for ch in c.children}
         for c in loaded:
             if "hub_owner" in c:
@@ -4237,7 +4291,7 @@ def _things():
 
 
 def _show_all():
-    """A file of hub_export_collection holds a collection and no scene: it is put where everybody sees it. Returns the model that it is only a piece of."""
+    """A file of hub_export_collection holds a collection and no scene: it is put where everybody sees it. Returns (the model that it is only a piece of, how much of it)."""
     piece = None
     if len(bpy.data.objects) and not len(bpy.context.scene.objects):
         inside = {k for c in bpy.data.collections for k in c.children}
@@ -4250,7 +4304,7 @@ def _show_all():
                 if m["whole"]:
                     _write_mark(c["hub_model"])
                 else:
-                    piece = m["mid"]
+                    piece = m["mid"], m["of"]
                 del c["hub_model"]
     return piece
 
@@ -4272,18 +4326,28 @@ def _by_hand():
     _told()
 
 
+SHAPE_S = [0.0]      # what the last look took
+
+
 def _shape():
-    """[what the meshes are, where they stand]: not whether they are seen, nor cameras and lights."""
+    """[what the parts are and look like, how they stand]: not whether they are seen, nor cameras and lights."""
     if np is None:
         return None
     form, place = hashlib.blake2b(digest_size=12), hashlib.blake2b(digest_size=12)
+    shown = lambda x: [p for p in _rna_props(x) if not str(p[0]).startswith("show_")]
+    datas, mats = {}, {}
     for o in sorted((o for o in bpy.data.objects if o.library is None and o.type not in STUDIO), key=lambda o: o.name):
-        if o.type == "MESH":
-            co = np.empty(3 * len(o.data.vertices), dtype=np.float32)
-            o.data.vertices.foreach_get("co", co)
-            form.update(co.tobytes())
-            form.update(repr((o.name, len(o.data.polygons), [s.material and s.material.name for s in o.material_slots], [(m.type, m.name) for m in o.modifiers])).encode())
-        place.update(repr((o.name, o.parent and o.parent.name, [round(v, 4) for r in o.matrix_basis for v in r])).encode())
+        d = o.data
+        if d is not None and d.name_full not in datas:
+            datas[d.name_full] = (_mesh_hash(d) if o.type == "MESH" else [(b.name, tuple(b.head_local), tuple(b.tail_local)) for b in d.bones] if o.type == "ARMATURE" else
+                                  [_rna_props(d), [(_arr(s.points, "co", len(s.points), 4), _arr(s.bezier_points, "co", len(s.bezier_points), 3)) for s in getattr(d, "splines", ())]], _anim_hash(getattr(d, "shape_keys", None)))
+        mats.update({s.material.name_full: s.material for s in o.material_slots if s.material})
+        form.update(repr((o.name, d and datas[d.name_full], [s.material and s.material.name for s in o.material_slots], _anim_hash(o), [g.name for g in o.vertex_groups],
+                          [(m.name, m.type, shown(m), m.type == "NODES" and (_gn_inputs(m), _tree_hash(m.node_group, set()))) for m in o.modifiers], [(c.name, c.type, shown(c)) for c in o.constraints])).encode())
+        place.update(repr((o.name, o.parent and o.parent.name, [round(v, 4) for r in o.matrix_basis for v in r], [(b.name, [round(v, 4) for r in b.matrix_basis for v in r]) for b in (o.pose.bones if o.pose else ())])).encode())
+    for n, m in sorted(mats.items()):
+        form.update(repr((n, _material_hash(m), sorted((k, v[0], v[1]) for k, v in _images_of(m.node_tree).items()))).encode())
+    form.update(repr(sorted(a.name for a in bpy.data.actions if a.library is None)).encode())
     return [form.hexdigest(), place.hexdigest()]
 
 
@@ -4292,9 +4356,15 @@ def _told():
     h = TRACK.log.holds()
     if h.base and h.base[2] < 2 and STATUS.get("shape0") and h.changed[1]:  # a copy of a file: is it still what it was, was something moved, or is it other work now?
         with contextlib.suppress(Exception):
-            form, place = _shape()
-            h.base[2] = 2 if form != STATUS["shape0"][0] else int(place != STATUS["shape0"][1])
-    told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[-8:], "not_in": h.not_in, "emptied": h.emptied[-8:], "whole": h.whole, "base": h.base, "wrote": dict(list(h.wrote.items())[-20:])}
+            was = STATUS.get("base") or [None] * 3
+            if SHAPE_S[0] > 0.25 and was[:2] == h.base[:2] and was[2] == 2:  # a very large scene that is known to be other work: not after every command again
+                h.base[2] = 2
+            else:
+                t0 = time.perf_counter()
+                form, place = _shape()
+                SHAPE_S[0] = time.perf_counter() - t0
+                h.base[2] = 2 if form != STATUS["shape0"][0] else int(place != STATUS["shape0"][1])
+    told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[:1] * (len(h.labels) > 8) + h.labels[-(8 - (len(h.labels) > 8)):], "exported": h.exported, "not_in": h.not_in, "emptied": h.emptied[-8:], "whole": h.whole, "base": h.base, "wrote": dict(list(h.wrote.items())[-20:])}
     mid, was = TRACK.id, STATUS.get("model_id")
     if mid != was:
         STATUS["model_id"] = mid
@@ -4871,7 +4941,7 @@ def _status(app=False):
             "busy_s": round(time.time() - STATUS["busy_since"], 1) if STATUS["busy_since"] else None,
             "busy_overdue_s": round(time.time() - STATUS["busy_deadline"], 1) if STATUS["busy"] and STATUS["busy_deadline"] else None,
             "queue": JOBS.qsize(), "participants": parts, "agents": agents, "owners": owners, "key_reissues": reissues,
-            "modules": _modules_view(), "emptied": _emptied(), "model_id": STATUS.get("model_id"), "changed": STATUS.get("changed"), "base": STATUS.get("base"), "wrote": STATUS.get("wrote") or {}, "restored": STATUS.get("restored"), "leased": bool(GRANTED_HERE),
+            "modules": _modules_view(), "emptied": _emptied(), "model_id": STATUS.get("model_id"), "changed": STATUS.get("changed"), "base": STATUS.get("base"), "wrote": STATUS.get("wrote") or {}, "exported": STATUS.get("exported") or {}, "restored": STATUS.get("restored"), "leased": bool(GRANTED_HERE),
             "agents_info": _agents_info_view(), "labels": STATUS["labels"], **{k: STATUS.get(k) or {} for k in ("saved", "vouched", "maybe")},
             "overlay": _overlay_lines(),
             "commands": STATUS["commands"], "objects": STATUS["objects"], "autosave": STATUS["autosave_path"],

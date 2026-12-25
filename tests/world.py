@@ -41,7 +41,7 @@ class Box:
         d = self.w.disk[I.key(path)]
         self.objs = {self.w.uid(): n for n in d["objs"]}
         m = self.track.read(d["mark"])
-        piece = m["mid"] if m and not m["whole"] else None
+        piece = (m["mid"], m["of"]) if m and not m["whole"] else None
         self.track.opened(sec(self.w.t), path, d["mtime"], None if piece else m, self.shown(), lease, user=user, piece=piece)
 
     def seen(self, lease=None, agent=None):
@@ -121,9 +121,12 @@ class World:
             else:
                 ok = named
             if ok:
-                found.append([h.changed[0], not h.emptied, h.changed[1], -i, b, h.base, b.used])
+                found.append([h.changed[0], not h.emptied, h.changed[1], -i, b, h.base, b.used, h.exported])
         for f in found:   # the newest work wins; a copy with nothing new in it only when nobody went on beside it (hub._State)
-            if f[5] and f[5][2] < 2 and any(o[0] > f[5][1] + .01 and o[6] > f[5][3] for o in found if o is not f and not o[5]):
+            by = [o[0] - .001 for o in found if o is not f and f[5] and abs((o[7].get(f[5][0]) or [0])[0] - f[5][1]) < .01]
+            if f[5] and f[5][2] < 2 and by:
+                f[0] = min(by)
+            elif f[5] and f[5][2] < 2 and any(o[0] > f[5][1] + .01 and o[6] > f[5][3] for o in found if o is not f and not o[5]):
                 f[0] = f[5][1] + .005 * f[2]
         found = [tuple(f[:5]) for f in found]
         best = max(found, key=lambda f: f[:4], default=(None,))[-1]
@@ -196,7 +199,7 @@ class Session:
         with self.command():
             self.w.t += 1e-6
             b, k = self.b, I.key(path)
-            mark = b.track.saving(sec(self.w.t), path, self.n, self.agent, export=True, whole=not only)
+            mark = b.track.saving(sec(self.w.t), path, self.n, self.agent, export=True, whole=len(only or b.objs) / max(1, len(b.objs)))
             self.w.disk[k] = {"mtime": sec(self.w.t), "mark": mark, "objs": list(only or b.objs.values())}
             b.track.saved(sec(self.w.t), path, sec(self.w.t))
         return self

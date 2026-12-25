@@ -629,6 +629,52 @@ def wrote(w, c):
     b, s = w.acq("Golem"); prop(s, ("body", "head"), 5, "golem.blend"); s.export(P("golem.blend")); s.rel(); h = b.log.holds(); c.eq("last", list(h.wrote.values()), [w.disk[I.key(P("golem.blend"))]["mtime"]])
     b.restart(); c.eq("after a restart", b.log.holds().wrote, h.wrote)
 
+# ------------------------------------------------------------ rev24
+@case("[554]", "exported without its review floor, to a file with another name; asked for under the model's name")
+def without_its_floor(w, c):
+    for label, f in (("Poco de pedra", "stone_well.blend"), ("Royal gate", "gate.blend")):
+        b, s = w.acq(label); s.ex(10, B("ring", "roof", "rope", "floor")); s.export(P(f), only=["ring", "roof", "rope"]); s.rel(True); closed(w)
+        b, s = w.acq(label + " r2", P(f)); s.ex(5, M); s.hub_save(P(f)); s.rel(True); closed(w)
+    c.eq("models", two(w), [("Poco de pedra", 15), ("Royal gate", 15)])
+@case("[556]", "a copy that is called after its task comes back")
+def task_copy_back(w, c):
+    _base(w, "Tower", "tower.blend", 30); b, s = w.acq("New roof", P("tower.blend")); s.ex(5, M); s.hub_save(P("new_roof.blend")); s.rel(True); closed(w)
+    b, s = w.acq("New roof r2", P("new_roof.blend")); s.ex(4, M); s.hub_save(P("tower.blend")); s.rel(); c.eq("one", two(w), [("Tower", 39)])
+    b.restart(); s = w.lease(b, "Tower r3"); s.ex(2, M); s.hub_save(P("tower.blend")); s.rel(True); c.eq("and stays one", two(w), [("Tower", 41)])
+@case("[557]", "a character from a base: the correction before its first save has a label of its own; or it is saved as wip first")
+def task_before_save(w, c):
+    _base(w)
+    for n, task in (("Zombie", "Fix the zombie arms"), ("Guard", "Fix the arms")):
+        b, s = w.acq(n, P("base_rig.blend")); s.ex(5, M); s.rel(); s = w.lease(b, task); s.ex(3, M); s.hub_save(P(n.lower() + ".blend")); s.rel(True); closed(w)
+    b, s = w.acq("Baker", P("base_rig.blend")); s.ex(5, M); s.hub_save(P("wip.blend")); s.rel(True); closed(w)
+    b, s = w.acq("Baker r2", P("wip.blend")); s.ex(3, M); s.hub_save(P("baker.blend")); s.rel(True); closed(w)
+    b, s = w.acq("Fix the hands", P("base_rig.blend")); s.ex(2, M); s.hub_save(P("wip2.blend")); s.rel(True)
+    c.eq("models", two(w), [("Baker", 8), ("Base rig", 6), ("Guard", 8), ("Zombie", 8)])
+@case("[558]", "one folder per character, the same file name in each")
+def folder_each(w, c):
+    _base(w, "R15 rig", "characters/base/model.blend")
+    for n in ("Zombie", "Guard"):
+        b, s = w.acq(n, P("characters/base/model.blend")); s.ex(8, M); s.hub_save(P(f"characters/{n.lower()}/model.blend")); s.rel(True); closed(w)
+    c.eq("models", two(w), [("Guard", 8), ("R15 rig", 4), ("Zombie", 8)])
+@case("[559]", "a piece of a model goes into other work the same day: its model's time stays where it is")
+def piece_elsewhere(w, c):
+    b, s = w.acq("Knight"); s.ex(30, B(*KN)); s.hub_save(P("knight.blend")); s.export(P("sword.blend"), only=["Sword"]); s.rel()
+    m = b.track.read(w.disk[I.key(P("sword.blend"))]["mark"]); a, t = w.acq("Armory"); t.ex(8, B("rack", "wall"))
+    a.track.part(sec(w.t), m, "Armory"); t.ex(1, B("Sword")); t.hub_save(P("armory.blend")); t.rel(); c.eq("models", two(w), [("Armory", 9), ("Knight", 30)])
+    c.eq("with the time of its parts", sorted(round(H.merged(H.whole(w.state, m))["s"] / 60) for m in w.book()), [9, 30])
+@case("[571] [572] [573]", "an export with everything leads to its Blender like a save; a copy of an export never goes before it")
+def delivered_by_export(w, c):
+    b, s = w.acq("Vase"); s.ex(5, B("body")); s.export(P("vase.blend")); s.rel()
+    for i, n in enumerate(("neck", "rim")):
+        b2, s = w.acq(f"Vase r{i + 2}", P("vase.blend")); c.eq("same Blender", b2 is b, True); s.ex(2, B(n)); s.export(P("vase.blend")); s.rel()
+    r = Box(w, P("vase.blend")); w.t += 1; t = w.lease(r, "Vase review", P("vase.blend")); t.ex(1, M); t.rel(); c.eq("not the copy", w.find("Vase r4")[0] is b, True)
+    x = Box(w, P("vase.blend")); s = w.lease(x, "Vase r5", P("vase.blend")); s.ex(2, B("foot")); c.eq("changed", x.log.holds().not_in, "vase.blend"); s.export(P("vase.blend")); c.eq("delivered", s.rel(True), None)
+@case("[564]", "a review named with a colon or a dash")
+def review_of(w, c):
+    for x in ("Independent review: stone well", "final review - stone well", "Art review: stone well", "QA review \u2014 stone well", "review 2: stone well"): c.eq(x, H.work_name(x), "stone well")
+    for x in ("independent review", "final review", "art review"): c.eq(x, H.is_generic(x), True)
+    for x, n in (("castle: final review", "castle final"), ("oak crate review: lid", "oak crate"), ("Final boss", "final boss"), ("low-poly well", "low poly well")): c.eq(x, H.work_name(x), n)
+
 if __name__ == "__main__":
     only, bad = [a for a in sys.argv[1:] if a != "-v"], 0
     for name, ref, text, f in T:

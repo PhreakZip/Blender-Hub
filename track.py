@@ -215,7 +215,7 @@ class Track:
         with self.lock:
             if self.log.now and m["mid"] != self.log.now.id:
                 names = {H.work_name(x) for x in self.book.names(m["mid"])}
-                self.log.now.__dict__.setdefault("marks", {})[m["mid"]] = [m["s"], m["born"]]
+                self.log.now.__dict__.setdefault("marks", {})[m["mid"]] = [m["s"], m["born"], not m.get("whole", True)]
                 self.log.part(now, m["mid"], not label or H.is_generic(label) or H.work_name(label) in names)
                 self._new()
 
@@ -255,7 +255,7 @@ class Track:
             d = json.loads(text or "null")
             if d and H.ID_RE.fullmatch(str(d["id"])):
                 born = float(d.get("born") or 0)
-                return {"mid": self.known(d["id"]), "whole": d.get("whole", True), "s": min(max(float(d.get("s") or 0), 0.0), 1e8), "n": min(max(int(d.get("n") or 0), 0), 9999),
+                return {"mid": self.known(d["id"]), "whole": d.get("whole", True), "of": min(max(float(d.get("of") or 0), 0.0), 1.0), "s": min(max(float(d.get("s") or 0), 0.0), 1e8), "n": min(max(int(d.get("n") or 0), 0), 9999),
                         "born": born if 0 < born < time.time() + 86400 else None}
         return None
 
@@ -263,23 +263,25 @@ class Track:
         ids = {c.id for c in self.log.chapters}
         return next((c.id for c in self.log.chapters if c.own == mid and mid not in ids), None) or self.book.real(mid)
 
-    def saving(self, now, path, lease, agent=None, export=False, whole=False):
+    def saving(self, now, path, lease, agent=None, export=False, whole=0, every=True):
         """Before the scene is written to a file of an agent or the user. Returns the mark for that file.
-        whole: how much of what is here is exported, 0 to 1. Without its floor or a helper it is still the model, when the file is called like it."""
+        whole: how much of what is here is exported, 0 to 1. Without its floor or a helper it is still the model, when the file is called like it.
+        every: no action or other thing without an object stays behind."""
         with self.lock:
             self.book.fresh()
             self._real()
+            of = whole
             if export and self.log.now:
                 called = [I.words(x) for x in [*self.log.names(self.log.now.id), self.log.label(lease)] if x]
                 whole = whole >= 1 or whole >= .5 and bool(I.words(I.stem(path))) and I.words(I.stem(path)) in called
-            mid = self.log.saving(now, path, lease, export, agent or self.agent, whole)  # hub_save does not say who
+            mid = self.log.saving(now, path, lease, export, agent or self.agent, whole, of >= 1 and every)  # hub_save does not say who
             self.touched_at = self.cut_from = now
             self._new()
             if self.log.now.files[-1].kind == "foreign":
                 self.given.add(mid)
                 return json.dumps({"id": mid, "s": 0, "n": 0, "born": round(now)})
             mark = self.mark()
-            return mark and (json.dumps(dict(json.loads(mark), whole=False)) if export and not whole else mark)
+            return mark and (json.dumps(dict(json.loads(mark), whole=False, of=round(of, 2))) if export and not whole else mark)
 
     def saved(self, now, path, mtime):
         """It is on disk."""
@@ -502,11 +504,11 @@ class Track:
         out = {}
         for c in cs:
             for pid, at in c.parts.items():
-                s, born = getattr(c, "marks", {}).get(pid) or (0.0, None)
+                s, born, piece = getattr(c, "marks", {}).get(pid) or (0.0, None, False)
                 theirs = H.sessions(self.state, pid)
                 born = born or (theirs[0].get("born") or theirs[0]["first"] if theirs else at)
                 named = bool(title) and any(H.related(x, title) for p in theirs for x in (p.get("title"), *(p.get("labels") or ())) if x)
-                if pid != mid and (named or at - born < 86400) and (self._claim(pid, mid) == mid or named):
+                if pid != mid and (named or at - born < 86400 and not piece) and (self._claim(pid, mid) == mid or named):
                     out[pid] = [at, s, born]
         return out
 
