@@ -26,7 +26,7 @@ PART = sys.argv[sys.argv.index("--part") + 1] if "--part" in sys.argv else "all"
 _OWN = "" if PART == "all" else "-" + PART
 os.environ["BLENDER_HUB_STATE"] = os.path.join(tempfile.gettempdir(), "blender-hub-bench-state" + _OWN)
 os.environ["BLENDER_HUB_PORT_BASE"] = str({"life": 10201, "window": 10421, "mcp": 10641}.get(PART, 9981))
-os.environ.pop("BLENDER_HUB_GUI_DEFAULT", None)  # the suite checks the shipped default, whatever the dev's env says
+os.environ["BLENDER_HUB_GUI_DEFAULT"] = "0"  # no windows but the ones a test asks for, with or without the app built here
 os.environ["BLENDER_HUB_APP"] = "0"  # no app window during tests (tests/test_app.py covers it)
 # a module every worker loads into hub_exec (BLENDER_HUB_MODULES), plus a broken one that must not block exec
 _MODDIR = os.path.join(tempfile.gettempdir(), "blender-hub-suite-modules" + _OWN)
@@ -1277,8 +1277,7 @@ def part_mcp():
     data = json.loads(acq["result"]["content"][0]["text"]) if acq and not acq["result"].get("isError") else {}
     check("mcp: hub_acquire returns worker and token", data.get("token") and data.get("worker"), acq)
     mw, mt = data.get("worker"), data.get("token")
-    # background is the MCP default (the app shows the models): hub_acquire without gui opens no window
-    check("mcp: hub_acquire without gui works in the background by default", mw and H.status(mw).get("gui") is False,
+    check("mcp: hub_acquire without gui works in the background with BLENDER_HUB_GUI_DEFAULT=0", mw and H.status(mw).get("gui") is False,
           H.status(mw).get("gui") if mw else None)
     send({"jsonrpc": "2.0", "id": 40, "method": "tools/call", "params": {"name": "hub_list_workers", "arguments": {}}})
     send({"jsonrpc": "2.0", "id": 41, "method": "tools/call", "params": {"name": "hub_list_workers", "arguments": {"verbose": True}}})
@@ -1288,12 +1287,28 @@ def part_mcp():
     check("tokens: hub_list_workers is short by default (verbose=true has overlay/agents_info) and compact JSON",
           mw in short_txt and "overlay" not in short_txt and "overlay" in long_txt and '": ' not in short_txt
           and len(short_txt) * 3 < len(long_txt), (len(short_txt), len(long_txt)))
-    check("gui default: omitted -> background, gui=true -> window, env 1 makes windows the default",
+    # the shipped default, in a copy of the hub: a window when there is no app to watch in
+    copy, got = os.path.join(os.environ["BLENDER_HUB_STATE"], "copy"), []
+    shutil.rmtree(copy, ignore_errors=True)
+    os.makedirs(os.path.join(copy, "app"))
+    for f in ("hub.py", "blender_paths.py", os.path.join("app", "server.py")):
+        shutil.copyfile(os.path.join(ROOT, f), os.path.join(copy, f))
+    exe, cfg = os.path.join(copy, "app", "BlenderHub.exe"), os.path.join(copy, "app", "launcher.json")
+    for has, env in (("", None), ("exe", None), ("json", None), ("state", None), ("exe", "1"), ("", "0")):
+        for f in (exe, cfg):
+            if os.path.exists(f):
+                os.remove(f)
+        if has:
+            with open(exe if has == "exe" else cfg, "w") as f:
+                f.write('{"app": true}' if has == "json" else '{"state": "x"}')
+        e = {k: v for k, v in os.environ.items() if k != "BLENDER_HUB_GUI_DEFAULT"}
+        got.append(subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hub; print(hub._gui_arg({}), hub._gui_arg({'gui': True}), hub._gui_arg({'gui': False}))",
+                                   copy], capture_output=True, text=True, env=dict(e, **({"BLENDER_HUB_GUI_DEFAULT": env} if env else {}))).stdout.split())
+    check("gui default: a window without the app, the background with it; the variable and gui= decide over that",
+          got == [[x, "True", "False"] for x in ("True", "False", "False", "True", "True", "False")], got)
+    check("gui: true and false, also as text",
           hubmod._gui_arg({}) is False and hubmod._gui_arg({"gui": False}) is False and hubmod._gui_arg({"gui": True}) is True
-          and hubmod._gui_arg({"gui": "false"}) is False and hubmod._gui_arg({"gui": "true"}) is True
-          and subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hub; "
-                              "print(hub._gui_arg({}))", ROOT], capture_output=True, text=True,
-                             env=dict(os.environ, BLENDER_HUB_GUI_DEFAULT="1")).stdout.strip() == "True")
+          and hubmod._gui_arg({"gui": "false"}) is False and hubmod._gui_arg({"gui": "true"}) is True)
     send({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "hub_exec", "arguments": {
         "worker": mw, "token": mt, "agent": "M", "code": "bpy.ops.mesh.primitive_monkey_add(); bpy.ops.object.shade_flat(); result = 'ç ã ok'"}}})
     e4 = wait(4)

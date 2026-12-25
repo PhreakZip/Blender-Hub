@@ -43,9 +43,10 @@ MAX_WORKERS = int(os.environ.get("BLENDER_HUB_MAX_WORKERS", "10"))
 MIN_FREE_MB = int(os.environ.get("BLENDER_HUB_MIN_FREE_MB", "1500"))
 IDLE_S = os.environ.get("BLENDER_HUB_IDLE", "7200")  # an idle background worker costs ~230 MB and no CPU
 AUTOSAVE_S = os.environ.get("BLENDER_HUB_AUTOSAVE", "5")  # s after a change (never more than ~20% of the time)
-# MCP tools work in background Blenders and the user watches every model in the Blender Hub app (app/server.py).
-# BLENDER_HUB_GUI_DEFAULT=1: a full Blender window per session instead (~2.4 GB of RAM + 1.2 GB of VRAM each).
-GUI_DEFAULT = os.environ.get("BLENDER_HUB_GUI_DEFAULT", "0").strip().lower() not in ("0", "false", "no", "off", "")
+# The user always sees the work. With the Blender Hub app installed, MCP tools work in background Blenders and every model
+# is in the app (app/server.py); without it (it is optional) each session opens a Blender window (~2.4 GB of RAM + 1.2 GB
+# of VRAM each). BLENDER_HUB_GUI_DEFAULT decides for both cases: 1 = always windows, 0 = always the background.
+GUI_DEFAULT = os.environ.get("BLENDER_HUB_GUI_DEFAULT", "").strip().lower()
 
 
 MAX_WINDOWS = int(os.environ.get("BLENDER_HUB_MAX_WINDOWS", "10"))  # windows never idle-exit: separate, lower cap
@@ -58,10 +59,21 @@ def _parse_bool(v):
     return bool(v)
 
 
+def app_installed():
+    """Did the installer build the app here? Asked each time: it can be added or removed while the hub runs."""
+    app = os.path.join(HERE, "app")
+    return os.path.isfile(APP_SERVER) and (os.path.isfile(os.path.join(app, "BlenderHub.exe"))
+                                           or bool(_read_json(os.path.join(app, "launcher.json"), {}).get("app")))
+
+
+def gui_default():
+    return GUI_DEFAULT not in _FALSE if GUI_DEFAULT else not app_installed()
+
+
 def _gui_arg(args):
-    """gui from the tool call; when omitted, the GUI_DEFAULT (background + app unless configured otherwise)."""
+    """gui from the tool call; when omitted: BLENDER_HUB_GUI_DEFAULT, else a window only if there is no app to watch in."""
     v = args.get("gui")
-    return GUI_DEFAULT if v is None else _parse_bool(v)
+    return gui_default() if v is None else _parse_bool(v)
 
 
 def _meta_path(folder):
@@ -481,9 +493,9 @@ def _tell_launcher():
 
 
 def open_app():
-    """Opens the viewer when an agent starts working without a window. Silent and best effort: the work never
+    """Opens the viewer when an agent starts working. Silent and best effort: the work never
     depends on it. The app itself decides whether to show up (already open, or closed by the user recently)."""
-    if not APP_AUTO or not os.path.isfile(APP_SERVER):
+    if not APP_AUTO or not app_installed():
         return
 
     def go():
@@ -1062,7 +1074,7 @@ TOKEN = S
 KEY = S
 NOTE = S
 TOOLS = [
-    ("hub_acquire", "Lease a free Blender worker (boots one if needed). The user watches in the Blender Hub app; gui=true opens a Blender window instead. Returns worker + token. mode: exclusive (default) | shared.",
+    ("hub_acquire", "Lease a free Blender worker (boots one if needed). The user watches in the Blender Hub app, or in a Blender window if it is not installed (gui=true: always a window). Returns worker + token. mode: exclusive (default) | shared.",
      {"mode": {"type": "string", "enum": ["exclusive", "shared"]},
       "label": {"type": "string", "description": "what you are doing (shown live)"},
       "blend": S, "ttl": {"type": "number"}, "gui": {"type": "boolean"}}, ["label"]),
@@ -1176,9 +1188,7 @@ def _working(hub, worker, out):
     worker without a window."""
     with contextlib.suppress(Exception):
         _tell_launcher()
-    with contextlib.suppress(Exception):
-        if not hub.workers().get(worker, {}).get("gui"):
-            open_app()
+    open_app()  # also when the job has a window of its own: the app shows every job
     return out
 
 
@@ -1197,12 +1207,12 @@ def _tool_call(hub, name, args):
         return hub.stop_worker(args["name"], args.get("token")), None
     if name == "hub_restart_worker":
         g = _gui_arg(args) if args.get("gui") is not None else None
-        return _working(hub, args["name"], hub.restart_worker(args["name"], gui=g, default_gui=GUI_DEFAULT)), None
+        return _working(hub, args["name"], hub.restart_worker(args["name"], gui=g, default_gui=gui_default())), None
     if name == "hub_list_archives":
         return hub.recycled(args.get("name")), None
     if name == "hub_restore_archive":
         g = _gui_arg(args) if args.get("gui") is not None else None
-        out = hub.restore_archive(args["archive"], args.get("name"), gui=g, default_gui=GUI_DEFAULT)
+        out = hub.restore_archive(args["archive"], args.get("name"), gui=g, default_gui=gui_default())
         return _working(hub, next((n for n, w in hub.workers().items() if w.get("pid") == out.get("pid")), None), out), None
     if name == "hub_kill_worker":
         return hub.kill_worker(args["name"], args.get("token")), None
@@ -1300,12 +1310,12 @@ def serve_mcp():
                 res = {"protocolVersion": asked if asked in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0],
                        "capabilities": {"tools": {}},
                        "serverInfo": {"name": "blender-hub", "version": VERSION},
-                       "instructions": "Multi-agent Blender. hub_acquire(label=...) -> keep worker+token (the user watches live in the Blender Hub app). "
+                       "instructions": "Multi-agent Blender. hub_acquire(label=...) -> keep worker+token (the user watches live). "
                                        "Use one `agent` name; keep the agent_key from its first call (pass it only to resume after the lease expired). "
                                        "hub_note(task=) at start; note= (short line, shown live) on each hub_exec. "
                                        "Change only your Agent_<agent> collection; undo anything listed in `violations`; `notices` mean someone changed your objects. "
                                        "Review with hub_turntable (one image), fit parts and test rigs with hub_measure, read sizes with hub_scene (text); use hub_screenshot sparingly (images cost tokens). "
-                                       "Done: hub_release (gui=true: ask the user before closing the window)."}
+                                       "Done: hub_release (a Blender window: ask the user before closing it)."}
             elif method == "tools/list":
                 res = {"tools": [{"name": n, "description": d,
                                   "inputSchema": {"type": "object", "properties": p, "required": r}}

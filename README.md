@@ -1,6 +1,6 @@
 # Blender Hub
 
-**An MCP server that lets many AI agents work in Blender at the same time** — each in its own Blender, or several agents sharing one scene, each in its own collection. Blender runs **without its window**, and you follow every job in **one light app, `BlenderHub.exe`**: live 3D previews, what each agent is doing, and a Roblox-style camera to look at any model while it is being built. Real Blender windows are still one flag away.
+**An MCP server that lets many AI agents work in Blender at the same time** — each in its own Blender, or several agents sharing one scene, each in its own collection. Blender runs **without its window**, and you follow every job in **one light app, `BlenderHub.exe`**: live 3D previews, what each agent is doing, and a Roblox-style camera to look at any model while it is being built. The app is optional: without it, or when you ask for one, a job opens a real Blender window.
 
 Built for Claude (Desktop / Code) and any MCP client. Windows only. No dependencies beyond Python and Blender.
 
@@ -55,8 +55,9 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeCode      # claude m
 powershell -ExecutionPolicy Bypass -File install.ps1 -Cursor          # ~/.cursor/mcp.json
 powershell -ExecutionPolicy Bypass -File install.ps1 -Print           # just print the JSON entry
 powershell -ExecutionPolicy Bypass -File install.ps1 -App                      # only (re)build the app and its desktop shortcut
-powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Windows      # one full Blender window per session instead of the app
-powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -NoApp        # register only, without building the app
+powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Windows      # always a Blender window per session, also with the app
+powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -NoApp        # without the app: each session opens a Blender window
+powershell -ExecutionPolicy Bypass -File install.ps1 -App -Uninstall           # remove only the app: back to Blender windows
 ```
 Manual entry (any MCP client that uses `mcpServers`):
 ```json
@@ -74,17 +75,17 @@ Manual entry (any MCP client that uses `mcpServers`):
 ```
 Use **`pythonw.exe`** (next to `python.exe`): it talks MCP over stdio exactly the same, but never opens a console. With `python.exe` some clients (Claude Desktop among them) sometimes show an empty black "python.exe" window for the hub. The installer picks `pythonw.exe` when it exists and answers over stdio (otherwise it registers `python.exe` and warns).
 
-`BLENDER_HUB_GUI_DEFAULT` is optional (`0` = background + the app, the default; `1` = a live Blender window per session).
+**The app is optional.** The hub does all the work; the app only shows it. With the app, Blender runs without its window and you watch every job in the app. Without it, each session opens a Blender window, as before 0.15. You can also ask your agent for a window in the prompt at any time (`gui=true`): the job stays in the app too. `BLENDER_HUB_GUI_DEFAULT` decides for both cases: `1` = always a window, `0` = never unless asked.
 
-The installer also builds `app\BlenderHub.exe` on your machine with the C# compiler that ships with Windows (no binary is downloaded or stored in this repository) and puts a **Blender Hub** shortcut on the desktop.
+Unless you pass `-NoApp`, the installer also builds `app\BlenderHub.exe` on your machine with the C# compiler that ships with Windows (no binary is downloaded or stored in this repository) and puts a **Blender Hub** shortcut on the desktop.
 
 Uninstall: `powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Uninstall` (or `-ClaudeCode` / `-Cursor`; add `-Config "<path>"` if several Claude Desktop configs exist). Every config file is backed up before it is written (`<file>.bak-blender-hub-<timestamp>`). Uninstalling also removes the shortcut, `BlenderHub.exe` and `launcher.json` (add `-NoApp` to keep them, e.g. when another client still uses the hub); autosaves and archives stay in the state folder. Keep the cloned folder where it is: the config points to it.
 
 ### Updating
 1. Finish or save open work (`hub_save`): Blenders that are already open keep the old version until they close, and the app shows no live preview for them.
 2. `git pull` in the cloned folder.
-3. From 0.14 or older: remove `"BLENDER_HUB_GUI_DEFAULT": "1"` from the client's entry unless you want windows (`powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Background -Yes` does it; `-ClaudeCode` or `-Cursor` for those clients). The installer keeps every other variable you added to the entry, such as API keys.
-4. `powershell -ExecutionPolicy Bypass -File install.ps1 -App`
+3. From 0.14 or older: remove `"BLENDER_HUB_GUI_DEFAULT": "1"` from the client's entry unless you want windows (`powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Background -Yes` sets it to `0`; `-ClaudeCode` or `-Cursor` for those clients). The installer keeps every other variable you added to the entry, such as API keys.
+4. For the app: `powershell -ExecutionPolicy Bypass -File install.ps1 -App`. Without it, sessions keep opening Blender windows.
 5. Quit the client completely and open it again: it keeps the old server in memory until then.
 
 ---
@@ -102,15 +103,15 @@ Follow these steps exactly. Stop and tell the user if a step fails; do not impro
    powershell -ExecutionPolicy Bypass -File install.ps1 -Check
    ```
    Expect `[ OK ] Windows + Python ...` and `[ OK ] Blender X.Y at <path>`. If Blender is not found, ask the user for the full path to `blender.exe` (not `blender-launcher.exe`) and add `-Blender "<path>"` to every command below.
-2. **Ask the user which client to register**: Claude Desktop (`-ClaudeDesktop`), Claude Code (`-ClaudeCode`) or Cursor (`-Cursor`). Editing a client's config is the user's decision; do not pick one silently. For Claude Desktop, ask the user to **quit it first** (tray icon → Quit): it may rewrite its config file while running.
+2. **Ask the user which client to register**: Claude Desktop (`-ClaudeDesktop`), Claude Code (`-ClaudeCode`) or Cursor (`-Cursor`). Editing a client's config is the user's decision; do not pick one silently. Ask also whether they want **the app** (recommended: Blender without its window, ~2 GB less RAM per job, all jobs in one place) or a Blender window per session; for windows add `-NoApp` to the command of step 3. For Claude Desktop, ask the user to **quit it first** (tray icon → Quit): it may rewrite its config file while running.
 3. **Smoke-test and register** in one command (the test runs first; nothing is registered if it fails):
    ```powershell
    powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Test -Yes
    powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeCode -Test -Yes
    powershell -ExecutionPolicy Bypass -File install.ps1 -Cursor -Test -Yes
    ```
-   - `[ OK ] smoke test passed` means a background Blender started, ran code, measured, rendered and stopped; `[ OK ] app ready` means `BlenderHub.exe` and its desktop shortcut exist.
-   - `[WARN] a Blender WINDOW could not be opened here` (only with `-Windows`): re-run without `-Windows`.
+   - `[ OK ] smoke test passed` means a background Blender started, ran code, measured, rendered and stopped; `[ OK ] app ready` means `BlenderHub.exe` and its desktop shortcut exist (not with `-NoApp`).
+   - `[WARN] a Blender WINDOW could not be opened here` (only with `-Windows` or `-NoApp`): re-run without them, so that agents work without windows and the user watches in the app.
    - `several Claude Desktop configs found`: show the list to the user and re-run with `-Config "<chosen path>"`.
    - `is not valid JSON` / `is not a JSON object`: the client's config is broken; show the user the path, nothing was changed.
 4. **Restart the client** — new MCP servers load only at startup:
@@ -165,13 +166,13 @@ hub_release(worker, token)   # when you are done
 - **Exclusive** = you alone (the `"base"` objects from an opened `.blend` are yours too). **Shared** = several leases; nobody can upgrade to exclusive while others are inside.
 - **Timeouts:** `hub_exec` has `timeout` (default 120 s, max 1800). Long C-level calls cannot be interrupted; if a worker is stuck, use `hub_kill_worker` (allowed only for the sole lease holder or after the job's own deadline + 60 s).
 - **Reviewing your work:** `hub_turntable(worker, token, agent="<you>", collection="Agent_<you>", views=12)` returns one contact-sheet image with 12 angles (low to high). Use it instead of many single captures. An animation is reviewed the same way, no video needed: `timeline=12` puts 12 frames in one image, from the side where the motion shows. Add `shading="rendered"` when materials, emissive or lighting matter (EEVEE, the hub's fixed lights): same image size, so same tokens, just slower to render.
-- **Testing a rig (experimental):** for a model that will be animated, use this instead of a posing script of your own: it costs far fewer tokens. It can be wrong in unusual shapes: look at `sheet=true` before you change a model because of a surprising answer. `hub_measure(worker, token, moves=[...])` poses the model (constraints, IK and drivers included), refines where things move fast, finds the exact limit of each range and puts the scene back exactly as it was. One test per item:
+- **Testing a rig (experimental):** for a model that will be animated, start with this: it costs far fewer tokens than a posing script of your own. It can be wrong in unusual shapes: look at `sheet=true` before you change a model because of a surprising answer. It does not cover everything: for what it does not tell (does the hand reach the handle, a distance in one pose), write your own script with `hub_exec`, only for that part. `hub_measure(worker, token, moves=[...])` poses the model (constraints, IK and drivers included), refines where things move fast, finds the exact limit of each range and puts the scene back exactly as it was. One test per item:
   - `"Arm x-30..60"`: turn a bone (or an object, e.g. an Empty) about the **world** axis X as seen at rest, in degrees; `"Arm z40, Elbow x90"`: one pose of two bones; `"Slide mz0..0.5"`: shift; `"Walk"`: every key and in-between of an action.
   - `"Drill spin"`: a full turn inside every other pose, tested at the angles where something can touch; `"Drill spin(0,0,1)"` when the axis cannot be told from the shape. Gears that turn together: animate them and test the action.
   - `[]`: the same moves again after a fix (or every action, the first time). `sheet=true` adds one small image of the worst moments, the two parts in orange and blue.
   - The answer: `cross` (parts through each other: depth, worst pose, how many poses, where **on the model at rest**), `open` (neighbours whose joint came apart), `ground` (only for a model that stands on z=0: a fault in an action or a single pose; in a range it is only told, as in `Leg y-60..60 all (floor at Leg y3)`, because the body could be raised), `skin` (stretched or crushed), `weights`, `idle` (a bone that moves nothing), `held` (a constraint did not let it get there), `light` (faces that touch without depth), `note` (weights Roblox changes on import, faces pinched inside a bend), `opens` (a jaw or lid that opens as it turns about a pivot on both parts), `slides` (a part that goes deeper into the one it already sat in, by the same hole: right for a piston, a spike or a button, wrong for a leg pushed into a body; a wider head, cap, handle or plate that follows it in, or a tapered part pressed deeper than its hole, is a `cross`), `past_edge` (a part that sits in another one was moved past an edge of it: fine for a slide that overhangs, the end of the way for a knob), `hidden` (a crossing nobody can see, inside a third solid: a telescopic mast, a barrel behind its mantlet), `clear` (the range without trouble). Parts that touch at rest are fits and are not counted unless they go deeper or meet somewhere else; `joint` lists neighbours that sink a little at their joint, as the blocks of a blocky elbow do. A part inside another one at rest (a piston rod, a magazine, a lever under a canopy) counts only where it comes through the wall somewhere else than the hole it already had. To count as sliding in a hole, one end must be inside at rest by about 1.2% of the model's size (and 4% of its own length); for a door that starts just inside its wall, `note` says how much is missing. Meshes that are not attached are tested too, as far as the parts can reach. `ok: true` means none of the faults was found in the poses tested; `cut` says what was not tested.
-- **Live by default, without a window:** the user follows the model in the app; nothing extra to call and no tokens spent. `hub_view(collection=...)` sets what `hub_screenshot` frames (and what the app's *Follow* button follows). Pass `gui=true` only when the user asks for a real Blender window.
-- **When you finish:** `hub_release`. A background worker closes by itself (work saved); after `gui=true`, ask the user before closing the window (`hub_stop_worker`): windows never close on their own and are never recycled.
+- **Live by default:** the user follows the model in the app, or in a Blender window if the app is not installed; nothing extra to call and no tokens spent. `hub_view(collection=...)` sets what `hub_screenshot` frames (and what the app's *Follow* button follows). Pass `gui=true` only when the user asks for a real Blender window; the app shows that job too. For a job that already runs without one: `hub_stop_worker(name, token)` (the work is saved), `hub_restart_worker(name, gui=true)`, then `hub_lease` and `hub_note` again.
+- **When you finish:** `hub_release`. A background worker closes by itself (work saved); if it has a window, ask the user before closing it (`hub_stop_worker`): windows never close on their own and are never recycled.
 - **Errors are actionable**: `your lease expired` → `hub_lease(worker, mode=<your original mode>, label=...)` for a new token, then pass `agent_key` in your next `hub_exec` / `hub_turntable` / `hub_export_collection`; `requires a valid lease token ... was RECYCLED ...` → `hub_restore_archive(archive)`; `already exists: resuming it requires its agent_key` → use your key, or `hub_agent_key` with a token that still uses the agent.
 - Never stop or kill a worker another session is using; the hub refuses, so do not try to work around it.
 
@@ -207,7 +208,7 @@ For fully independent tasks (10 different assets), give each agent its own **exc
 | `hub_list_archives` / `hub_restore_archive` | Work archived when a worker was recycled or its name reused; restore it into a new worker with its agent keys. |
 
 ## The app (BlenderHub.exe)
-Opens by itself when an agent starts working (without taking the keyboard from you), or from the **Blender Hub** desktop shortcut. Close it whenever you like: the agents go on, and it does not reopen on its own for 8 hours.
+Optional (see [Install](#install-humans)). Opens by itself when an agent starts working (without taking the keyboard from you), or from the **Blender Hub** desktop shortcut. Close it whenever you like: the agents go on, and it does not reopen on its own for 8 hours.
 
 - **Bench:** one card per job with a live 3D preview, the task, the current step, triangles, parts, RAM and time. The last 24 finished jobs stay, with their last model, until you remove them (*Remove from the bench*; the work itself is not touched).
 - **Model:** click a card. Views: *Texture* (and *Unlit*), *No texture*, *Wireframe* (and *See through*), *Rendered* (Blender's materials under the hub's review light) and *Emissive*. List of parts (new ones green, changed ones amber; hide, isolate, frame), activity log with what each command changed, and the latest photo the agent took.
@@ -227,7 +228,7 @@ Quality is not affected: it is the same Blender. Sheets rendered by the shared r
 | motion test of a 30-bone robot, 110 poses | a script of ~3,600 tokens per model | **~480 tokens** (call + answer), ~20 s |
 
 ## Window mode (optional)
-With `gui=true`, `install.ps1 -Windows` or `BLENDER_HUB_GUI_DEFAULT=1`, the worker is a normal Blender window:
+Without the app, or with `gui=true`, `install.ps1 -Windows` or `BLENDER_HUB_GUI_DEFAULT=1`, the worker is a normal Blender window:
 ```powershell
 python examples\demo_live.py          # opens a Blender window; two agents build a small scene
 python examples\demo_live.py --close  # close it
@@ -275,7 +276,7 @@ Environment variables (set them in the MCP entry's `env`):
 | `BLENDER_HUB_MAX_WINDOWS` | `10` | cap on open windows (they never idle-exit) |
 | `BLENDER_HUB_MODULES` | — | `NAME=PATH;...` Python files preloaded into every `hub_exec` (see Shared modules) |
 | `BLENDER_HUB_OVERLAY` | `1` | live panel in windows (who is working); `0` hides it |
-| `BLENDER_HUB_GUI_DEFAULT` | `0` | `1`: MCP tools open a Blender window unless `gui=false` (the Python API always defaults to background) |
+| `BLENDER_HUB_GUI_DEFAULT` | not set | not set: MCP tools open a Blender window only if the app is not installed; `1`: always unless `gui=false`; `0`: never unless `gui=true` (the Python API always defaults to background) |
 | `BLENDER_HUB_APP` | `1` | open the app when an agent starts working; `0` = only from the shortcut |
 | `BLENDER_HUB_SHARED_RENDER` | `1` | background jobs send their sheets to one shared render worker; `0` = each renders in its own process |
 | `BLENDER_HUB_RENDER_IDLE` | `180` | seconds without a sheet until the shared render worker leaves |

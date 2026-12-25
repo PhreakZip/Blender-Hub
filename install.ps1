@@ -6,6 +6,7 @@
   powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Test
   powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeCode
   powershell -ExecutionPolicy Bypass -File install.ps1 -App       # only the app: BlenderHub.exe + desktop shortcut
+  powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -NoApp   # without the app: a Blender window per session
   powershell -ExecutionPolicy Bypass -File install.ps1 -Check
   powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Uninstall
 #>

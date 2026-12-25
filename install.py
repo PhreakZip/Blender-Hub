@@ -16,11 +16,11 @@ Options:
     --name NAME      MCP server name (default: blender-hub)
     --module N=PATH  load a Python file into every hub_exec as `N`; repeat the flag for several
                      (install.ps1: -Module "K=a.py","L=b.py"), e.g. --module K=C:\kits\kit.py
-    --windows        one full Blender window per session (~2.4 GB RAM + 1.2 GB VRAM each) instead of the
-                     default: background Blenders watched in the Blender Hub app
-    --background     the default since 0.15.0; still accepted
-    --app            only (re)build app\\BlenderHub.exe and its desktop shortcut
-    --no-app         do not build the app (with --uninstall: leave it, e.g. another client still uses the hub)
+    --app            only (re)build app\\BlenderHub.exe and its desktop shortcut (with --uninstall: only remove them)
+    --no-app         do not build the app, which is optional: without it each session opens a Blender window
+                     (with --uninstall: leave it, e.g. another client still uses the hub)
+    --windows        always a Blender window per session (~2.4 GB RAM + 1.2 GB VRAM each), also with the app
+    --background     never a window unless an agent asks for one, also without the app
     --yes            do not ask before writing a config file
 
 Every config file is backed up next to itself (<file>.bak-blender-hub-<timestamp>) before writing.
@@ -128,12 +128,14 @@ def check_blender(path):
 
 
 # ---------------------------------------------------------------- entry
-def server_entry(blender, windows=False, modules=None):
+def server_entry(blender, windows=False, modules=None, background=False):
     env = {"BLENDER_EXE": blender}
     if modules:
         env["BLENDER_HUB_MODULES"] = ";".join(modules)
     if windows:
         env["BLENDER_HUB_GUI_DEFAULT"] = "1"
+    elif background:
+        env["BLENDER_HUB_GUI_DEFAULT"] = "0"
     return {"command": mcp_python(), "args": [HUB], "env": env}
 
 
@@ -163,14 +165,12 @@ def keep_env(old, entry, args):
     changes: BLENDER_EXE, the modules when --module is given, the window mode when --windows/--background is given."""
     old = old if isinstance(old, dict) else {}
     env = dict(old, **entry["env"])
-    if args.background and not args.windows:
-        env.pop("BLENDER_HUB_GUI_DEFAULT", None)
     kept = sorted(k for k in old if k in env and k not in entry["env"])
     if kept:
         say("kept from the previous entry: " + ", ".join(kept), "info")
     if env.get("BLENDER_HUB_GUI_DEFAULT") == "1" and not args.windows:
-        say("BLENDER_HUB_GUI_DEFAULT=1 is still set: agents open a Blender window each. Use --background "
-            "(install.ps1 -Background) to work without windows and watch in the app", "warn")
+        say("BLENDER_HUB_GUI_DEFAULT=1 is still set: agents open a Blender window each, also with the app. Use "
+            "--background (install.ps1 -Background) to work without windows and watch in the app", "warn")
     return dict(entry, env=env)
 
 
@@ -294,6 +294,7 @@ def build_app(shortcut=True):
             cfg = {}
     cfg["python"] = w if os.path.isfile(w) else python
     cfg["state"] = os.environ.get("BLENDER_HUB_STATE") or _state_guess(cfg.get("state"))
+    cfg["app"] = True  # the hub works without windows from now on (hub.app_installed)
     with open(cfg_path, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=1)
     win = os.environ.get("WINDIR", r"C:\Windows")
@@ -372,7 +373,7 @@ def smoke_test(blender, windows=False):
         assert tt.get("ok") and os.path.exists(tt["result"]["sheet"]), tt
         h.stop_worker(w, token=tok)
         say(f"smoke test passed in {time.time() - t0:.1f}s (worker start, exec, measure, turntable, stop)", "ok")
-        if windows:  # asked for windows: check that they work on this machine
+        if windows:  # agents will open windows: check that they work on this machine
             t1 = time.time()
             try:
                 h.start_worker("install-test-window", gui=True, wait=60)
@@ -384,8 +385,8 @@ def smoke_test(blender, windows=False):
                 log = os.path.join(tempfile.gettempdir(), "blender-hub-install-window-test.log")
                 with __import__("contextlib").suppress(OSError):
                     shutil.copyfile(os.path.join(state, "install-test-window.log"), log)
-                say(f"a Blender WINDOW could not be opened here ({e!s:.200}). Re-run without --windows: agents then "
-                    f"work in the background and you watch them in the app. Window log: {log}", "warn")
+                say(f"a Blender WINDOW could not be opened here ({e!s:.200}). Install the app (run again without "
+                    f"--windows and --no-app): agents then work in the background and you watch them there. Window log: {log}", "warn")
         h.kill_all_unsafe()  # the throwaway folder's own processes: the shared render worker too
         for _ in range(50):
             shutil.rmtree(state, ignore_errors=True)
@@ -423,7 +424,7 @@ def main():
 
     check_platform()
     if args.app:
-        build_app()
+        remove_app() if args.uninstall else build_app()
         return
     if args.uninstall:  # removing must work even if Blender is gone
         entry = {"command": sys.executable, "args": [HUB], "env": {}}  # removal matches by name: no stdio probe
@@ -441,12 +442,13 @@ def main():
             if not os.path.isfile(path):
                 fail(f"--module file not found: {path}")
             mods.append(f"{name}={path}")
-        entry = server_entry(blender, args.windows, mods)
+        entry = server_entry(blender, args.windows, mods, args.background)
     if args.check:
         say("check only: nothing was changed", "ok")
         return
     if args.test and not args.uninstall:  # test first: register only a hub that works
-        smoke_test(blender, args.windows)
+        have = os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe"))
+        smoke_test(blender, args.windows or args.no_app and not args.background and not have)
     did = False
     if args.claude_desktop:
         do_claude_desktop(args, entry)
@@ -461,6 +463,10 @@ def main():
         remove_app()
     elif did and not args.no_app:
         build_app()
+    elif did and not args.uninstall and not args.windows and not args.background:
+        say("the app is still installed from before: agents work without windows. To go back to a Blender window per session: "
+            "install.ps1 -App -Uninstall" if os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe")) else
+            "without the app each session opens a Blender window. To add it later: install.ps1 -App", "info")
     if args.print_entry or not (did or args.test or args.uninstall):
         print(json.dumps({"mcpServers": {args.name: entry}}, indent=2))
         if not did:

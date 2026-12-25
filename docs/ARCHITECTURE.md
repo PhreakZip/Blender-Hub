@@ -58,7 +58,7 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
 - A client installed from the Microsoft Store virtualises `%LOCALAPPDATA%` for its children, so the hub writes the real state path to `app/launcher.json` for `BlenderHub.exe`, which the user starts from outside.
 
 ## Window mode
-- Optional for the MCP tools (`gui=true`, or `BLENDER_HUB_GUI_DEFAULT=1`): each session gets its own Blender window. The Python API defaults to background. Windows never idle-exit and are never recycled, so they have their own cap (`BLENDER_HUB_MAX_WINDOWS`, 10); the mode is stored in `autosave/<name>/meta.json` so restart, kill and restore keep it (modes written before 0.15, when every session got a window, are ignored).
+- The default of the MCP tools when the app is not installed (`hub.app_installed()`: `BlenderHub.exe`, or `"app": true` in `launcher.json` where it could not be compiled; asked on every call), so the user always has something to watch. With the app only on request (`gui=true`, or `BLENDER_HUB_GUI_DEFAULT=1`): each session gets its own Blender window. The Python API defaults to background. Windows never idle-exit and are never recycled, so they have their own cap (`BLENDER_HUB_MAX_WINDOWS`, 10); the mode is stored in `autosave/<name>/meta.json` so restart, kill and restore keep it (modes written before 0.15, when every session got a window, are ignored).
 - The UI is protected in four ways:
   - the user's Edit/Sculpt mode is exited before agent commands;
   - an autosave runs ~5 s after any change, including manual edits, but not during playback or selection-only changes;
