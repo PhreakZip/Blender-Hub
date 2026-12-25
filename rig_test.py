@@ -1167,7 +1167,7 @@ class Judge:
         if ways and len(n):  # a handle on one side tilts the long axis: the hole runs square to the flat face it goes through
             same = n[np.abs(n @ ways[0]) > 0.985]
             if len(same) and np.abs(same @ same[0]).min() > 0.9999:
-                ways = [same[0]]
+                ways = [same[0]] + (ways if abs(float(same[0] @ ways[0])) < 0.9999 else [])  # a barrel that leans slides along itself
         for x in n:
             if len(ways) < 4 and all(abs(x @ y) < 0.985 for y in ways):
                 ways.append(x)
@@ -1184,6 +1184,9 @@ class Judge:
                         at = (p[s] - c) @ ax * w
                         sec = np.stack([(p[s] - c) @ e, (p[s] - c) @ g], 1)
                         mouths.append([w, float(at.min()), float(at.max()), sec, sec])
+                for x in list(mouths):  # rounding: only some edges of a level end leave a mark
+                    if len(mouths) == 2 and abs(float((z * x[0]).max()) - x[2]) <= 2 * tol:
+                        mouths = [y for y in mouths if y is not x]
                 if len(mouths) == 1:  # the other end may be level with the surface: it comes out there
                     w = -mouths[0][0]
                     top = float((z * w).max())
@@ -1293,14 +1296,14 @@ class Judge:
             return False
 
         def outline(z, w, at):
-            """The section of the part at rest at this height (a hair inside), moved to where it went in."""
+            """The section of the part at rest at this height (a hair inside), turned with it and moved to where it went in."""
             t = src.home[src.lt[src.isl == si]]
             s = t @ h["ax"] - h["z"] - (z - w * 2 * self.tol)
             got = []
             for a, b in ((0, 1), (1, 2), (2, 0)):
                 e = np.nonzero(s[:, a] * s[:, b] < 0)[0]
                 got.append(t[e, a] + (t[e, b] - t[e, a]) * (s[e, a] / (s[e, a] - s[e, b]))[:, None])
-            got = np.concatenate(got)
+            got = _apply(rel, np.concatenate(got))
             return list(got + h["ax"] * ((at - got) @ h["ax"])[:, None])
 
         def fits(m, x, rim=False):
@@ -1325,9 +1328,10 @@ class Judge:
                 bad = np.nonzero((seen(x)[1] * w > low - self.tol) & (deep > self.tol))[0]
                 into, fine = [], []
                 for n in bad[np.argsort(-deep[bad])][:: max(1, len(bad) // 40)]:
-                    if not _inside(solid, Vector(y[n]), far):
+                    v = Vector(y[n] + h["ax"] * w * 2 * self.tol)  # from a hair back: it may have come as far as the other surface
+                    if not _inside(solid, v, far):
                         continue
-                    out = solid.ray_cast(Vector(y[n]), Vector(h["ax"] * w), far)[0]  # where it went in
+                    out = solid.ray_cast(v, Vector(h["ax"] * w), far)[0]  # where it went in
                     if out is None:
                         continue
                     out = np.array(out)[None]
@@ -1655,9 +1659,10 @@ class Judge:
                 if out.all():
                     continue
                 g = part, x
-                if (g, two) not in self.samples:
-                    self.samples[g, two] = self._hides(g, two, near)
-                if self.samples[g, two]:
+                free = tuple(y for y in two if y[0] != part and not self._pinned(y[0], part, F))
+                if (g, two, free) not in self.samples:
+                    self.samples[g, two, free] = self._hides(g, two, near, free)
+                if self.samples[g, two, free]:
                     skin[left[~out & thin]] = True
                     left, q = left[out], q[out]
                     if not len(left):
@@ -1692,11 +1697,35 @@ class Judge:
             free, of = free[~shut], of[~shut]
         return np.bincount(of, minlength=len(pts)) / n
 
-    def _hides(self, g, two, near):
+    def _outside(self, x):
+        """Is no corner of (part, loose solid) inside a solid of another part at rest?"""
+        if ("out", x) not in self.samples:
+            P = self.m.parts
+            q, far = P[x[0]].home[P[x[0]].isl_verts[x[1]]], 1e3 * self.m.diag + 1
+            q = q[:: max(1, len(q) // 60)]
+            self.samples["out", x] = not any(
+                (p.tree(y, p.home, True).find_nearest(v)[3] or 0.0) > self.tol and _inside(p.tree(y, p.home, True), Vector(v), far)
+                for n, p in enumerate(P) if n != x[0]
+                for y in np.nonzero(((self._boxes(p)[0] <= q.max(0)) & (self._boxes(p)[1] >= q.min(0))).all(1) & p.closed)[0].tolist()
+                for v in q[((q >= self._boxes(p)[0][y]) & (q <= self._boxes(p)[1][y])).all(1)].tolist())
+        return self.samples["out", x]
+
+    def _pinned(self, a, b, F):
+        """Neighbours that only turned about their joint: a block may sink into the next one there. (Skin is not judged.)"""
+        if F[a] is None or F[b] is None:
+            return True
+        at = self.m.joint(self.m.parts[a], self.m.parts[b], self.m.rest_m)
+        return at is not None and float(np.linalg.norm(_apply(F[a], at[0][None]) - _apply(F[b], at[0][None]))) <= 2 * self.tol
+
+    def _hides(self, g, two, near, free):
         P = self.m.parts
         shell = P[g[0]].isl_verts[g[1]]
         if self.m.glass[P[g[0]].verts[shell]].mean() > 0.5:
             return False
+        for x in free:  # what was in the open at rest and went in whole is a fault, whatever covers it now
+            a, b = sorted((x, g))
+            if self.fits.get((a[0], b[0], a[1], b[1]), (0,))[0] <= self.tol and self._outside(x):
+                return False
         v = P[g[0]].home[shell]
         lo, hi, ok, full = v.min(0), v.max(0), False, 0
         for x, other in (two, two[::-1]):

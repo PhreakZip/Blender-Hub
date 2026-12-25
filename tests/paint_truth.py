@@ -191,12 +191,20 @@ def blender(m):
     return np.nan_to_num(a).reshape(Q, Q, -1)[..., :3]
 
 
+def take(a, at, axis):
+    """The rows or columns of a repeating image at these places, as a texture unit reads them."""
+    p = at * a.shape[axis] - .5
+    i = np.floor(p).astype(np.int64)
+    f = (p - i).astype(np.float32).reshape([-1 if x == axis else 1 for x in range(3)])
+    return a.take(i % a.shape[axis], axis) * (1 - f) + a.take((i + 1) % a.shape[axis], axis) * f
+
+
 def app(m):
     """What app/static/gl.js computes from the exported material: base colour, what a glow leaves of it, the glow, the cut."""
     B = {}
     X._STALE[0], X._SPENT[0] = False, 0.0
-    X._PIXELS.clear()
-    X._IMG_AT.clear()
+    for some in (X._PIXELS, X._IMG_AT, X._SEEN, X._AGED, X._LAST):
+        some.clear()
     d = X._Mat(m, set(), B).read()
     q = (np.arange(Q) + .5) / Q
 
@@ -207,7 +215,7 @@ def app(m):
         a = np.frombuffer(b[12:], np.uint8).reshape(*struct.unpack("<2I", b[4:12])[::-1], 4) / 255.
         c = a[..., :3] if L.get("lin") else np.where(a[..., :3] <= .04045, a[..., :3] / 12.92, ((a[..., :3] + .055) / 1.055) ** 2.4)
         s = L.get("xf", [0, 0, 0, 1, 1])
-        c = LP._take(LP._take(c.astype(np.float32), q * s[4] + s[1], 0, True, False), q * s[3] + s[0], 1, True, False)
+        c = take(take(c.astype(np.float32), q * s[4] + s[1], 0), q * s[3] + s[0], 1)
         c = c[..., ["rgb".index(L["ch"])] * 3] if L.get("ch") else c
         return 1 - c if L.get("inv") else c
 
@@ -306,6 +314,7 @@ known, ids = set(X._PAINTED and [h[0] for h in X._PAINTED.values()]) | {h[1] for
 for _ in range(2):
     B, t0 = {}, time.perf_counter()
     X._SPENT[0] = 0.0
+    X._SEEN.clear()
     ids.append(X._Mat(m, known, B).read())
     again = time.perf_counter() - t0
 result = {"trees": trees, "cases": cases, "again": again, "same": ids[0] == ids[1] and not B}

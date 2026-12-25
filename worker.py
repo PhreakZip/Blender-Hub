@@ -621,6 +621,8 @@ def _targets(req):
         hidden = {o.name for o in obs if not o.visible_get()}
         if hidden:
             parts, doubt, both, cut = _sources(obs + also)
+            if doubt & hidden - parts:
+                parts |= _seen_through(obs + also, doubt)
             few = lambda some: ", ".join(sorted(some)[:4]) + ("..." if len(some) > 4 else "")
             both, cut, told = both & hidden - parts, cut & hidden & parts, []
             if both:
@@ -629,11 +631,15 @@ def _targets(req):
                 told.append(f"left out as cutters: {few(cut)}; name them in objects= to draw them")
             if told:
                 req["_told"] = "; ".join([x for x in (req.get("_told"),) if x] + told)
-            if doubt & hidden - parts:
-                parts |= _seen_through(obs + also, doubt)
             obs = [o for o in obs if o.name not in hidden or o.name not in parts]
     if not obs and not also:
         raise ValueError("no mesh objects in target")
+    left = set()  # a window that cuts its wall may look like a cutter: say so
+    for o, k, v in reversed(_open_kits(obs + also, left)):
+        setattr(o, k, v)
+    left -= {o.name for o in obs}
+    if left:
+        req["_told"] = "; ".join([x for x in (req.get("_told"),) if x] + [f"left out of its kit as cutters: {', '.join(sorted(left)[:4])}{'...' if len(left) > 4 else ''}; name them in objects= too, to draw them"])
     return obs, also
 
 
@@ -644,9 +650,10 @@ def _bare(o):
         and (c.dimensions == "3D" or c.fill_mode == "NONE") and not (c.bevel_mode == "OBJECT" and c.bevel_object)
 
 
-def _open_kits(users):
+def _open_kits(users, left=None):
     """What renders draw of the collections these objects instance is drawn in the viewport too, which measures and makes the wires;
-    and flags set on everything of a hidden model, its kit included, do not empty it. -> [(object or collection, flag, value)]"""
+    and flags set on everything of a hidden model, its kit included, do not empty it. -> [(object or collection, flag, value)]
+    left: takes the names of the parts of a hidden kit that stay hidden because they cut others."""
     saved, seen, todo = [], set(), [(o, o.hide_render or bool(o.users_collection) and all(c.hide_render for c in o.users_collection)) for o in users]
 
     def put(x, k):
@@ -690,7 +697,11 @@ def _open_kits(users):
             for p in parts:
                 if whole and own and p not in cuts:
                     put(p, "hide_render")
+                elif whole and own and left is not None:
+                    left.add(p.name)
                 elif whole and p in dull:
+                    if left is not None and not p.hide_render:
+                        left.add(p.name)
                     for k in ("hide_render", "hide_viewport"):
                         if not getattr(p, k):
                             saved.append((p, k, False))
@@ -784,6 +795,9 @@ def _seen_through(obs, names):
         for o, k, _ in off:
             setattr(o, k, False)
         off += _open_kits(obs)
+        for o, k, _ in off:  # the cutters of a kit too: they are its parts, not models of their own
+            if k == "hide_viewport":
+                o.hide_viewport = False
         for o in obs:
             sc.collection.objects.link(o)
         vl = sc.view_layers[0]
@@ -2338,7 +2352,14 @@ def _wire_copies(obs, tag, size, rig, scene_cam=False, instances=(), px=None):
                 wo.material_slots[j].link = "OBJECT"
                 wo.material_slots[j].material = slot.material
         md = wo.modifiers.new("wire", "WIREFRAME")
-        md.thickness = thick
+        if px and len(me.edges):  # a dense model far away: wires wider than its faces would turn them inside out
+            e, v = np.empty(len(me.edges) * 2, np.int32), np.empty(len(me.vertices) * 3, np.float32)
+            me.edges.foreach_get("vertices", e)
+            me.vertices.foreach_get("co", v)
+            v = v.reshape(-1, 3)[e.reshape(-1, 2)]
+            md.thickness = min(thick, 0.5 * float(np.median(np.linalg.norm(v[:, 0] - v[:, 1], axis=1))) or thick)
+        else:
+            md.thickness = thick
         md.use_relative_offset = False
         sc.collection.objects.link(wo)
         out.append((wo, me))
@@ -3892,7 +3913,7 @@ def dispatch(req):
 # happens BETWEEN commands (after the answer went out) or where the script itself calls refresh().
 LIVE_CV = threading.Condition()
 LIVE_PUB = {"until": 0.0, "gap": 0.25, "pending": False, "seq": 0, "epoch": f"{os.getpid()}-{int(time.time())}",
-            "manifest": None, "blobs": {}, "known": set(), "last": 0.0, "cost": 0.0, "skipped": 0, "info": {}, "error": None,
+            "manifest": None, "blobs": {}, "known": set(), "last": 0.0, "cost": 0.0, "paint": 0.0, "skipped": 0, "info": {}, "error": None,
             "fresh": False, "paused": False, "old_ids": set()}
 _LIVE_MOD = None
 
@@ -3941,7 +3962,7 @@ def _publish(mid=False):
     if mid:
         if LIVE["in"] or now - P["last"] < max(0.25, 10 * P["cost"]):
             return
-    elif not P["pending"] or now - P["last"] < max(P["gap"], 4 * P["cost"]):
+    elif not P["pending"] or now - P["last"] < (max(0.1, P["paint"]) if P["pending"] == 2 else max(P["gap"], 4 * P["cost"])):  # 2: only pictures are left to paint
         return
     if LIVE["rendering"] or LIVE["loading"] or np is None:
         return
@@ -3966,12 +3987,12 @@ def _publish(mid=False):
             known = set(P["known"])
         # another command waiting: let it go first (a few times at most, then finish the pass)
         stop = (lambda: False) if mid or P["skipped"] >= 3 else (lambda: not JOBS.empty())
-        out = _LIVE_MOD.export(known, _agent_of, stop)
+        out = _LIVE_MOD.export(known, _agent_of, stop, (lambda: True) if mid else (lambda: not JOBS.empty()))
         if out is None:
             P["skipped"] += 1
             return
         P["skipped"] = 0
-        manifest, blobs, stale = out  # stale: a painted image was read a moment ago, look again soon
+        manifest, blobs, stale = out  # stale: a painted image was read a moment ago or pictures are left to paint, look again soon
         manifest["view"] = dict(VIEW)
         manifest["posing"] = str(LIVE.get("progress") or "").startswith("testing motion")
         if not fresh and not blobs and P["error"] is None \
@@ -3996,10 +4017,11 @@ def _publish(mid=False):
             LIVE_CV.notify_all()
     finally:
         LIVE["in"] = was_in
-        P["cost"], P["last"] = time.perf_counter() - t0, time.time()
+        P["paint"] = _LIVE_MOD.spent() if _LIVE_MOD else 0.0
+        P["cost"], P["last"] = max(time.perf_counter() - t0 - P["paint"], 0.0), time.time()
         if mid:
             with EXEC_GUARD:
-                EXEC_STATE["deadline"] += P["cost"]
+                EXEC_STATE["deadline"] += P["cost"] + P["paint"]
 
 
 def _agent_of(ob):

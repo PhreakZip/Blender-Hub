@@ -5,16 +5,17 @@ inside a mix, hue, levels, channels) is computed here with numpy, node by node, 
 the surface or a pattern (noise, ambient occlusion, fresnel) count as their usual value and are named in `approx`.
 Only reads the file. Raises CannotPaint when one picture cannot say it: vertex colours, or images that repeat differently.
 """
-import math
-
 import bpy
 import numpy as np
 
 SIZE = 1024            # longest side of the picture
-MOST_PIXELS = 4096 ** 2  # of one image that is read
+ROWS = 48              # computed at a time: small enough to stay in the processor's cache, and to stop when a command waits
+MOST_PIXELS = 4096 ** 2  # of one float or unsaved image that is read
 LUMA = np.array([0.2126, 0.7152, 0.0722], np.float32)
 _BYTE = np.arange(256, dtype=np.float32) / 255
 _LIN = np.where(_BYTE <= 0.04045, _BYTE / 12.92, ((_BYTE + 0.055) / 1.055) ** 2.4).astype(np.float32)
+_TO_SRGB = np.arange(65536, dtype=np.float64) / 65535
+_TO_SRGB = np.rint(np.where(_TO_SRGB <= 0.0031308, _TO_SRGB * 12.92, 1.055 * _TO_SRGB ** (1 / 2.4) - 0.055) * 255).astype(np.uint8)
 _SKIP = {p.identifier for p in bpy.types.Node.bl_rna.properties} - {"mute"}
 PROCEDURAL = {"ShaderNodeAmbientOcclusion": 1.0, "ShaderNodeFresnel": 0.1, "ShaderNodeLayerWeight": 0.3}  # else 0.5
 KNOWN = {"ShaderNode" + x for x in ("Mix", "MixRGB", "ValToRGB", "Math", "MapRange", "Clamp", "Invert", "SeparateColor", "CombineColor", "RGBToBW",
@@ -23,6 +24,10 @@ KNOWN = {"ShaderNode" + x for x in ("Mix", "MixRGB", "ValToRGB", "Math", "MapRan
 
 class CannotPaint(Exception):
     pass
+
+
+class Later(Exception):
+    """A command waits: go on in the next pass."""
 
 
 def srgb(x):
@@ -93,7 +98,8 @@ def _hsv(c):
 
 def _rgb(c):
     h, s, v = c[..., 0:1] * 6, c[..., 1:2], c[..., 2:3]
-    k = np.clip(np.abs((h + np.array([0, 4, 2], np.float32)) % 6 - 3) - 1, 0, 1)
+    k = h + np.array([0, 4, 2], np.float32)
+    k = np.clip(np.abs(np.where(k >= 6, k - 6, k) - 3) - 1, 0, 1)
     return v * (1 - s + s * k)
 
 
@@ -136,80 +142,131 @@ def _math(op, a, b, c):
     return None if f is None else np.nan_to_num(np.asarray(f(), np.float32))
 
 
-def _pixels(im, k, w, h, cache):
-    """The image as linear floats (rows from the bottom), averaged down towards w x h."""
-    iw, ih = im.size
-    if not iw or not ih or iw * ih > MOST_PIXELS:
-        raise CannotPaint
-    sx, sy = max(1, iw // max(w, 1)), max(1, ih // max(h, 1))
-    key = (k, sx, sy)
-    if key not in cache:
-        had = im.has_data
+def _shrink(a, kx, ky):
+    """Every kx-th column and ky-th row, each the mean of four places."""
+    if kx <= 1 and ky <= 1:
+        return np.array(a)
+    h, w = a.shape[0] // ky, a.shape[1] // kx
+    big = np.uint16 if a.dtype == np.uint8 else a.dtype
+    s = sum(a[y::ky, x::kx][:h, :w].astype(big) for y in (0, ky // 2) for x in (0, kx // 2))
+    return ((s + 2) // 4).astype(np.uint8) if a.dtype == np.uint8 else s / 4
+
+
+def read_image(im, most):
+    """(rows from the bottom, columns, 4) as bytes or, from a float image, as floats; at most `most` long; and the real size.
+    A clean file is decoded aside: the image of the file stays as loaded, or as not loaded, as it was."""
+    if not im.is_dirty and (im.packed_file is not None or im.source == "FILE" and im.filepath):
+        import imbuf
+        b = None
+        if hasattr(imbuf.types.ImBuf, "with_buffer"):  # Blender 5
+            try:
+                b = imbuf.load_from_buffer(im.packed_file.data) if im.packed_file is not None else imbuf.load(bpy.path.abspath(im.filepath, library=im.library))
+            except (OSError, ValueError, RuntimeError):
+                b = None
+        if b is not None:
+            try:
+                if b.buffer_type == "BYTE":
+                    w, h = b.size
+                    k = max(1, -(-max(w, h) // most))
+                    with b.with_buffer() as m:
+                        return _shrink(np.asarray(m), k, k), (w, h)
+            finally:
+                b.free()
+    had = im.has_data
+    try:
+        w, h = im.size
         ch = im.channels
-        a = np.empty(iw * ih * ch, np.float32)
+        if not w or not h or w * h > MOST_PIXELS:
+            return None, (w, h)
+        a = np.empty(w * h * ch, np.float32)
         im.pixels.foreach_get(a)
-        if not had and not im.is_dirty:
+        k = max(1, -(-max(w, h) // most))
+        a = _shrink(np.nan_to_num(a.reshape(h, w, ch)), k, k)
+        out = np.ones((*a.shape[:2], 4), np.float32)
+        n = min(ch, 4)
+        out[..., :n] = a[..., :n]
+        if ch < 3:
+            out[..., 1] = out[..., 2] = out[..., 0]
+        return out if im.is_float else np.rint(out.clip(0, 1) * 255).astype(np.uint8), (w, h)
+    finally:
+        if not had and not im.is_dirty and im.source == "FILE":
             im.buffers_free()
-        a = a.reshape(ih, iw, ch)
-        out = np.ones((ih // sy, iw // sx, 4), np.float32)
-        flat = im.colorspace_settings.name in ("Non-Color", "Raw", "Linear Rec.709") or im.is_float
-        for i in range(4):
-            if i == 3 and ch < 4:
-                break
-            x = a[..., i if ch >= 3 else 0]
-            if i < 3 and not flat:
-                x = _LIN[np.rint(np.nan_to_num(x).clip(0, 1) * 255).astype(np.uint8)]
-            x = x[:out.shape[0] * sy, :out.shape[1] * sx]
-            out[..., i] = x if sx == sy == 1 else x.reshape(out.shape[0], sy, out.shape[1], sx).mean((1, 3))
-        cache[key] = np.nan_to_num(out)
-    return cache[key]
 
 
-def _take(a, at, axis, wrap, near):
-    """The rows or columns of an image at these places (0..1)."""
-    n = a.shape[axis]
+def _places(at, n, wrap, near):
+    """[(rows or columns of an image of n, weight)] that make up these places (0..1)."""
     p = at * n - (0 if near else 0.5)
-    i = np.floor(p).astype(np.int64)
+    i = np.floor(p + 1e-6).astype(np.int64)
+    f = np.maximum(p - i, 0).astype(np.float32)
 
-    def pick(j):
-        return a.take(j % n if wrap else j.clip(0, n - 1), axis)
-    if near or n == 1:
-        return pick(i)
-    f = (p - i).astype(np.float32).reshape([-1 if x == axis else 1 for x in range(3)])
-    return pick(i) if not f.any() else pick(i) * (1 - f) + pick(i + 1) * f
+    def some(j):
+        j = j % n if wrap else j.clip(0, n - 1)
+        return slice(int(j[0]), int(j[-1]) + 1) if len(j) == j[-1] - j[0] + 1 and (np.diff(j) == 1).all() else j
+    return [(some(i), None)] if near or n == 1 or f.max() < 1e-4 else [(some(i), 1 - f), (some(i + 1), f)]
 
 
 class Paint:
-    """images: {pointer of the image node: {"id", "xf", "ext", "near"}} as live_export.py reads them."""
+    """images: {pointer of the image node: {"id", "xf", "ext", "near"}} as live_export.py reads them. busy(): somebody waits."""
 
-    def __init__(self, socks, images, cache):
-        self.images, self.cache, self.done, self.approx = images, cache, {}, set()
+    def __init__(self, socks, images, busy=None):
+        self.images, self.busy, self.done, self.approx, self.read, self.small, self.rows = images, busy, {}, set(), {}, {}, slice(0, 1)
         nodes = upstream(socks)
         if len(nodes) > 60 or any(n.bl_idname in ("ShaderNodeVertexColor", "ShaderNodeAttribute") for n in nodes):
             raise CannotPaint
-        pics = [n for n in nodes if n.bl_idname == "ShaderNodeTexImage" and not n.mute and n.image]
-        if not pics:
-            self.w = self.h = 1
+        self.pics = [n for n in nodes if n.bl_idname == "ShaderNodeTexImage" and not n.mute and n.image]
+        self.most = SIZE if len(nodes) <= 20 else SIZE // 2
+        self.place, self.w, self.h, self.own = {}, 1, 1, True
+        if not self.pics:
             return
-        spots = {(tuple(images[n.as_pointer()]["xf"]), images[n.as_pointer()]["ext"]) for n in pics}
+        spots = {(tuple(images[n.as_pointer()]["xf"]), images[n.as_pointer()]["ext"]) for n in self.pics}
         xf, ext = next(iter(spots))
         self.own = len(spots) == 1  # all lie on the surface in the same way: the picture lies there like them
         if self.own:
             if ext == "clip":
                 raise CannotPaint
-            self.place = {"xf": list(xf)} if xf != (0, 0, 0, 1, 1) else {}
+            if xf != (0, 0, 0, 1, 1):
+                self.place["xf"] = list(xf)
             if ext:
                 self.place["ext"] = ext
-            self.w, self.h = (max(n.image.size[i] for n in pics) for i in (0, 1))
-        else:  # different repeats: one square holds them when each comes round a whole number of times
-            if any(e or abs(x[2]) > 1e-5 or any(abs(v - round(v)) > 1e-4 or not round(v) for v in x[3:]) for x, e in spots):
-                raise CannotPaint
-            self.place = {}
-            self.w, self.h = (max(n.image.size[i] * abs(images[n.as_pointer()]["xf"][3 + i]) for n in pics) for i in (0, 1))
-        k = min(1.0, (SIZE if len(nodes) <= 20 else SIZE // 2) / max(self.w, self.h, 1))
-        self.w, self.h = max(1, round(self.w * k)), max(1, round(self.h * k))
-        if all(images[n.as_pointer()]["near"] for n in pics):
+        elif any(e or abs(x[2]) > 1e-5 or any(abs(v - round(v)) > 1e-4 or not round(v) for v in x[3:]) for x, e in spots):
+            raise CannotPaint  # else one square holds them: each comes round a whole number of times
+        if all(images[n.as_pointer()]["near"] for n in self.pics):
             self.place["near"] = True
+
+    def load(self, read):
+        """read(image, id) -> what read_image gives."""
+        for n in self.pics:
+            if self.busy and self.busy():
+                raise Later
+            self.read[n.as_pointer()] = got = read(n.image, self.images[n.as_pointer()]["id"])
+            if got[0] is None:
+                raise CannotPaint
+        xf = {n.as_pointer(): [1, 1] if self.own else self.images[n.as_pointer()]["xf"][3:] for n in self.pics}
+        self.w, self.h = (max(self.read[p][1][i] * abs(x[i]) for p, x in xf.items()) for i in (0, 1))
+        k = min(1.0, self.most / max(self.w, self.h, 1))
+        self.w, self.h = max(1, round(self.w * k)), max(1, round(self.h * k))
+
+    def picture_of(self, get, data, peak):
+        """(rows, columns, RGBA) bytes of what get(self) computes, and by what they must be multiplied. data: linear (a mask, a roughness)."""
+        out, top, held = np.full((self.h, self.w, 4), 255, np.uint8), 1.0, []
+
+        def put(rows, a):
+            out[rows, :, :3] = np.rint(a * 255) if data else _TO_SRGB[(a * 65535 + 0.5).astype(np.uint16)]
+        for y in range(0, self.h, ROWS):
+            if self.busy and self.busy():
+                raise Later
+            self.rows = slice(y, min(y + ROWS, self.h))
+            self.done.clear()
+            a = np.maximum(get(self), 0)
+            if peak:  # a glow may be brighter than white
+                top = max(top, float(a.max()))
+                held.append((self.rows, a))
+            else:
+                put(self.rows, np.minimum(a, 1))
+        for rows, a in held:
+            put(rows, np.minimum(a / top, 1))
+        self.done.clear()
+        return out, top
 
     def val(self, sock):
         a = self.at(sock)
@@ -244,14 +301,28 @@ class Paint:
         return np.full((1, 1, 1), PROCEDURAL.get(nd.bl_idname, 0.5), np.float32)
 
     def picture(self, nd, out):
-        if not nd.image:
-            return np.zeros((1, 1, 1), np.float32)
+        if not nd.image:  # as Blender shows a missing one
+            return np.array([1.0] if out.name == "Alpha" else [1, 0, 1], np.float32).reshape(1, 1, -1)
         d = self.images[nd.as_pointer()]
         lx, ly, _, sx, sy = (0, 0, 0, 1, 1) if self.own else d["xf"]
-        a = _pixels(nd.image, d["id"], math.ceil(self.w / abs(sx)), math.ceil(self.h / abs(sy)), self.cache)
-        u, v = ((np.arange(n) + 0.5) / n * s + o for n, s, o in ((self.w, sx, lx), (self.h, sy, ly)))
-        a = _take(_take(a, v, 0, not d["ext"], d["near"]), u, 1, not d["ext"], d["near"])
-        return a[..., 3:4] if out.name == "Alpha" else a[..., :3]
+        p = nd.as_pointer()
+        if p not in self.small:
+            a = self.read[p][0]
+            kx, ky = (max(1, int(n * abs(s) / m + 1e-6)) for n, m, s in ((a.shape[1], self.w, sx), (a.shape[0], self.h, sy)))
+            self.small[p] = np.ascontiguousarray(_shrink(a, kx, ky) if kx > 1 or ky > 1 else a)
+        a = self.small[p]
+        n, u, v = a.shape, *((np.arange(n) + 0.5) / n * s + o for n, s, o in ((self.w, sx, lx), (self.h, sy, ly)))
+        alpha, whole = slice(3, 4) if out.name == "Alpha" else slice(0, 3), 0
+        table = None if a.dtype != np.uint8 else _BYTE if d["data"] or out.name == "Alpha" else _LIN
+        a = a if table is None else a.view(np.uint32)  # a pixel at a time
+        for y, fy in _places(v[self.rows], n[0], not d["ext"], d["near"]):
+            for x, fx in _places(u, n[1], not d["ext"], d["near"]):
+                c = a[y][:, x]
+                c = c[..., alpha] if table is None else table[np.ascontiguousarray(c).view(np.uint8).reshape(*c.shape[:2], 4)[..., alpha]]
+                f = 1 if fx is None else fx[None, :, None]
+                f = f if fy is None else f * fy[:, None, None]
+                whole = whole + c * f
+        return whole
 
     def ramp(self, nd, out):
         r, src = nd.color_ramp, source(nd.inputs[0])
@@ -339,14 +410,6 @@ class Paint:
             h, s, v, f = (self.val(nd.inputs[k]) for k in ("Hue", "Saturation", "Value", "Factor" if "Factor" in nd.inputs else "Fac"))
             c = np.broadcast_to(self.at(nd.inputs["Color"]), (*self.at(nd.inputs["Color"]).shape[:2], 3))
             q = _hsv(c)
-            q = np.concatenate(np.broadcast_arrays((q[..., 0:1] + h + 0.5) % 1, (q[..., 1:2] * s).clip(0, 1), q[..., 2:3] * v), -1)
+            q = np.concatenate(np.broadcast_arrays(q[..., 0:1] + h + 0.5 - np.floor(q[..., 0:1] + h + 0.5), (q[..., 1:2] * s).clip(0, 1), q[..., 2:3] * v), -1)
             return np.maximum(c + (_rgb(q) - c) * f, 0)
         return self.usual(nd, out)
-
-
-def rgba8(a, data, w, h):
-    """(rows, columns, 1 or 3) linear -> RGBA bytes; data: keep it linear (a mask, a roughness)."""
-    a = np.broadcast_to(a, (h, w, a.shape[-1]))
-    out = np.full((h, w, 4), 255, np.uint8)
-    out[..., :3] = np.rint((a.clip(0, 1) if data else srgb(a)) * 255)
-    return out

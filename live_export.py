@@ -1,6 +1,6 @@
 """Live model export for the Blender Hub app. Imported by worker.py the first time the app watches a worker.
 
-export(known, agent_of, stop) -> (manifest, blobs, stale) on Blender's main thread, between commands.
+export(known, agent_of, stop, busy) -> (manifest, blobs, more) on Blender's main thread, between commands.
 
 - The manifest lists what is visible (evaluated: modifiers, Geometry Nodes, instances) with its transform, materials
   and the id of its geometry. Geometry and images are content-addressed blobs: only ids the app does not have yet
@@ -33,11 +33,19 @@ MAX_IMAGE = 2048
 VERT = np.dtype([("p", "<f4", 3), ("n", "<i2", 4), ("uv", "<f4", 2), ("c", "u1", 4)])
 _IMG = {}       # image key -> (stamp, id): avoids hashing the same pixels on every publish
 _IMG_AT = {}    # image name -> time of the last read of unsaved pixels
-_STALE = [False]  # this pass reused pixels read less than a second ago, or left pictures to paint: another pass must follow
-_PAINTED = {}   # what a tree of nodes computes -> (blob id, its highest value)
-_PIXELS = {}    # images read for painting, during one pass
+_STALE = [False]  # this pass reused pixels read less than a second ago: another pass must follow
+_SEEN = {}      # image -> id, during one pass
+_AGED = set()   # ids of this pass whose pixels may be older than the image
+# painting (live_paint.py)
+_PAINTED = {}   # what a tree of nodes computes -> (blob id, its highest value, what is only approximate)
+_READY = {}     # painted pictures that no finished pass has carried away yet
+_LAST = {}      # input of a material -> its last painted leaf, shown until the new one is there
+_PIXELS = {}    # image id -> its pixels, small, while there is something left to paint
+_MORE = [False]  # pictures are left for the next pass
 _SPENT = [0.0]  # seconds painted in this pass
-MAX_PAINT_S = 0.5
+_BUSY = [lambda: False]
+MAX_PAINT_S = 0.3
+MAX_PIXELS = 64_000_000  # bytes in _PIXELS
 
 
 class _All:
@@ -209,14 +217,23 @@ def _magic(b):
 
 def _image(im, known, blobs):
     """Blob id of an image, or None when it has no pixels (missing file)."""
+    k = im.as_pointer()
+    if k not in _SEEN or not (_SEEN[k] is None or _SEEN[k] in known or _SEEN[k] in blobs):
+        _SEEN[k] = _image_id(im, known, blobs)
+    return _SEEN[k]
+
+
+def _image_id(im, known, blobs):
+    key = None
     if not im.is_dirty:
         if im.packed_file is not None:
             data = im.packed_file.data
+            tid = _id("t_", data)
             if _magic(data[:12]):
-                tid = _id("t_", data)
                 if tid not in known and tid not in blobs:
                     blobs[tid] = bytes(data)
                 return tid
+            key, stamp = "packed:" + tid, None
         elif im.source == "FILE" and im.filepath:
             path = bpy.path.abspath(im.filepath, library=im.library)
             try:
@@ -233,9 +250,20 @@ def _image(im, known, blobs):
                         blobs[tid] = data
                     _IMG[path] = (stamp, tid)
                     return tid
+                key = path
             except OSError:
                 return None
-    # painted, generated, or another file type: the pixels in memory
+        if key:  # another file type
+            hit = _IMG.get(key)
+            if hit and hit[0] == stamp and (hit[1] in known or hit[1] in blobs):
+                return hit[1]
+            px = live_paint.read_image(im, MAX_IMAGE)[0]
+            if px is None:
+                return None
+            tid = _send(_as_bytes(im, px), known, blobs)
+            _IMG[key] = stamp, tid
+            return tid
+    # painted or generated: the pixels in memory
     w, h = im.size
     if not w or not h:
         return None
@@ -244,27 +272,46 @@ def _image(im, known, blobs):
     now = time.time()
     if hit and hit[0] == (w, h) and now - _IMG_AT.get(key, 0) < 1.0 and (hit[1] in known or hit[1] in blobs):
         _STALE[0] = True
+        _AGED.add(hit[1])
         return hit[1]
     ch = im.channels
     px = np.empty(w * h * ch, dtype=np.float32)
     im.pixels.foreach_get(px)
     px = px.reshape(h, w, ch)
     step = max(1, -(-max(w, h) // MAX_IMAGE))
-    px = px[::step, ::step]
+    tid = _send(_as_bytes(im, px[::step, ::step]), known, blobs)
+    _IMG[key], _IMG_AT[key] = ((w, h), tid), now
+    return tid
+
+
+def _as_bytes(im, px):
+    if px.dtype == np.uint8:
+        return px
     if im.is_float and im.colorspace_settings.name not in ("Non-Color", "Raw"):  # float images are linear
-        rgb = px[..., :3].clip(0, 1)
-        px = np.concatenate([np.where(rgb <= 0.0031308, rgb * 12.92, 1.055 * np.power(rgb, 1 / 2.4) - 0.055), px[..., 3:]], axis=2)
+        px = np.concatenate([live_paint.srgb(px[..., :3]), px[..., 3:]], axis=2)
     out = np.full((*px.shape[:2], 4), 255, dtype=np.uint8)
     n = min(px.shape[2], 4)
     out[..., :n] = np.rint(np.nan_to_num(px[..., :n]).clip(0, 1) * 255)
-    if ch < 3:
+    if px.shape[2] < 3:
         out[..., 1] = out[..., 2] = out[..., 0]
-    data = b"BHI1" + struct.pack("<2I", out.shape[1], out.shape[0]) + out.tobytes()
+    return out
+
+
+def _send(px, known, blobs):
+    data = b"BHI1" + struct.pack("<2I", px.shape[1], px.shape[0]) + px.tobytes()
     tid = _id("t_", data)
     if tid not in known and tid not in blobs:
         blobs[tid] = data
-    _IMG[key], _IMG_AT[key] = ((w, h), tid), now
     return tid
+
+
+def _pixels(im, tid):
+    if tid not in _PIXELS:
+        got = live_paint.read_image(im, live_paint.SIZE)
+        while _PIXELS and sum(x[0].nbytes for x in _PIXELS.values() if x[0] is not None) > MAX_PIXELS:
+            _PIXELS.pop(next(iter(_PIXELS)))
+        _PIXELS[tid] = got
+    return _PIXELS[tid]
 
 
 # ---------------------------------------------------------------- materials
@@ -327,6 +374,7 @@ class _Mat:
     def paint(self, socks, get, tag, data, peak):
         """A leaf with the picture get(Paint) computes from these inputs, or None."""
         was, uv = set(self.approx), self.uv
+        place = (self.m.name_full, tag, *((s.node.name, s.identifier) for s in socks))
         try:
             pics, ids, uvs = {}, [], set()
             for n in live_paint.upstream(socks):
@@ -340,39 +388,54 @@ class _Mat:
                 k = _image(im, _All(), {})
                 if k is None:
                     raise live_paint.CannotPaint
-                d = {"id": f"{k}/{im.colorspace_settings.name}/{im.alpha_mode}", "xf": d.get("xf", [0, 0, 0, 1, 1]), "near": n.interpolation == "Closest",
+                d = {"id": k, "data": im.colorspace_settings.name in ("Non-Color", "Raw", "Linear Rec.709"), "alpha": im.alpha_mode, "xf": d.get("xf", [0, 0, 0, 1, 1]), "near": n.interpolation == "Closest",
                      "ext": {"REPEAT": None, "MIRROR": "mirror", "CLIP": "clip"}.get(n.extension, "extend"), "name": im.name}
                 pics[n.as_pointer()] = d
                 ids.append(d)
             if len(uvs) != 1 or uv and uvs != {uv}:
                 raise live_paint.CannotPaint  # no image, or two UV maps
             self.uv = next(iter(uvs))
-            P = live_paint.Paint(socks, pics, _PIXELS)
             key = _id("p_", repr((tag, data, peak, ids)).encode(), live_paint.signature(socks).encode())
             hit = _PAINTED.get(key)
+            if hit and hit[0] in _READY and hit[0] not in self.known:
+                self.blobs[hit[0]] = _READY[hit[0]]
             if not hit or not (hit[0] in self.known or hit[0] in self.blobs):
-                if _SPENT[0] > MAX_PAINT_S:  # the rest in the next pass
-                    _STALE[0] = True
-                    raise live_paint.CannotPaint
+                P = live_paint.Paint(socks, pics, _BUSY[0])
+                if _SPENT[0] > MAX_PAINT_S or _AGED & {d["id"] for d in ids}:
+                    raise live_paint.Later
                 t0 = time.perf_counter()
-                a = get(P)
-                top = max(float(a.max()), 1.0) if peak else 1.0
-                px = live_paint.rgba8(a / top, data, P.w, P.h)
+                try:
+                    P.load(_pixels)
+                    px, top = P.picture_of(get, data, peak)
+                finally:
+                    _SPENT[0] += time.perf_counter() - t0
+                t0 = time.perf_counter()
                 blob = b"BHI1" + struct.pack("<2I", P.w, P.h) + px.tobytes()
-                hit = _id("t_", blob), top, sorted(P.approx)
-                self.blobs[hit[0]] = blob
-                if not _STALE[0]:
-                    if len(_PAINTED) > 500:
-                        _PAINTED.clear()
-                    _PAINTED[key] = hit
+                hit = _id("t_", blob), top, sorted(P.approx), P.place
+                self.blobs[hit[0]] = _READY[hit[0]] = blob
+                if len(_PAINTED) > 500:
+                    _PAINTED.clear()
+                    _LAST.clear()
+                _PAINTED[key] = hit
                 _SPENT[0] += time.perf_counter() - t0
             self.approx.update(hit[2])
-            r = dict(P.place, tex=hit[0], name=ids[0]["name"])
+            r = dict(hit[3], tex=hit[0], name=ids[0]["name"])
             if data:
                 r["lin"] = True
             if peak and hit[1] > 1:
                 r["k"] = _f(hit[1], 4)
-            return r
+            _LAST[place] = r, self.uv
+            return dict(r)
+        except live_paint.Later:
+            _MORE[0] = True
+            self.approx, self.uv = was, uv
+            r, at = _LAST.get(place, (None, None))
+            if r and r["tex"] in _READY and r["tex"] not in self.known:
+                self.blobs[r["tex"]] = _READY[r["tex"]]
+            if r and (r["tex"] in self.known or r["tex"] in self.blobs) and uv in (None, at):
+                self.uv = at
+                return dict(r)
+            return None
         except live_paint.CannotPaint:
             self.approx, self.uv = was, uv
             return None
@@ -488,7 +551,7 @@ class _Mat:
                         op = getattr(nd, "operation", "")
                         flip = op == "SUBTRACT" and i == nd.inputs[1] or op == "LESS_THAN" and i == nd.inputs[0] or op == "GREATER_THAN" and i == nd.inputs[1] \
                             or t == "ShaderNodeValToRGB" and nd.color_ramp.evaluate(0)[0] > nd.color_ramp.evaluate(1)[0] \
-                            or t == "ShaderNodeMapRange" and nd.inputs["To Min"].default_value > nd.inputs["To Max"].default_value
+                            or t == "ShaderNodeMapRange" and nd.data_type == "FLOAT" and nd.inputs["To Min"].default_value > nd.inputs["To Max"].default_value
                         return dict(x, inv=not x.get("inv")) if flip else x
             if sock.name == "Alpha":
                 return self.const(1.0)
@@ -690,13 +753,20 @@ def _rendered_objects():
     return out
 
 
-def export(known, agent_of, stop):
-    """None when `stop()` asked to give way to a waiting command (nothing was published)."""
+def spent():
+    """Seconds the last pass painted."""
+    return _SPENT[0]
+
+
+def export(known, agent_of, stop, busy=lambda: False):
+    """(manifest, blobs, another pass must follow: 0, 1 or, only to go on painting, 2). None when `stop()` asked to give way to a
+    waiting command (nothing was published). While `busy()` no picture is painted."""
     blobs, mats, geo, nodes, used = {}, {}, {}, [], {}
     unique = drawn = total = 0
     omitted, bad = [], set()
-    _STALE[0], _SPENT[0] = False, 0.0
-    _PIXELS.clear()
+    _STALE[0], _MORE[0], _SPENT[0], _BUSY[0] = False, False, 0.0, busy
+    _SEEN.clear()
+    _AGED.clear()
     dg = bpy.context.evaluated_depsgraph_get()
     rendered = _rendered_objects()
     mat_id = {}
@@ -707,7 +777,11 @@ def export(known, agent_of, stop):
         k = o.as_pointer()
         if k not in mat_id:
             r = _Mat(o, known, blobs)
-            d = r.read()
+            try:
+                d = r.read()
+            except Exception as e:  # one odd node must not hide the model
+                r = _Mat(o, known, blobs)
+                d = {"name": o.name, "view": [_f(x, 5) for x in o.diffuse_color], "base": {"a": r.const(o.diffuse_color)}, "approx": [type(e).__name__]}
             js = json.dumps(d, sort_keys=True, separators=(",", ":")).encode()
             mid = _id("m_", js)
             mats[mid] = d
@@ -800,7 +874,6 @@ def export(known, agent_of, stop):
             add(node, shape((ob.data.as_pointer(), uvs, vcs), ob.data, uvs, vcs))
         else:
             waiting[key] = (node, orig, uvs, vcs)
-    _PIXELS.clear()
     for key, (node, orig, uvs, vcs) in waiting.items():
         if key in came:
             continue  # else no mesh came: a curve without bevel, only edges
@@ -813,5 +886,9 @@ def export(known, agent_of, stop):
                 add(node, shape((orig.as_pointer(), uvs, vcs), me, uvs, vcs))
         finally:
             ob.to_mesh_clear()
+    for tid in [x for x in _READY if x in blobs or x in known]:
+        _READY.pop(tid)
+    if not _MORE[0]:
+        _PIXELS.clear()
     return {"nodes": nodes, "mats": mats, "tris": total, "partial": bool(omitted), "omitted": omitted, "bad": sorted(bad)[:5],
-            "at": time.time(), "frame": bpy.context.scene.frame_current}, blobs, _STALE[0]
+            "at": time.time(), "frame": bpy.context.scene.frame_current}, blobs, 1 if _STALE[0] else 2 if _MORE[0] else 0

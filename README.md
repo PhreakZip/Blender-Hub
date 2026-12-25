@@ -214,7 +214,7 @@ Opens by itself when an agent starts working (without taking the keyboard from y
 - **Camera:** right button turns, **WASD** flies, **Q/E** down/up, **Shift** slow, wheel zooms, middle button pans, **Alt + left button** orbits, **F** frames.
 - English and Portuguese.
 
-How it stays light: a worker extracts its geometry only while someone looks, sends only what changed (an update of a 320k-triangle scene takes ~0.16 s), and the app draws with its own small WebGL renderer, stopping when nothing moves. It costs **no tokens**. The view is for following the work; the agent's own sheets (EEVEE/Cycles, shown in the side panel) remain the reference for final quality. Procedural node materials are shown approximated and say so.
+How it stays light: a worker extracts its geometry only while someone looks, sends only what changed (an update of a 320k-triangle scene takes ~0.16 s; a material that mixes several images is painted once, ~0.15 s per picture, and never holds up a command), and the app draws with its own small WebGL renderer, stopping when nothing moves. It costs **no tokens**. The view is for following the work; the agent's own sheets (EEVEE/Cycles, shown in the side panel) remain the reference for final quality. Procedural node materials are shown approximated and say so.
 
 Quality is not affected: it is the same Blender. Sheets rendered by the shared render worker are **pixel-identical** to those of the job's own Blender (checked by `tests/test_app.py`); what cannot travel through a file copy exactly (unbaked simulations, unkeyed edits on animated values, scripted drivers, Python handlers, linked libraries, several scenes) is rendered by the job's own Blender instead.
 

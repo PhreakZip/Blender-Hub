@@ -685,6 +685,33 @@ def http_(port, method, path, token=None, body=None, **headers):
         c.close()
 
 
+PAINT_MANY = """
+import sys, time, numpy as np
+sys.path.insert(0, args["root"]); import live_export as X; sys.path.pop(0)
+bpy.ops.wm.read_factory_settings(use_empty=True)
+N = 1024; yy, xx = np.mgrid[0:N, 0:N] / N; ims = []
+for name, rgb in (("disc", ((np.hypot(xx - .5, yy - .5) < .3) * 1.)[..., None]), ("brick", np.stack([.5 + .4 * np.sin(xx * 40), .5 + .3 * np.sin(yy * 40), xx], 2))):
+    im = bpy.data.images.new(name, N, N); q = np.ones((N, N, 4), np.float32); q[..., :3] = rgb; im.colorspace_settings.name = "Non-Color" if name == "disc" else "sRGB"; im.pixels.foreach_set(q.ravel()); ims.append(im)
+#HOW
+for k in range(8):
+    bpy.ops.mesh.primitive_cube_add(location=(k * 3, 0, 0)); o = bpy.context.object; m = bpy.data.materials.new(f"m{k}"); m.use_nodes = True; n = m.node_tree; o.data.materials.append(m)
+    a, d, x, y = (n.nodes.new("ShaderNode" + z) for z in ("TexImage", "TexImage", "Mix", "Mix")); a.image, d.image = bpy.data.images["brick"], bpy.data.images["disc"]; x.data_type = y.data_type = "RGBA"; y.blend_type = "MULTIPLY"; y.inputs[0].default_value = 1
+    n.links.new(d.outputs[0], x.inputs[0]); n.links.new(a.outputs[0], x.inputs[6]); x.inputs[7].default_value = (.05, .25, .03, 1); n.links.new(x.outputs[2], y.inputs[6]); y.inputs[7].default_value = (.45, .16 + .05 * k, .08, 1); n.links.new(y.outputs[2], n.nodes["Principled BSDF"].inputs[0])
+state = lambda: [[i.name, i.has_data, i.is_dirty] for i in bpy.data.images]
+was, known, left = state(), set(), []
+while len(left) < 12 and (not left or left[-1]):
+    man, blobs, more = X.export(known, lambda o: None, lambda: False); known |= set(blobs); left.append(more); time.sleep(.2 if more != 1 else 1.05)
+base = lambda man: {man["mats"][k]["name"]: man["mats"][k]["base"] for k in man["mats"]}
+first = base(man); time.sleep(1.05); again, blobs, more = X.export(known, lambda o: None, lambda: False)
+still = base(again) == first and not blobs and not more
+bpy.data.materials["m3"].node_tree.nodes["Mix.001"].inputs[7].default_value = (.1, .2, .9, 1); t0 = time.perf_counter()
+one, blobs, more = X.export(known, lambda o: None, lambda: False, lambda: True); busy = [more, time.perf_counter() - t0]; time.sleep(1.05)
+two, blobs, done = X.export(known, lambda o: None, lambda: False)
+result = {"left": left, "ops": [x.get("op") for x in first.values()], "texs": sorted({x["a"]["tex"] for x in first.values()}), "still": still, "state": [was, state()], "busy": busy, "kept": base(one) == first,
+          "after": not done and [k for k in first if base(two)[k] != first[k]] == ["m3"]}
+"""
+
+
 def part_paint(hub, H):
     """Random node trees over images: what the app draws against a render of Blender."""
     H.start_worker("n1")
@@ -696,6 +723,23 @@ def part_paint(hub, H):
     for k, v in out["cases"].items():
         check(f"material: {k}", v[0] < .03, v)
     check("painting is not repeated for a material that did not change", out["again"] < .05 and out["same"], (out["again"], out["same"]))
+
+
+    # images that are not on disk, and files the page cannot read: every pass paints a few materials until all are done, and nothing in the file changes
+    for name, how in (("unsaved images", "pass"), ("TGA files", "for i in ims:\n    i.filepath_raw = f'{args[\"dir\"]}/{i.name}.tga'; i.file_format = 'TARGA'; i.save(); n_ = i.name; cs = i.colorspace_settings.name; bpy.data.images.remove(i); i = bpy.data.images.load(f'{args[\"dir\"]}/{n_}.tga'); i.name = n_; i.colorspace_settings.name = cs")):
+        out = run(H, "n1", t, PAINT_MANY.replace("#HOW", how), args={"root": ROOT, "dir": STATE}, timeout=120)
+        check(f"all materials over {name} are painted, a few at a time", out["left"][-1] == 0 and len(out["left"]) < 12 and out["ops"] == [None] * 8 and len(out["texs"]) == 8, out)
+        check(f"and stay as they are ({name})", out["still"] and out["state"][0] == out["state"][1], out)
+        check(f"a pass gives way to a command, and the last picture stays until the new one is there ({name})", out["busy"][0] and out["busy"][1] < .2 and out["kept"] and out["after"], out)
+    out = run(H, "n1", t, """
+import sys
+sys.path.insert(0, args["root"]); import live_export as X; sys.path.pop(0)
+bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.mesh.primitive_cube_add(); o = bpy.context.object; m = bpy.data.materials.new("odd"); m.use_nodes = True; o.data.materials.append(m); n = m.node_tree
+i = n.nodes.new("ShaderNodeTexImage"); i.image = bpy.data.images.new("i", 8, 8); r = n.nodes.new("ShaderNodeMapRange"); r.data_type = "FLOAT_VECTOR"
+n.links.new(i.outputs[0], r.inputs["Vector"]); n.links.new(r.outputs["Vector"], n.nodes["Principled BSDF"].inputs["Alpha"])
+result = len(X.export(set(), lambda o: None, lambda: False)[0]["mats"])
+""", args={"root": ROOT})
+    check("a vector Map Range in the alpha does not stop the preview", out == 1, out)
 
 
 def part_server(hub, H):
@@ -1397,6 +1441,13 @@ JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), 
     ('a stick under a half dome let into its hull', 'r = rig([("Hull", None, (0, 0, 0)), ("Can", "Hull", (-1, 0, .5)), ("Stick", "Hull", (0, 0, .5))]); c = cyl("can", .8, 1.4, (0, 0, 1.1), "Can"); m = bpy.data.materials.new("glass"); m.diffuse_color = (1, 1, 1, .3 if args["glass"] else 1); c.data.materials.append(m); skin(r, box("hull", (3, 1.6, 1), (0, 0, 0), "Hull"), box("console", (.3, .6, .5), (.45, 0, .7), "Hull"), box("stick", (.08, .08, .8), (0, 0, .7), "Stick"), c)', {"glass": True}, ['Stick y0..60'], ['Hull>Stick'], None),
     *[(f"a {n} that goes back in", TWISTED + 'r = rig([("G", None, (0, 0, 0)), ("D", "G", (0, 0, 1))]); skin(r, box("house", (.6, .6, 1), (0, 0, .5), "G"), twist("d", args["sec"], .6, 2, args["turns"], "D"))', {"sec": sec, "turns": k}, ["D mz-0.4..0", "D mz-0.4"], None, None) for n, k, sec in (
         ("twisted square bar", 1, [(.08, .08), (-.08, .08), (-.08, -.08), (.08, -.08)]), ("spiral drill", 3, [(r * math.cos(a), r * math.sin(a)) for a, r in ((i * math.pi / 6, .1 if i % 4 < 2 else .06) for i in range(12))]))],
+    ("a flat bit that turns as it goes in", TWISTED + 'r = rig([("G", None, (0, 0, 0)), ("D", "G", (0, 0, 1))]); skin(r, box("house", (1.4, 1.4, 1), (0, 0, .5), "G"), twist("d", [(-.12, -.03), (.12, -.03), (.12, .03), (-.12, .03)], .7, 1.9, 2, "D"), cyl("motor", .2, .3, (0, 0, 2.05), "D"))', {}, ["D mz-0.3..0, D spin", "D z90 mz-0.3", "D z0..180 mz0..-0.3"], None, None),
+    ("a gun raised 6 degrees recoils along itself", 'r = rig([("T", None, (0, 0, 0)), ("Gun", "T", (.6, 0, 1))]); g = box("gun", (1.6, .12, .12), (0, 0, 0), "Gun"); g.data.transform(Matrix.Translation((1.2, 0, 1.063)) @ Matrix.Rotation(-math.radians(6), 4, "Y") @ g.matrix_world); g.matrix_world = Matrix.Identity(4); skin(r, box("turret", (1.2, 1, .8), (0, 0, 1), "T"), g)', {}, ["Gun mx-0.3978..0 mz-0.0418..0", "Gun mx-0.3978 mz-0.0418"], None, None),
+    ("a strut at 8 degrees slides through its plate", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, 1))]); g = box("strut", (.16, .16, 2), (0, 0, 0), "A"); g.data.transform(Matrix.Translation((0, 0, 1)) @ Matrix.Rotation(math.radians(8), 4, "Y") @ g.matrix_world); g.matrix_world = Matrix.Identity(4); skin(r, box("plate", (1.4, 1.4, .3), (0, 0, 1), "B"), g)', {}, ["A mx-0.0696..0 mz-0.4951..0", "A mx0.0557 mz0.3961"], None, None),
+    ("a bar level with the lower side of its plate", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, 1.15))]); skin(r, box("plate", (1.4, 1.4, .45), (0, 0, .755), "B"), box("bar", (.42, .21, 1.24), (0, 0, 1.15), "A"))', {}, ["A mz-0.22..0", "A mz-0.62"], None, None),
+    ("a bar level with the upper side, halfway out", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, .84))]); skin(r, box("plate", (1.4, 1.4, .24), (0, 0, .72), "B"), box("bar", (.18, .09, .51), (0, 0, .585), "A"))', {}, ["A mz0..0.34", "A mz0.255"], None, None),
+    *[(f"a key cap {d} into two layers", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, 1))]); skin(r, box("body", (1.4, 1.4, .3), (0, 0, .85), "B"), box("face", (1, 1, .12), (0, 0, 1.06), "B"), box("cap", (.3, .3, .1), (0, 0, 1.18), "A"))', {}, [f"A mz-{d}"], ["B>A"], None) for d in (.14, .2)],
+    ("a hand into the seam of a body of two blocks", 'r = rig([("Low", None, (0, 0, 0)), ("Up", "Low", (0, 0, 1)), ("Hand", "Low", (0, -.9, 1))]); skin(r, box("low", (2, 1, 1), (0, 0, .5), "Low"), box("up", (2, 1, 1), (0, 0, 1.5), "Up"), box("hand", (.4, .3, .4), (0, -.85, 1), "Hand"))', {}, ["Hand my0.6"], ["+", "Low>Hand"], None),
     ('a twisted bar with a collar', TWISTED + UNION + 'r = rig([("G", None, (0, 0, 0)), ("D", "G", (0, 0, 1))]); m = twist("d", [(.08, .08), (-.08, .08), (-.08, -.08), (.08, -.08)], .6, 2, 1, "D"); joined(m, box("collar", (.3, .3, .1), (0, 0, 1.25)), g="D"); skin(r, box("house", (.6, .6, 1), (0, 0, .5), "G"), m)', {}, ['D mz-0.4..0'], ['G>D'], (-0.21, -0.18)),
     ('a stick under a canopy without glass, its console deep in the hull', 'r = rig([("Hull", None, (0, 0, 0)), ("Can", "Hull", (-1, 0, .5)), ("Stick", "Hull", (0, 0, .5))]); skin(r, box("hull", (3, 1.6, 1), (0, 0, 0), "Hull"), box("console", (.3, .6, .7), (.45, 0, .6), "Hull"), box("stick", (.08, .08, .8), (0, 0, .7), "Stick"), cyl("can", .8, 1.4, (0, 0, 1.1), "Can"))', {}, ['Stick y0..60'], ['Hull>Stick'], None),
     ('a fist into a chest of two boxes, flush in front', 'r = rig([("T", None, (0, 0, 0)), ("A", "T", (0, -1.4, 2.4))]); skin(r, box("torso", (1.4, 1, 2), (0, 0, 2), "T"), box("chest", (2.4, 1, .7), (0, 0, 2.4), "T"), box("fist", (.4, 1, .4), (0, -1.4, 2.4), "A"))', {}, ['A my0..0.9'], ['T>A'], (.35, .45)),
@@ -1966,6 +2017,23 @@ for p in args["files"]:
             new(KIT_TOOLS + "a = group('M', True); k_ = group('Kit', a); " + code + "; put(k_, -2, a); put(k_, 2, a); bpy.context.view_layer.update(); " + how)
             f.append([H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, shading=sh, sheet=False, force=True)["result"]["frames"][0] for sh in ("solid", "wireframe")])
         check(f"in a kit of a model hidden by its collections: {name}", all(same(x, y) for x, y in zip(*f)), f)
+    # the same, scattered by Geometry Nodes; and a window that has a collection of its own, like cutters do: the answer names it
+    house = "w = cube('wall', 1, (0, 0, .5), (1, .8, .5), k_); q = bpy.data.collections.new('Own'); k_.children.link(q); c = cube('hole', .5, (.5, 0, .3), (0, 1, 0), q); m = w.modifiers.new('m', 'BOOLEAN'); m.object = c; m.solver = 'EXACT'"
+    spread = """
+me = bpy.data.meshes.new('spots'); me.from_pydata([(-1.2, 0, 0), (1.2, 0, 0)], [], []); o = bpy.data.objects.new('spots', me); a.objects.link(o); g = bpy.data.node_groups.new('g', 'GeometryNodeTree'); N, L = g.nodes.new, g.links.new
+g.interface.new_socket('G', in_out='INPUT', socket_type='NodeSocketGeometry'); g.interface.new_socket('G', in_out='OUTPUT', socket_type='NodeSocketGeometry')
+i, u, p, b = N('NodeGroupInput'), N('NodeGroupOutput'), N('GeometryNodeInstanceOnPoints'), N('GeometryNodeCollectionInfo')
+b.inputs[0].default_value = k_; L(i.outputs[0], p.inputs[0]); L(b.outputs[0], p.inputs['Instance']); L(p.outputs[0], u.inputs[0]); o.modifiers.new('g', 'NODES').node_group = g
+for x in k_.all_objects: x.location.y += 7
+"""
+    for name, off in (("collections", "[setattr(c, k, True) for c in [a, *a.children_recursive] for k in ('hide_viewport', 'hide_render')]"), ("objects", "[setattr(c, k, True) for c in a.all_objects for k in ('hide_viewport', 'hide_render')]")):
+        f, told = [], []
+        for how in ("[setattr(x, k, True) for x in [q] for k in ('hide_viewport', 'hide_render')]; hide('M')", off):
+            new(KIT_TOOLS + "a = group('M', True); k_ = group('Kit', a); " + house + spread + "\nbpy.context.view_layer.update(); " + how)
+            r = [H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, shading=sh, sheet=False, force=True)["result"] for sh in ("solid", "wireframe")]
+            f.append([x["frames"][0] for x in r])
+            told.append(r[0].get("warning"))
+        check(f"a kit scattered by nodes keeps its cutters out when the model is hidden by its {name}, and says so", all(same(x, y) for x, y in zip(*f)) and "left out of its kit as cutters: hole" in str(told[1]) and "drawn" not in str(told[1]), (f, told))
     posts = """
 s = cube('post', .06, (3, 0, 0), (1, .6, 0), group('Src', True)); hide('Src')
 cu = bpy.data.curves.new('path', 'CURVE'); cu.dimensions = '3D'; sp = cu.splines.new('POLY'); sp.points.add(2)
