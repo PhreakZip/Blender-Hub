@@ -234,12 +234,12 @@ def _image_id(im, known, blobs):
                 if tid not in known and tid not in blobs:
                     blobs[tid] = bytes(data)
                 return tid
-            key, stamp = "packed:" + tid, None
+            key, stamp = "packed:" + tid, im.colorspace_settings.name
         elif im.source == "FILE" and im.filepath:
             path = bpy.path.abspath(im.filepath, library=im.library)
             try:
                 st = os.stat(path)
-                stamp = (path, st.st_mtime_ns, st.st_size)
+                stamp = (path, st.st_mtime_ns, st.st_size, im.colorspace_settings.name)
                 hit = _IMG.get(path)
                 if hit and hit[0] == stamp and (hit[1] in known or hit[1] in blobs):
                     return hit[1]
@@ -268,10 +268,11 @@ def _image_id(im, known, blobs):
     w, h = im.size
     if not w or not h:
         return None
+    stamp = w, h, im.colorspace_settings.name
     key = f"px:{im.name_full}"
     hit = _IMG.get(key)
     now = time.time()
-    if hit and hit[0] == (w, h) and now - _IMG_AT.get(key, 0) < 1.0 and (hit[1] in known or hit[1] in blobs):
+    if hit and hit[0] == stamp and now - _IMG_AT.get(key, 0) < 1.0 and (hit[1] in known or hit[1] in blobs):
         _STALE[0] = True
         _AGED.add(hit[1])
         return hit[1]
@@ -281,7 +282,7 @@ def _image_id(im, known, blobs):
     px = px.reshape(h, w, ch)
     step = max(1, -(-max(w, h) // MAX_IMAGE))
     tid = _send(_as_bytes(im, px[::step, ::step]), known, blobs, im.is_float and im.colorspace_settings.name not in ("Non-Color", "Raw"))
-    _IMG[key], _IMG_AT[key] = ((w, h), tid), now
+    _IMG[key], _IMG_AT[key] = (stamp, tid), now
     return tid
 
 
@@ -301,7 +302,7 @@ def _as_bytes(im, px, light=None):
 
 def _send(px, known, blobs, coded=False):
     data = b"BHI1" + struct.pack("<2I", px.shape[1], px.shape[0]) + px.tobytes()
-    tid = _id("t_", data)
+    tid = _id("t_", data, b"coded" if coded else b"")  # the same bytes can be data in another image
     if coded:
         _ENCODED.add(tid)
     if tid not in known and tid not in blobs:
@@ -504,9 +505,9 @@ class _Mat:
                 return {"c": [0, 0, 0, 1]}
             if im.source in ("SEQUENCE", "MOVIE", "TILED") or nd.projection != "FLAT":
                 self.miss(nd)
-            r = {"tex": _image(im, self.known, self.blobs), "name": im.name}
             if out.name == "Alpha" and im.alpha_mode == "NONE":
                 return self.const(1.0)
+            r = {"tex": _image(im, self.known, self.blobs), "name": im.name}
             if im.colorspace_settings.name in ("Non-Color", "Raw", "Linear Rec.709") and r["tex"] not in _ENCODED:
                 r["lin"] = True
             if nd.interpolation == "Closest":
