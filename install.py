@@ -570,7 +570,7 @@ def main():
         build_app()
     elif did and not args.uninstall and entry["env"].get("BLENDER_HUB_GUI_DEFAULT") == "0":
         say("BLENDER_HUB_GUI_DEFAULT=0: agents work without a window, also without the app. For a window per session without it: "
-            "run this again with -FollowApp (install.py: --follow-app)", "warn")
+            "run this again with -FollowApp instead of -Background (install.py: --follow-app)", "warn")
     elif did and not args.uninstall and not args.windows:
         say("the app is still installed from before: agents work without windows. To go back to a Blender window per session: "
             f"{RUN} -App -Uninstall" if os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe")) else

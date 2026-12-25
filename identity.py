@@ -13,7 +13,8 @@ import history as H   # clean, work_name, related, is_generic, own_names, title_
 STAGE = set("blockout block blocking blocks wip draft sketch rough scratch final low high lowpoly highpoly game export exports exported out output outputs clean "
             "cleaned fixed old copy backup bak save saved saves latest current template empty start untitled default file files blend blends blender scene scenes "
             "base studio starter setup asset assets model models modelo modelos mesh meshes render renders source src work working test teste tests tmp temp desktop documents downloads "
-            "rascunho copia bloco blocagem cena novo new version versao r rev".split())
+            "sculpt sculpted retopo retopology hipoly lopoly hp lp bake baked uv uvs unwrapped textured painted rigged animated decimated optimized detailed "
+            "rascunho copia bloco blocagem escultura esculpido retopologia texturizado pintado cena novo new version versao r rev".split())
 STAGE |= set(H.work_name(os.path.basename(os.path.expanduser("~"))).split())      # C:/Users/<name>/model.blend
 TASK = STAGE | set("fix fixes review revisao rebuild redo update improve".split())
 STUDIO = {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"}      # the worker leaves these out of `objs` when anything else is there
@@ -40,12 +41,6 @@ def same_file_name(a, b):
     """castle, castle_v2, Castle final 3: one work. A name that says nothing contradicts nothing."""
     a, b = words(a), words(b)
     return a <= b or b <= a
-
-
-def siblings(a, b):
-    """house_red, house_blue: variants of one design, each a model."""
-    a, b = words(a), words(b)
-    return bool(a & b) and not (a <= b or b <= a)
 
 
 def elsewhere(label, names):
@@ -78,7 +73,7 @@ class Obj:
 
 
 class Log:
-    """One Blender. `book`: owner(path) -> id; names(id) -> [titles and labels]; files(id) -> [base names]; real(id) -> id;
+    """One Blender. `book`: owner(path) -> id; names(id) -> [titles and labels]; files(id) -> [base names]; called(id) -> [what its files are called after]; real(id) -> id;
     find(names of the work, parts, agent, now) -> (id or None, sure)."""
 
     def __init__(self, book):
@@ -103,7 +98,7 @@ class Log:
 
     def chapter(self, start, how, lease, **k):
         c = Obj(own=H.new_id(), start=start, how=how, lease=lease, by=[], names=[], made=[], gone=[], left=set(), anchor=set(), have={}, last=[], empty=None, empty_by=None, clean=True, files=[],
-                parts={}, mark=None, forked=None, sealed=None, sure=None, guess=None, moved=False, since=None, changed_at=None, id=None, link=None, not_about=set(), kept=False, weak=False)
+                parts={}, mark=None, forked=None, sealed=None, sure=None, guess=None, moved=False, since=None, changed_at=None, id=None, link=None, not_about=set(), kept=False, weak=False, inner=False)
         c.__dict__.update(k)
         self.chapters.append(c)
         return c
@@ -145,7 +140,7 @@ class Log:
     def opened(self, now, path, mtime, mark, objs, cut, lease, user=False, inner=False, agent=None):
         """load_post, boot. inner: one of the hub's own autosaves. An empty file says nothing about a model."""
         c = self.chapter(cut, "user" if user else "opened", None if user else lease, mark=self.book.real(mark) if mark and objs else None,
-                         anchor=set(objs), have=dict(objs), names=list(objs.values()))
+                         anchor=set(objs), have=dict(objs), names=list(objs.values()), inner=inner)
         if not inner:
             c.files = [Obj(path=key(path), full=path, at=now, kind="open", lease=lease, moved=True, mtime=mtime)]
         return self.who()
@@ -270,12 +265,13 @@ class Log:
                 # 3. files of one work, or steps towards the one the label names
                 if any(same_file_name(new, o) for o in old) or H.related(L or "", new) and not any(H.related(L, o) for o in old) and not any(self.leases.index(me) in c.not_about for c in line):
                     return "same"
-                # 4. another name: another model, unless it is the same thing under a name that has nothing to do with the first
-                return "same" if again and not any(siblings(new, o) for o in old) else "other"
+                return "other"   # 4. another name: another model, also with the same parts (every character has a Head and an UpperTorso)
         # 5. only the label and the parts tell
-        if again:
-            return "same"
         old = [file_name(f.full) for f in olds]
+        if again:   # handed out for the file of the one before only when somebody means that one: a guard and a baker have the same parts
+            asked = me and me.asked in {f.path for f in olds}
+            told_so = any(H.related(L or "", o) for o in old)
+            return "same" if asked or told_so or not any(words(o) for o in old) or all(f.kind == "export" for f in olds) else "unsure"
         if elsewhere(L, told):
             about = me and (me.asked in {f.path for f in olds} or any(f.kind == "open" and self.leases.index(me) == f.lease for f in olds))
             return "other" if b.clean and not about else "unsure"
@@ -339,10 +335,18 @@ class Log:
         for p in reversed(self.chapters[:i]):                     # made again after something else
             if not b.forked and p is not a and p.id and not b.files and same_parts(b.made, p.names):
                 return p.id
-        if b.link == "same":
-            return a.id
         guess = b.guess if not any(p.id == b.guess for p in self.chapters[:i]) else None   # what happened here says more than a guess
-        return b.sure or (a.id if b.link == "unsure" else None) or guess or b.own
+        near = a.id if a and b.link in ("same", "unsure") else None
+        for m in (near, b.sure, guess) if b.link == "same" else (b.sure, near, guess):
+            if m and not self.renamed(b, m):
+                return m
+        return b.own
+
+    def renamed(self, b, mid):
+        """Found again by a label and by its parts, but its file has another name, and the label does not speak for that name: one more of a set."""
+        L, new = self.label(b.by[-1] if b.by else b.lease) or "", [file_name(f.full) for f in b.files if f.kind != "foreign" and words(file_name(f.full))]
+        old = [n for n in [*self.book.called(mid), *(file_name(f.full) for c in self.chapters if c.id == mid and c is not b for f in c.files)] if words(n)]
+        return bool(new and old) and mid not in b.parts and not any(same_file_name(n, o) for n in new for o in old) and not any(H.related(L, n) for n in new)
 
     def connected(self, owner, f, b):
         """The same path is the same model, unless it is a place where everything is saved (out/model.blend)."""
@@ -356,8 +360,9 @@ class Log:
         if old:
             return old
         mine = [c for c in self.chapters[:upto] if c.id == mid]
-        files = [file_name(f.full) for c in mine for f in c.files if f.kind in ("save", "open") and file_name(f.full)]
-        others = [file_name(f.full) for c in self.chapters[:upto] if c.id != mid for f in c.files if f.kind in ("save", "open")]
+        named = lambda cs, *kinds: [file_name(f.full) for c in cs for f in c.files if f.kind in kinds and file_name(f.full)]
+        files = named(mine, "save", "open") or named(mine, "export")
+        others = named([c for c in self.chapters[:upto] if c.id != mid], "save", "open", "export")
         for c in mine:
             for n in c.by:
                 L = self.label(n)
@@ -372,19 +377,20 @@ class Log:
     # ---- question 2: what leads to the scene that is here now?
     def holds(self):
         """{files, labels} that hub_acquire may answer with this Blender, and the file that done=true compares with."""
-        out, i = Obj(files={}, maybe={}, vouched={}, labels=[], last_file=None, not_in=None, free=True), len(self.chapters) - 1
+        out, i = Obj(files={}, maybe={}, vouched={}, labels=[], emptied=[], last_file=None, not_in=None, free=True), len(self.chapters) - 1
         if i < 0:
             return out
         line = [self.chapters[i]]
         while i > 0 and self.chapters[i].link == "same":
             i -= 1
             line.insert(0, self.chapters[i])
-        if self.now.empty is not None:                            # emptied: it holds nothing of them
+        if self.now.empty is not None:                            # emptied: it holds nothing of them, but this is where they were
+            out.emptied = list(dict.fromkeys(self.label(n) for c in line for n in (*c.by, c.empty_by) if n is not None and self.told(n, c)))
             line = []
         for c in line:
             if c.weak:                                            # "golem r2" with none of the parts of golem.blend: said, not handed out
                 out.maybe.update(out.files)
-                out.vouched, out.files = out.files, {}
+                out.vouched, out.files = {**out.vouched, **out.files}, {}
             for f in c.files:
                 if f.kind in ("save", "open") and f.mtime is not None:
                     if f.kind == "open" and not c.mark and not file_name(f.full) and c.moved:   # template.blend: what was built in it is not it
@@ -393,7 +399,7 @@ class Log:
                     if f.kind == "open" or f.moved:   # what was saved under another name before is on disk as it was
                         out.files, out.vouched = {}, {}
                     out.files[f.path] = f.mtime
-            for n in dict.fromkeys(([c.lease] if c.files and c.files[0].kind == "open" and c.lease is not None else []) + c.by):
+            for n in dict.fromkeys(([c.lease] if (c.inner or c.files and c.files[0].kind == "open") and c.lease is not None else []) + c.by):
                 if self.told(n, c):
                     out.labels = [x for x in out.labels if x != self.label(n)] + [self.label(n)]
         c, i = self.now, len(self.chapters) - 1

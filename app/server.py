@@ -470,6 +470,8 @@ class Bench:
                 pic = st.get("picture")
                 if pic and str(pic.get("file", "")).lower().endswith(".png") and pic != j["sheet"]:
                     j["sheet"], changed = {"at": pic["at"], "file": pic["file"]}, True
+                elif "picture" in st and not pic:
+                    j["sheet"] = None  # another model since then
                 sheet_ev = None if "picture" in st else next((e["at"] for e in reversed(pub["history"]) if e["cmd"] in ("turntable", "screenshot")), None)
                 if "picture" not in st and (sheet_ev != j.get("sheet_ev") or j.get("sheet") is None):
                     j["sheet_ev"] = sheet_ev

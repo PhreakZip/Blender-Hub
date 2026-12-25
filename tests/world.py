@@ -34,13 +34,16 @@ class Box:
     def log(self):
         return self.track.log
 
+    def shown(self):
+        return {u: self.w.shown(n) for u, n in self.objs.items()}
+
     def load(self, path, lease, user=False):
         d = self.w.disk[I.key(path)]
         self.objs = {self.w.uid(): n for n in d["objs"]}
-        self.track.opened(sec(self.w.t), path, d["mtime"], self.track.read(d["mark"]), dict(self.objs), lease, user=user)
+        self.track.opened(sec(self.w.t), path, d["mtime"], self.track.read(d["mark"]), self.shown(), lease, user=user)
 
     def seen(self, lease=None, agent=None):
-        self.track.seen(sec(self.w.t), dict(self.objs), lease, agent)
+        self.track.seen(sec(self.w.t), self.shown(), lease, agent)
 
     def save(self, path, lease=None, agent=None):
         t = sec(self.w.t)
@@ -58,11 +61,13 @@ class Box:
         at, objs = self.auto if crash else (self.w.t, list(self.objs.values()))
         self.objs, self.live = {self.w.uid(): n for n in objs}, {}
         self.track = self._track()
-        self.track.load(data, None if crash else self.track.read(mark), dict(self.objs), sec(at))
+        self.track.load(data, None if crash else self.track.read(mark), self.shown(), sec(at))
         self.w.t += 1
 
 
 class World:
+    shown = staticmethod(lambda name: name)  # what the model's parts are called in Blender
+
     def __init__(self):
         self.t, self.disk, self.boxes, self.n, self.pid, self.state = 1000.0, {}, [], 0, 0, tempfile.mkdtemp(prefix="bh-world-")
 
@@ -173,6 +178,16 @@ class Session:
                     new = False
             if new:
                 b.seen(self.n, self.agent)
+        return self
+
+    def export(self, path):
+        """hub_export_collection"""
+        with self.command():
+            self.w.t += 1e-6
+            b, k = self.b, I.key(path)
+            mark = b.track.saving(sec(self.w.t), path, self.n, self.agent, export=True)
+            self.w.disk[k] = {"mtime": sec(self.w.t), "mark": mark, "objs": list(b.objs.values())}
+            b.track.saved(sec(self.w.t), path, sec(self.w.t))
         return self
 
     def hub_save(self, path, minutes=0):

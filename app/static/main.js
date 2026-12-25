@@ -234,7 +234,11 @@ async function details(id) {
 function follow() {
   if (!S.open || !S.rev) return;
   const j = S.jobs.find(x => x.id === S.open), swap = id => { const m = models.get(S.open); if (m) models.set(id, { ...m, mseq: -1 }); S.open = id; partsKey = actKey = photoKey = nowKey = null; render(); sync(); poke(); };
-  if (j) { S.model = j.model?.id || S.model; return; }
+  if (j) {  // the agent went on to another model: what was picked on the one before says nothing here
+    const id = j.model?.id || S.model;
+    if (S.model && id !== S.model) { S.hidden = new Set(); S.only = S.sel = null; partsKey = null; }
+    S.model = id; return;
+  }
   if (!S.model) return close();
   const live = S.jobs.find(x => running(x) && x.model?.id === S.model);
   if (live) return swap(live.id);
@@ -282,6 +286,7 @@ function side(j) {
   if (dl.childElementCount !== rows.length) dl.replaceChildren(...rows.map(() => el('div', {}, el('dt'), el('dd'))));
   rows.forEach(([k, v], i) => { const d = dl.children[i]; put(d.firstChild, t(k)); put(d.lastChild, v); d.title = k === 'worktime' ? t('worktimeWhy') : k === 'reviews' ? t('reviewsWhy') : ''; });
   photo(j);
+  if (S.only && m && !m.nodes.some(n => S.only.has(n.id))) S.only = null;  // built anew with other names
   const pk = [m?.key, S.find, S.sel, [...S.hidden].join(), S.only && [...S.only].join(), getLang()].join('~');
   if (pk !== partsKey) { partsKey = pk; parts(m); }
   const ak = j.history.length + '/' + (j.history.at(-1)?.at ?? 0) + getLang() + Math.floor(now() / 30);
@@ -388,7 +393,9 @@ async function poll(my) {
       if (my !== gen) return;
       if (boot !== r.boot) { if (boot) for (const m of models.values()) m.mseq = -1; boot = r.boot; } // another app server took over
       S.skew = r.now - Date.now() / 1000; fails = 0; $('#offline').hidden = true;
-      if (r.jobs) { const before = S.jobs.map(j => j.id + j.state).join(); S.rev = r.rev; S.jobs = r.jobs; S.recent = r.recent; S.total = r.total; for (const c of r.recent) if (!(recs.get(c.id)?.saved && S.open === c.id)) recs.set(c.id, c); follow(); if (saved({ id: S.open || '' })) details(S.open); render(); sync(); if (S.view === 'history' && !S.open) setTimeout(() => { if (S.view === 'history' && !S.open && H.rev !== S.rev && !H.busy) fetchHistory(); }, Math.max(0, 3000 - (Date.now() - H.at))); if (before !== S.jobs.map(j => j.id + j.state).join()) { poke(); return; } }
+      if (r.jobs) { const before = S.jobs.map(j => j.id + j.state).join();
+        for (const o of S.jobs) if (o.model && r.jobs.some(n => n.id === o.id && n.model?.id !== o.model.id)) best.delete(o.model.id);  // its last minutes were the next model's
+        S.rev = r.rev; S.jobs = r.jobs; S.recent = r.recent; S.total = r.total; for (const c of r.recent) if (!(recs.get(c.id)?.saved && S.open === c.id)) recs.set(c.id, c); follow(); if (saved({ id: S.open || '' })) details(S.open); render(); sync(); if (S.view === 'history' && !S.open) setTimeout(() => { if (S.view === 'history' && !S.open && H.rev !== S.rev && !H.busy) fetchHistory(); }, Math.max(0, 3000 - (Date.now() - H.at))); if (before !== S.jobs.map(j => j.id + j.state).join()) { poke(); return; } }
       else S.rev = r.rev;
     } catch {
       if (my !== gen) return;

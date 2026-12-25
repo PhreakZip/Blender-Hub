@@ -1,20 +1,22 @@
-"""Random days of work against a reference that knows the truth. python -B fuzz.py [seeds] [first seed] [crash] [noise|reopen|unsaved|open ...]
+"""Random days of work against a reference that knows the truth. python -B random_days.py [seeds] [first seed] [crash] [noise|reopen|unsaved|open ...]
 
 The plain run leaves out four things, each because the facts are ambiguous or the check would be. Name one to put it back:
   noise    two studio objects (floor and Camera_rig) may come with a prop, not only the floor
   reopen   an agent opens its file again WITHOUT saving first
   unsaved  a lease under one prop's name may end with ANOTHER prop unsaved
   open     time is compared also while some chapter is still unsaved
+  rig      the parts of every prop have the same names, like those of characters
   handout  the other way round: compare ONLY what is handed out, so that an error of time does not end the day before it
 After a crash only the hand-out is compared, never the time."""
 import collections, random, sys
-HARD = {a for a in sys.argv[1:] if a in ("noise", "reopen", "unsaved", "open", "handout")}
+HARD = {a for a in sys.argv[1:] if a in ("noise", "reopen", "unsaved", "open", "handout", "rig")}
 from world import World, DAY, H, I  # noqa: F401
 from which_model import P
 NAMES = "Anchor Barrel Cabin Dragon Engine Forge Goblin Harp Island Jetty Kettle Ladder".split()
 
 def run(seed, steps=14, trace=False, crash=False):
     R, w, log, bad = random.Random(seed), World(), [], []
+    if "rig" in HARD: w.shown = lambda name: name.split("_", 1)[-1]
     parts = {n: [f"{n.lower()}_{x}" for x in ("top", "mid", "low", "eye")[:R.randint(1, 4)]] for n in NAMES}
     file = {n: P(n.lower() + (".blend" if R.random() < .7 else "/model.blend")) for n in NAMES}
     saved, spans, crashed = set(), {n: [] for n in NAMES}, False
@@ -61,7 +63,7 @@ def run(seed, steps=14, trace=False, crash=False):
                 if m in saved and R.random() < .4: do(m, 2, ("open", file[m]), ("move",)); say("open", m)
                 else: build(m, R.random() < .5)
             elif cur in saved: "reopen" not in HARD and (len(parts[cur]) < 2 or cur != n) and save(); do(cur, 1, ("open", file[cur])); say("reopen", cur)
-        if R.random() < .75 or cur not in saved or "unsaved" not in HARD and how in ("name", "file") and cur != n: save()        # unsaved under the name of another prop: nobody can tell
+        if R.random() < .75 or cur not in saved or "unsaved" not in HARD and (how in ("name", "file") or "rig" in HARD) and cur != n: save()        # unsaved under the name of another prop: nobody can tell
         s.rel(R.random() < .3); say("rel", b.alive)
         # what every file leads to now
         for m in saved:

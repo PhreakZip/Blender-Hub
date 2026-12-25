@@ -1,4 +1,4 @@
-"""The acceptance table: facts in order -> models of the history, what hub_acquire answers, not_in. python -B table.py [-v] [name]"""
+"""The acceptance table: facts in order -> models of the history, what hub_acquire answers, not_in. python -B which_model.py [-v] [name]"""
 import sys
 from world import World, DAY, H, I, sec  # noqa: F401
 
@@ -414,6 +414,49 @@ def guessed(w, c):
     b, s = w.acq("Chest"); s.ex(5, B("Cube")); s.rel(); closed(w); w.t -= 3 * DAY - 60
     b, s = w.acq("Chest r2"); s.ex(5, B("Cube", "Cube.001")); s.hub_save(P("chest_r2.blend")); c.eq("r2 is the chest", [m[::2] for m in models(w)], [("Chest", ["chest_r2.blend"])])
     s.ex(5, C, B("glass")); s.hub_save(P("lantern.blend")); s.rel(); c.eq("models", [m[::2] for m in models(w)], [("Chest", ["chest_r2.blend"]), ("Lantern", ["lantern.blend"])])
+
+# ------------------------------------------------------------ rev20
+R15 = ("Head", "UpperTorso", "LowerTorso", "LeftHand", "RightHand")
+@case("[417]A", "one lease 'Village NPCs', three characters with the same part names, each saved to its own file")
+def one_rig(w, c):
+    b, s = w.acq("Village NPCs")
+    for n in ("guard", "baker", "smith"): s.ex(1, C, B(*R15)); s.ex(7, M); s.hub_save(P(n + ".blend"))
+    s.rel(); c.eq("models", models(w), [("Baker", 8, ["baker.blend"]), ("Guard", 8, ["guard.blend"]), ("Smith", 8, ["smith.blend"])]); c.eq("guard", w.ask("Guard r2", P("guard.blend"))[0], "disk"); c.eq("smith", w.ask("", P("smith.blend"))[0], "continues")
+@case("[417]B", "cook.blend saved, a miner with the same parts built after it, not saved; then 'Cook r2' by file")
+def cook_miner(w, c):
+    b, s = w.acq("Town NPCs"); s.ex(8, C, B(*R15)); s.hub_save(P("cook.blend")); s.ex(8, C, B(*R15)); s.rel(); c.eq("cook", w.ask("Cook r2", P("cook.blend"))[0], "disk"); c.eq("said", list(b.log.holds().maybe), [I.key(P("cook.blend"))]); c.eq("set", w.ask("Town NPCs r2")[0], "continues")
+@case("[417]C", "'Guard' saved, released; 'Baker' leased on that Blender builds the same part names, not saved")
+def guard_baker(w, c):
+    b, s = w.acq("Guard"); s.ex(8, C, B(*R15)); s.hub_save(P("guard.blend")); s.rel(); s = w.lease(b, "Baker"); s.ex(8, C, B(*R15)); s.rel(); c.eq("guard", w.ask("Guard r2", P("guard.blend"))[0], "disk"); c.eq("baker", w.ask("Baker r2")[0], "continues")
+@case("[417]H", "'Castle NPCs' on two days in new Blenders: king.blend, queen.blend, the same part names")
+def king_queen(w, c):
+    for n in ("king", "queen"): b, s = w.acq("Castle NPCs"); s.ex(8, C, B(*R15)); s.hub_save(P(n + ".blend")); s.rel(); closed(w)
+    c.eq("models", [m[1:] for m in models(w)], [(8, ["king.blend"]), (8, ["queen.blend"])])
+@case("[417]H", "'Guard' twice, on two days, by its script: guard.blend, then castle_guard.blend: one model")
+def renamed_step(w, c):
+    for n in ("guard", "castle_guard"): b, s = w.acq("Castle guard"); s.ex(8, C, B(*R15)); s.hub_save(P(n + ".blend")); s.rel(); closed(w)
+    c.eq("models", [m[1] for m in models(w)], [16])
+@case("[418]", "a set delivered with hub_export_collection; the first one goes on by its file")
+def exported_set(w, c):
+    b, s = w.acq("Tavern furniture"); s.ex(6, C, B("seat", "leg")); s.export(P("stool.blend")); s.ex(6, C, B("top", "foot")); s.export(P("table.blend")); s.rel(True)
+    c.eq("models", models(w), [("Stool", 6, ["stool.blend"]), ("Table", 6, ["table.blend"])]); closed(w); b, s = w.acq("Stool r2", P("stool.blend")); s.ex(4, M); s.rel(); c.eq("r2", models(w)[0][:2], ("Stool", 10))
+@case("[419]", "sculpt, then a low poly of new objects, under one label")
+def sculpt_retopo(w, c):
+    b, s = w.acq("Stone dragon"); s.ex(8, B("sculpt_body", "sculpt_wing")); s.hub_save(P("dragon_sculpt.blend")); s.ex(8, C, B("body", "wing_l", "wing_r")); s.hub_save(P("dragon_retopo.blend")); s.rel()
+    b, s = w.acq("Ice golem"); s.ex(8, B("hp")); s.hub_save(P("ice_golem_highpoly_sculpt.blend")); s.ex(8, B("lp")); s.ex(1, ("rm", ("hp",))); s.hub_save(P("ice_golem_retopo.blend")); s.rel(); c.eq("models", [m[:2] for m in models(w)], [("Ice golem", 17), ("Stone dragon", 16)])
+@case("[424]", "default names, saved, then rebuilt two and three times by its script without a save; r3 by label and file")
+def rebuilt_again(w, c):
+    for i, n in enumerate(("Chair", "Golem", "Lamp")):
+        b, s = w.acq(n + " r1"); s.ex(5, C, B("Cube", "Cone")); s.hub_save(P(n.lower() + ".blend")); s.rel(); s = w.lease(b, n + " r2")
+        for k in range(i + 1): s.ex(3, C, B("Cube", "Cone", *(f"{n}_{k}_{j}" for j in range(k + 2))))
+        s.rel(); c.eq(n, w.ask(n + " r3", P(n.lower() + ".blend"))[0], "continues"); b.restart(); c.eq(n + " after a restart", w.ask(n + " r3", P(n.lower() + ".blend"))[0], "continues")
+@case("[424]", "a redesign with other names, twice")
+def redesigned_twice(w, c):
+    b, s = w.acq("Golem"); s.ex(5, B("body", "head")); s.hub_save(P("golem.blend")); s.rel(); s = w.lease(b, "Golem r2"); s.ex(3, C, B("torso", "skull", "arms")); s.ex(3, C, B("chest", "helmet", "fists", "belt")); s.rel()
+    c.eq("r3", w.ask("Golem r3", P("golem.blend"))[0], "continues"); c.eq("another label", w.ask("Shinier", P("golem.blend"))[0], "disk"); c.eq("one", [m[:2] for m in models(w)], [("Golem", 11)])
+@case("[425]", "a script clears the scene and fails: the Blender still says whose it was")
+def cleared(w, c):
+    b, s = w.acq("golem"); s.ex(5, B("body", "head")); s.rel(); s = w.lease(b, "golem r2"); s.ex(1, C); s.rel(); h = b.log.holds(); c.eq("labels", h.labels, []); c.eq("emptied", [H.work_name(x) for x in h.emptied], ["golem", "golem"])
 
 if __name__ == "__main__":
     only, bad = [a for a in sys.argv[1:] if a != "-v"], 0

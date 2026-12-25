@@ -190,6 +190,12 @@ def part_core():
     res(ex(W2, tok[W2], f"b_{W2}", CLEAN + "\nfor c in list(bpy.data.collections): bpy.data.collections.remove(c)"), "clean W2")
     for w in workers[:4]:
         H.call(w, "release", token=tok[w])
+    e = Hub().acquire("exclusive", label="pool-emptied")
+    check("pool: a scene that was cleared goes to nobody else either: the work may be missed", e["worker"] not in (W1, W2, W3, W4), e["worker"])
+    H.stop_worker(e["worker"], token=e["token"])
+    for w in (W1, W2):  # new ones, with nothing in them
+        H.stop_worker(w)
+        H.start_worker(w)
 
     # ================= the pool does not hand out a "dirty" worker (one holding someone's collection)
     g = Hub().acquire("exclusive", label="pool-clean")

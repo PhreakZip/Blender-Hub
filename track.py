@@ -69,6 +69,9 @@ class Book:
     def files(self, mid):
         return {f for p in self.sessions(mid) for f in p.get("files") or ()}
 
+    def called(self, mid):
+        return {x for p in self.sessions(mid) for x in p.get("called") or map(I.file_name, p.get("files") or ())}
+
     def parts(self, mid):
         return (max(self.sessions(mid), key=lambda p: p.get("last") or 0, default=None) or {}).get("names") or []
 
@@ -135,7 +138,7 @@ class Track:
         self.spans, self.facts, self.pics, self.tasks, self.events = [], [], [], {}, []
         self.last, self.open, self.running, self.lease_at, self.agent = now, False, False, None, None
         self.touched_at, self.began, self.cut_from, self.saved_at, self.dirty = 0.0, now, now, 0.0, False
-        self.version, self.counts = 0, (None, {})
+        self.version, self.counts, self.known_parts = 0, (None, {}), (None, {})
 
     # ---- which model
     @staticmethod
@@ -346,7 +349,8 @@ class Track:
                 return
             self.spans[-1][1] = self.last = now
             self.running, self.agent = False, agent or self.agent
-            self.facts.append({"k": "cmd", "begin": self.began, "end": now, "span": self.spans[-1][0], "agent": agent, "changed": bool(changed), "photo": bool(photo), "lease": lease})
+            self.facts.append({"k": "cmd", "begin": self.began, "end": now, "span": self.spans[-1][0], "agent": agent, "changed": bool(changed), "photo": bool(photo), "lease": lease,
+                               "said": dict(self.tasks.get(agent) or {})})
             self._new()
 
     def stop(self, now, why=None):
@@ -416,9 +420,9 @@ class Track:
         agents, leases = {}, {}
         for c, f in facts:
             if f["k"] == "cmd":
-                if f["agent"]:
+                if f["agent"] and (f["agent"] not in agents or f["changed"] or f["photo"]):  # a note after the last of these is about what comes next
                     agents.pop(f["agent"], None)
-                    agents[f["agent"]] = {k: (self.tasks.get(f["agent"]) or {}).get(k) for k in ("task", "step")}
+                    agents[f["agent"]] = {k: f["said"].get(k) for k in ("task", "step")}
                 if f["lease"] is not None and self.log.told(f["lease"], c):
                     leases[f["lease"]] = True
         for c in cs:
@@ -431,9 +435,10 @@ class Track:
         rec = {"v": 1, "id": mid, "worker": self.worker, "born": born or r["spans"][0][0], "first": r["spans"][0][0], "last": r["spans"][-1][1],
                "spans": [[round(a, 1), round(b, 1)] for a, b in r["spans"]], "s0": round(max(getattr(c, "s0", 0.0) for c in cs), 1), **self._count(mid)[r["file"]],
                "title": title, "labels": labels, "agents": [dict(v, name=k) for k, v in list(agents.items())[-20:]],
-               "files": list(dict.fromkeys(os.path.basename(f.full) for c in cs for f in c.files if f.kind == "save"))[-6:], "names": cs[-1].names[:200],
+               "files": list(dict.fromkeys(os.path.basename(f.full) for c in cs for f in c.files if f.kind in ("save", "export")))[-6:], "names": cs[-1].names[:200],
                "objects": at.count if at else len(cs[-1].names), "tris": at and at.tris, "picture": next((p for p in reversed(self.pics) if inside(p["at"])), None),
                "events": [e for e in self.events if inside(e.get("at"))][-H.EVENTS:], "forked_from": next((c.forked for c in cs if c.forked), None)}
+        rec["called"] = list(dict.fromkeys(I.file_name(f.full) for c in cs for f in c.files if f.kind in ("save", "export")))[-6:]  # barn/model.blend: barn
         return dict(rec, parts=self._parts(cs, mid, title), **({"open": True} if self._maybe(r) else {}))
 
     @staticmethod
@@ -444,6 +449,14 @@ class Track:
     def _parts(self, cs, mid, title):
         """Parts made elsewhere that came into this model. One counts when it was made for it: its name says so, or it was begun
         within the last day and no other model had it first (a kit)."""
+        if self.known_parts[0] != self.version:
+            self.known_parts = self.version, {}
+        key = (mid, title, cs[0].start, len(cs))
+        if key not in self.known_parts[1]:  # the app asks for the clock several times a second
+            self.known_parts[1][key] = self._parts_of(cs, mid, title)
+        return self.known_parts[1][key]
+
+    def _parts_of(self, cs, mid, title):
         out = {}
         for c in cs:
             for pid, at in c.parts.items():
@@ -510,11 +523,6 @@ class Track:
         with self.lock:
             runs = self._runs()
             return runs[-1]["spans"][0][0] if self.id and runs else self.last
-
-    @property
-    def picture(self):
-        with self.lock:
-            return next((p for p in reversed(self.pics) if p["at"] >= self.since), None)
 
     def work(self, deadline=None):
         """For a running clock: seconds at `at`, going on until `until` at most."""

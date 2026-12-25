@@ -38,7 +38,7 @@ DEFAULTS = {"cube", "sphere", "icosphere", "cylinder", "cone", "torus", "plane",
 # A review number: "review 3", "rev. 3", "revisão 3" anywhere; "r3" and "round 3" only where a name ends (R6, R8 and R15 are not:
 # those are rigs, cars and the like, so a capital R counts up to 5, and r15 never).
 _A, _Z = r"(?<![^\W_])", r"(?![^\W_])"
-_END = r"(?=\s*(?:$|[)\]:,;|/]|[-\u2013\u2014]\s))"
+_END = r"(?=\s*(?:$|[()\[\]:,;|/]|[-\u2013\u2014]\s))"
 _REVIEW = re.compile(_A + r"(?:(?i:rev|review|revision|revis[aã]o)[\W_]{0,2}(\d{1,3})" + _Z + r"|(?i:review|revision|revis[aã]o)" + _Z +
                      r"|(?i:round|rodada)[\W_]{0,2}(\d{1,3})" + _Z + _END + r"|(?:r(?!15)(\d{1,2})|R([1-5]))" + _Z + _END + ")")
 
@@ -51,11 +51,21 @@ def clean(text):
 
 def _name(label):
     """Without the review number, and without what follows it: "castle r2: new roof" is work on the castle."""
-    label = clean(label)
-    m = next((m for m in _REVIEW.finditer(label) if re.search(r"\w", label[:m.start()])), None)
-    if m and re.match(r"[\s)\]]*[:,;|/\-\u2013\u2014]", label[m.end():]):
-        label = label[:m.end()]
-    return _REVIEW.sub(" ", label)
+    return _reviews(label)[0]
+
+
+def _reviews(label):
+    """(the label without its review numbers, the numbers)"""
+    label, found = clean(label), []
+    while True:
+        m = next((m for m in _REVIEW.finditer(label) if re.search(r"\w", label[:m.start()])), None)
+        if m and re.match(r"[\s)\]]*[(\[:,;|/\-\u2013\u2014]", label[m.end():]):
+            label = label[:m.end()]
+        found += [int(x) for m in _REVIEW.finditer(label) for x in m.groups() if x]
+        less = _REVIEW.sub(" ", label)
+        if less == label or not re.search(r"\w", less):
+            return less, found
+        label = less  # "castle r2 review": r2 is at the end now
 
 
 def work_name(label):
@@ -64,7 +74,7 @@ def work_name(label):
 
 
 def review_number(label):
-    return max([int(x) for m in _REVIEW.finditer(clean(label)) for x in m.groups() if x] or [0])
+    return max(_reviews(label)[1] or [0])
 
 
 def title_of(label):
