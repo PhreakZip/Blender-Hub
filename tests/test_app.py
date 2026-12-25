@@ -740,6 +740,17 @@ n.links.new(i.outputs[0], r.inputs["Vector"]); n.links.new(r.outputs["Vector"], 
 result = len(X.export(set(), lambda o: None, lambda: False)[0]["mats"])
 """, args={"root": ROOT})
     check("a vector Map Range in the alpha does not stop the preview", out == 1, out)
+    out = run(H, "n1", t, PAINT_MANY.replace("#HOW", "pass").split("result =")[0] + """
+seen = []
+for i in range(6):  # every pass gives way after its pictures are painted, and the colours change again
+    time.sleep(1.05)
+    for k in range(3): bpy.data.materials[f"m{k}"].node_tree.nodes["Mix.001"].inputs[7].default_value = (.1 * i, .5, .1 * k, 1)
+    n = [0]
+    def stop(): n[0] += 1; return n[0] > 4
+    X.export(known, lambda o: None, stop); seen.append(len(X._READY))
+result = seen
+""", args={"root": ROOT, "dir": STATE}, timeout=120)
+    check("pictures of passes that gave way do not pile up", 0 < max(out) <= 8, out)  # one per material
 
 
 def part_server(hub, H):
@@ -1448,6 +1459,11 @@ JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), 
     ("a bar level with the upper side, halfway out", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, .84))]); skin(r, box("plate", (1.4, 1.4, .24), (0, 0, .72), "B"), box("bar", (.18, .09, .51), (0, 0, .585), "A"))', {}, ["A mz0..0.34", "A mz0.255"], None, None),
     *[(f"a key cap {d} into two layers", 'r = rig([("B", None, (0, 0, 0)), ("A", "B", (0, 0, 1))]); skin(r, box("body", (1.4, 1.4, .3), (0, 0, .85), "B"), box("face", (1, 1, .12), (0, 0, 1.06), "B"), box("cap", (.3, .3, .1), (0, 0, 1.18), "A"))', {}, [f"A mz-{d}"], ["B>A"], None) for d in (.14, .2)],
     ("a hand into the seam of a body of two blocks", 'r = rig([("Low", None, (0, 0, 0)), ("Up", "Low", (0, 0, 1)), ("Hand", "Low", (0, -.9, 1))]); skin(r, box("low", (2, 1, 1), (0, 0, .5), "Low"), box("up", (2, 1, 1), (0, 0, 1.5), "Up"), box("hand", (.4, .3, .4), (0, -.85, 1), "Hand"))', {}, ["Hand my0.6"], ["+", "Low>Hand"], None),
+    ("a gun through its mantlet, three objects", 'box("Turret", (1.2, 1, .8), (0, 0, 1)); box("Mantlet", (.2, .5, .5), (.7, 0, 1)); box("Gun", (1.6, .12, .12), (1.4, 0, 1)); NAMES = ("Turret", "Mantlet", "Gun"); e = bpy.data.objects.new("Root", None); bpy.context.scene.collection.objects.link(e); [setattr(bpy.data.objects[n], "parent", e) for n in NAMES]', {}, ["Gun mx-0.3..0", "Gun mx-0.3"], None, None),
+    ("a cylinder, its gland and its rod on bones side by side", 'r = rig([("R", None, (0, 0, 0)), ("Cy", "R", (0, 0, .5)), ("Gl", "R", (0, 0, 1)), ("Rod", "R", (0, 0, 1))]); skin(r, box("base", (.8, .8, .1), (0, 0, -.05), "R"), cyl("a", .15, 1, (0, 0, .5), "Cy"), cyl("b", .18, .12, (0, 0, 1.06), "Gl"), cyl("c", .07, 1, (0, 0, 1.5), "Rod"))', {}, ["Rod mz-0.7..0"], None, None),
+    ("R15 leg raised with a key on its place", R15, {"lift": 1}, ["UpperLeg.L y-75 mx0.05"], None, None),
+    ("a screw with a loose head that turns in", 'r = rig([("Wall", None, (0, 0, 0)), ("S", "Wall", (0, 0, 3))]); skin(r, box("wall", (1.4, 1.4, 1), (0, 0, .5), "Wall"), cyl("shank", .08, .85, (0, 0, 1.125), "S"), cyl("head", .2, .2, (0, 0, 1.6), "S"))', {}, ["S z0..90 mz0..-0.65"], ["Wall>S"], (68, 72)), ("the same screw, one pose", 'r = rig([("Wall", None, (0, 0, 0)), ("S", "Wall", (0, 0, 3))]); skin(r, box("wall", (1.4, 1.4, 1), (0, 0, .5), "Wall"), cyl("shank", .08, .85, (0, 0, 1.125), "S"), cyl("head", .2, .2, (0, 0, 1.6), "S"))', {}, ["S z45 mz-0.65"], ["Wall>S"], None),
+    ("the same screw, not yet home", 'r = rig([("Wall", None, (0, 0, 0)), ("S", "Wall", (0, 0, 3))]); skin(r, box("wall", (1.4, 1.4, 1), (0, 0, .5), "Wall"), cyl("shank", .08, .85, (0, 0, 1.125), "S"), cyl("head", .2, .2, (0, 0, 1.6), "S"))', {}, ["S z0..90 mz0..-0.48"], None, None),
     ('a twisted bar with a collar', TWISTED + UNION + 'r = rig([("G", None, (0, 0, 0)), ("D", "G", (0, 0, 1))]); m = twist("d", [(.08, .08), (-.08, .08), (-.08, -.08), (.08, -.08)], .6, 2, 1, "D"); joined(m, box("collar", (.3, .3, .1), (0, 0, 1.25)), g="D"); skin(r, box("house", (.6, .6, 1), (0, 0, .5), "G"), m)', {}, ['D mz-0.4..0'], ['G>D'], (-0.21, -0.18)),
     ('a stick under a canopy without glass, its console deep in the hull', 'r = rig([("Hull", None, (0, 0, 0)), ("Can", "Hull", (-1, 0, .5)), ("Stick", "Hull", (0, 0, .5))]); skin(r, box("hull", (3, 1.6, 1), (0, 0, 0), "Hull"), box("console", (.3, .6, .7), (.45, 0, .6), "Hull"), box("stick", (.08, .08, .8), (0, 0, .7), "Stick"), cyl("can", .8, 1.4, (0, 0, 1.1), "Can"))', {}, ['Stick y0..60'], ['Hull>Stick'], None),
     ('a fist into a chest of two boxes, flush in front', 'r = rig([("T", None, (0, 0, 0)), ("A", "T", (0, -1.4, 2.4))]); skin(r, box("torso", (1.4, 1, 2), (0, 0, 2), "T"), box("chest", (2.4, 1, .7), (0, 0, 2.4), "T"), box("fist", (.4, 1, .4), (0, -1.4, 2.4), "A"))', {}, ['A my0..0.9'], ['T>A'], (.35, .45)),
@@ -2034,6 +2050,14 @@ for x in k_.all_objects: x.location.y += 7
             f.append([x["frames"][0] for x in r])
             told.append(r[0].get("warning"))
         check(f"a kit scattered by nodes keeps its cutters out when the model is hidden by its {name}, and says so", all(same(x, y) for x, y in zip(*f)) and "left out of its kit as cutters: hole" in str(told[1]) and "drawn" not in str(told[1]), (f, told))
+    # kit parts, or the empties, that are also linked somewhere else do not keep the houses of a hidden model away
+    wall = "cube('wall', 1, (0, 0, .5), (1, .8, .5), k_); cube('roof', .6, (0, 0, 1.2), (.8, .2, .1), k_); z = bpy.data.collections.new('Library'); bpy.context.scene.collection.children.link(z); "
+    for name, put_ in (("the parts", "[z.objects.link(o) for o in k_.objects]"), ("the empties", "[z.objects.link(o) for o in a.objects]")):
+        f = []
+        for how in ("hide('M')", "[setattr(c, k, True) for c in [a, *a.children_recursive] for k in ('hide_viewport', 'hide_render')]"):
+            new(KIT_TOOLS + "a = group('M', True); k_ = group('Kit', a); " + wall + "put(k_, -2, a); put(k_, 2, a); " + put_ + "; bpy.context.view_layer.update(); hide('Library'); " + how)
+            f.append([H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, sheet=False, force=True, **kw)["result"]["frames"][0] for kw in ({}, dict(shading="wireframe"), dict(timeline=[1]))])
+        check(f"a model hidden by its collections shows its houses when {name} are also linked in a library", all(same(x, y) for x, y in zip(*f)), f)
     posts = """
 s = cube('post', .06, (3, 0, 0), (1, .6, 0), group('Src', True)); hide('Src')
 cu = bpy.data.curves.new('path', 'CURVE'); cu.dimensions = '3D'; sp = cu.splines.new('POLY'); sp.points.add(2)

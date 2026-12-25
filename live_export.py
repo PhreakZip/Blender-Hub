@@ -260,7 +260,7 @@ def _image_id(im, known, blobs):
             px = live_paint.read_image(im, MAX_IMAGE)[0]
             if px is None:
                 return None
-            tid = _send(_as_bytes(im, px), known, blobs)
+            tid = _send(_as_bytes(im, px, True), known, blobs)
             _IMG[key] = stamp, tid
             return tid
     # painted or generated: the pixels in memory
@@ -284,10 +284,11 @@ def _image_id(im, known, blobs):
     return tid
 
 
-def _as_bytes(im, px):
+def _as_bytes(im, px, light=None):
+    """light: are these floats linear? (Asking a file's image would load it.)"""
     if px.dtype == np.uint8:
         return px
-    if im.is_float and im.colorspace_settings.name not in ("Non-Color", "Raw"):  # float images are linear
+    if (im.is_float if light is None else light) and im.colorspace_settings.name not in ("Non-Color", "Raw"):  # float images are linear
         px = np.concatenate([live_paint.srgb(px[..., :3]), px[..., 3:]], axis=2)
     out = np.full((*px.shape[:2], 4), 255, dtype=np.uint8)
     n = min(px.shape[2], 4)
@@ -307,7 +308,7 @@ def _send(px, known, blobs):
 
 def _pixels(im, tid):
     if tid not in _PIXELS:
-        got = live_paint.read_image(im, live_paint.SIZE)
+        got = live_paint.read_image(im, live_paint.SIZE, True)
         while _PIXELS and sum(x[0].nbytes for x in _PIXELS.values() if x[0] is not None) > MAX_PIXELS:
             _PIXELS.pop(next(iter(_PIXELS)))
         _PIXELS[tid] = got
@@ -767,6 +768,9 @@ def export(known, agent_of, stop, busy=lambda: False):
     _STALE[0], _MORE[0], _SPENT[0], _BUSY[0] = False, False, 0.0, busy
     _SEEN.clear()
     _AGED.clear()
+    last = {r["tex"] for r, _ in _LAST.values()}
+    for tid in [x for x in _READY if x not in last]:  # of a pass that gave way, and changed since
+        _READY.pop(tid)
     dg = bpy.context.evaluated_depsgraph_get()
     rendered = _rendered_objects()
     mat_id = {}

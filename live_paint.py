@@ -152,8 +152,8 @@ def _shrink(a, kx, ky):
     return ((s + 2) // 4).astype(np.uint8) if a.dtype == np.uint8 else s / 4
 
 
-def read_image(im, most):
-    """(rows from the bottom, columns, 4) as bytes or, from a float image, as floats; at most `most` long; and the real size.
+def read_image(im, most, over=False):
+    """(rows from the bottom, columns, 4) as bytes or, from a float image, as floats; at most `most` long (over: less than twice that); and the real size.
     A clean file is decoded aside: the image of the file stays as loaded, or as not loaded, as it was."""
     if not im.is_dirty and (im.packed_file is not None or im.source == "FILE" and im.filepath):
         import imbuf
@@ -167,7 +167,7 @@ def read_image(im, most):
             try:
                 if b.buffer_type == "BYTE":
                     w, h = b.size
-                    k = max(1, -(-max(w, h) // most))
+                    k = max(1, max(w, h) // most if over else -(-max(w, h) // most))
                     with b.with_buffer() as m:
                         return _shrink(np.asarray(m), k, k), (w, h)
             finally:
@@ -180,7 +180,7 @@ def read_image(im, most):
             return None, (w, h)
         a = np.empty(w * h * ch, np.float32)
         im.pixels.foreach_get(a)
-        k = max(1, -(-max(w, h) // most))
+        k = max(1, max(w, h) // most if over else -(-max(w, h) // most))
         a = _shrink(np.nan_to_num(a.reshape(h, w, ch)), k, k)
         out = np.ones((*a.shape[:2], 4), np.float32)
         n = min(ch, 4)
@@ -305,6 +305,8 @@ class Paint:
             return np.array([1.0] if out.name == "Alpha" else [1, 0, 1], np.float32).reshape(1, 1, -1)
         d = self.images[nd.as_pointer()]
         lx, ly, _, sx, sy = (0, 0, 0, 1, 1) if self.own else d["xf"]
+        if out.name == "Alpha" and d["alpha"] == "NONE":
+            return np.ones((1, 1, 1), np.float32)
         p = nd.as_pointer()
         if p not in self.small:
             a = self.read[p][0]

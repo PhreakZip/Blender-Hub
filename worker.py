@@ -639,7 +639,7 @@ def _targets(req):
         setattr(o, k, v)
     left -= {o.name for o in obs}
     if left:
-        req["_told"] = "; ".join([x for x in (req.get("_told"),) if x] + [f"left out of its kit as cutters: {', '.join(sorted(left)[:4])}{'...' if len(left) > 4 else ''}; name them in objects= too, to draw them"])
+        req["_told"] = "; ".join([x for x in (req.get("_told"),) if x] + [f"left out of its kit as cutters: {', '.join(sorted(left)[:4])}{'...' if len(left) > 4 else ''}; to draw them name them in objects= too, or clear the hide flags of the kit"])
     return obs, also
 
 
@@ -654,7 +654,7 @@ def _open_kits(users, left=None):
     """What renders draw of the collections these objects instance is drawn in the viewport too, which measures and makes the wires;
     and flags set on everything of a hidden model, its kit included, do not empty it. -> [(object or collection, flag, value)]
     left: takes the names of the parts of a hidden kit that stay hidden because they cut others."""
-    saved, seen, todo = [], set(), [(o, o.hide_render or bool(o.users_collection) and all(c.hide_render for c in o.users_collection)) for o in users]
+    saved, seen, todo = [], set(), [(o, o.hide_render or any(c.hide_render for c in o.users_collection) and not o.visible_get()) for o in users]
 
     def put(x, k):
         if getattr(x, k):
@@ -688,7 +688,8 @@ def _open_kits(users, left=None):
                 if c.objects and all(p in cuts for p in c.objects if p.type in MESH_TYPES):
                     dull |= cuts & set(c.objects)
             own = all(p.hide_render for p in solid)  # hidden one by one; else a flag of its own means a hidden part (a collision box)
-            whole = off and all(p.hide_render or all(c.hide_render for c in p.users_collection) for p in solid)
+            mine = {kit, *kit.children_recursive}  # a part may also be linked in a library, or left in an agent's own collection
+            whole = off and all(p.hide_render or all(c.hide_render for c in p.users_collection if c in mine) for p in solid)
             for c in [kit, *kit.children_recursive]:
                 if whole:
                     put(c, "hide_render")
@@ -743,7 +744,7 @@ def _sources(obs):
         off = o.hide_viewport
         with contextlib.suppress(Exception):
             off = off or o.hide_get()
-        return 1 + bool(off) + bool(o.hide_render or all(c.hide_viewport or c.hide_render for c in o.users_collection))
+        return 1 + bool(off) + bool(o.hide_render or any(c.hide_viewport or c.hide_render for c in o.users_collection))
 
     def use(v, level, how="", plain=False):
         if isinstance(v, bpy.types.Object):

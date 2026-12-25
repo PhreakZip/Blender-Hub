@@ -987,6 +987,7 @@ class Judge:
         self.gone, self.sweeps, self.clouds, self.t_end, self.late = set(), {}, {}, math.inf, False
         self.exact, self.deepest, self.low_fault, self.pinched, self.opens = False, 0.0, False, {}, {}
         self.bare = {}  # (pair, loose solids) with a head pushed in -> was that head in the open at rest?
+        self.sunk = None, {}  # (the frames of one pose, what went in whole in it)
         self.shallow, self.over, self.hid, self.samples = {}, {}, {}, {}
         P = model.parts
         n = len(P)
@@ -1552,7 +1553,7 @@ class Judge:
             if d0 is not None and d > 2 * tol and edge.any() and np.ptp(p[edge], axis=0).max() > 6 * tol:
                 return "past", d, p[edge].mean(0)
             return None
-        thinner = None
+        thinner = pressed = None
         self.deepest = 1e-9 if got else 0.0
         if key is not None and np.abs(key - np.eye(4)[:3].ravel()).max() < 1e-6:
             got, housed = {}, {}  # as at rest
@@ -1581,6 +1582,11 @@ class Judge:
                 else:
                     v = ("cross", min(v[1], v2[1] + 2 * tol), v2[2], v2[3])
                     self.deepest = max(self.deepest, v[1])
+            if v and v[0] == "joint" and np.linalg.norm(v[2] - near[0]) > reach:  # around the axis, but far from the joint: did the turn do it, or a slide along the axis (the head of a screw)?
+                if pressed is None:
+                    pressed = self._pressed(i, j, co, F, M)
+                if k in pressed:
+                    v = "cross", v[1], v[2], c[0][: len(c[0]) // 2] if len(c[0]) else v[2][None]
             if v:
                 w = v[2]
                 show = v[3][:: max(1, len(v[3]) // 60)] if v[0] == "cross" else None
@@ -1589,6 +1595,29 @@ class Judge:
             old[0].append(key)
             old[1].append(([(v, d, pa, pb, k, None if q is None else _apply(_inv(Tb), q)) for v, d, pa, pb, _, k, q in out], self.deepest))
         return [(v, d, pa, pb, _apply(world, w[None])[0], k, None if q is None else _apply(world, q)) for v, d, pa, pb, w, k, q in out], self.deepest
+
+    def _pressed(self, i, j, co, F, M):
+        """Of two neighbours that turned about an axis and moved along it too: the loose solids that the move alone pushes into each other, and the turn alone does not."""
+        a, b = self.m.parts[i], self.m.parts[j]
+        at, who = self.m.joint(a, b, M), self.m.links.get((id(a), id(b)))
+        if at is None or at[1] is None or F[i] is None or F[j] is None:
+            return set()
+        n, up = who
+        U = M[up] @ _inv(self.m.rest_m[up]) if up in M else np.eye(4)
+        slid = float((at[0] - _apply(U, self.m.rest_m[n][:3, 3][None])[0]) @ at[1])
+        if abs(slid) <= 2 * self.tol:
+            return set()
+        child, deep, move = i if at[3] else j, self.deepest, np.eye(4)
+        move[:3, 3] = slid * at[1]
+        out = []
+        for T, B, bad in ((move @ U, move @ U @ self.m.rest_m[n], ("cross",)), (_inv(move) @ F[child], _inv(move) @ M[n], ("cross", "joint"))):
+            F2, M2 = list(F), dict(M)
+            F2[child], M2[n] = T, B
+            out.append({x[5] for x in self.pair(i, j, co, F2, M2)[0] if x[0] in bad})
+            if not out[0]:
+                break
+        self.deepest = deep
+        return out[0] - out[-1] if len(out) > 1 else set()
 
     def seen(self, i, j, co, F, M):
         """pair(), with the crossings nobody can see told apart: every point where the two surfaces meet is inside a third solid
@@ -1659,7 +1688,7 @@ class Judge:
                 if out.all():
                     continue
                 g = part, x
-                free = tuple(y for y in two if y[0] != part and not self._pinned(y[0], part, F))
+                free = tuple(y for y in two if y[0] != part and self._outside(y) and not self._pinned(y[0], part, F) and self._sunk(y, F))
                 if (g, two, free) not in self.samples:
                     self.samples[g, two, free] = self._hides(g, two, near, free)
                 if self.samples[g, two, free]:
@@ -1710,9 +1739,35 @@ class Judge:
                 for v in q[((q >= self._boxes(p)[0][y]) & (q <= self._boxes(p)[1][y])).all(1)].tolist())
         return self.samples["out", x]
 
+    def _sunk(self, x, F):
+        """Is every corner of (part, loose solid) in a solid of another part in this pose? Then it went in whole."""
+        if self.sunk[0] is not F:
+            self.sunk = F, {}
+        if x not in self.sunk[1]:
+            P, far = self.m.parts, 1e3 * self.m.diag + 1
+            q = P[x[0]].home[P[x[0]].isl_verts[x[1]]]
+            q = _apply(F[x[0]], q[:: max(1, len(q) // 60)])
+            for n, p in enumerate(P):
+                if n == x[0] or n in self.gone or F[n] is None or not len(q):
+                    continue
+                (lo, hi), v = self._boxes(p), _apply(_inv(F[n]), q)
+                out = np.ones(len(q), bool)
+                for y in np.nonzero(((v.min(0) <= hi + self.tol) & (v.max(0) >= lo - self.tol)).all(1) & p.closed)[0].tolist():
+                    t = p.tree(y, p.home, True)
+                    for i in np.nonzero(out & ((v >= lo[y] - self.tol) & (v <= hi[y] + self.tol)).all(1))[0]:
+                        out[i] = (t.find_nearest(v[i].tolist())[3] or 0.0) > 2 * self.tol and not _inside(t, Vector(v[i].tolist()), far)
+                q = q[out]
+            self.sunk[1][x] = not len(q)
+        return self.sunk[1][x]
+
     def _pinned(self, a, b, F):
-        """Neighbours that only turned about their joint: a block may sink into the next one there. (Skin is not judged.)"""
+        """Did these two not move against each other, or only turn about their joint? There a block may sink into the next one.
+        (Skin is not judged.)"""
         if F[a] is None or F[b] is None:
+            return True
+        lo, hi = self.m.parts[a].home.min(0), self.m.parts[a].home.max(0)
+        box = np.array([[(lo, hi)[n >> d & 1][d] for d in range(3)] for n in range(8)])
+        if np.linalg.norm(_apply(_inv(F[b]) @ F[a], box) - box, axis=1).max() <= 2 * self.tol:  # neither moved: a turret and its mantlet
             return True
         at = self.m.joint(self.m.parts[a], self.m.parts[b], self.m.rest_m)
         return at is not None and float(np.linalg.norm(_apply(F[a], at[0][None]) - _apply(F[b], at[0][None]))) <= 2 * self.tol
@@ -1724,7 +1779,7 @@ class Judge:
             return False
         for x in free:  # what was in the open at rest and went in whole is a fault, whatever covers it now
             a, b = sorted((x, g))
-            if self.fits.get((a[0], b[0], a[1], b[1]), (0,))[0] <= self.tol and self._outside(x):
+            if self.fits.get((a[0], b[0], a[1], b[1]), (0,))[0] <= self.tol:
                 return False
         v = P[g[0]].home[shell]
         lo, hi, ok, full = v.min(0), v.max(0), False, 0
