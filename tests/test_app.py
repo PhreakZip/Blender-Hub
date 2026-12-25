@@ -45,7 +45,8 @@ def main():
         sys.exit(1 if FAILED else 0)
     shutil.rmtree(STATE, ignore_errors=True)
     os.makedirs(STATE, exist_ok=True)
-    os.environ.update(BLENDER_HUB_STATE=STATE, BLENDER_HUB_PORT_BASE=str(BASE), BLENDER_HUB_APP="0", BLENDER_HUB_IDLE="600")
+    os.environ.update(BLENDER_HUB_STATE=STATE, BLENDER_HUB_PORT_BASE=str(BASE), BLENDER_HUB_APP="0", BLENDER_HUB_IDLE="600",
+                      BLENDER_HUB_MIN_FREE_MB="600")  # a full computer must not recycle the Blenders of a test
     for k in ("BLENDER_HUB_GUI_DEFAULT", "BLENDER_HUB_AUTOSAVE", "BLENDER_HUB_MODULES"):
         os.environ.pop(k, None)
     sys.path.insert(0, ROOT)
@@ -986,6 +987,51 @@ def part_server(hub, H):
     open(cfg, "w").write("{}")
     r = subprocess.run([sys.executable, os.path.join(ROOT, "install.py"), "--claude-desktop", "--no-app", "--config", cfg], capture_output=True, text=True, stdin=subprocess.DEVNULL)
     check("without --yes and nobody to ask: a clear message, nothing written", r.returncode == 1 and "--yes" in r.stdout + r.stderr and "Traceback" not in r.stderr and open(cfg).read() == "{}", (r.stdout + r.stderr)[-400:])
+    _install_and_remove()
+
+
+def _install_and_remove():
+    """The app of a copy of the hub, as Windows sees it: icon, entry in the list of apps, uninstalled from there."""
+    import winreg
+    copy = os.path.join(STATE, "copy of the hub")  # with spaces
+    shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", "__pycache__", "results", "BlenderHub.exe", "launcher.json"))
+    app = os.path.join(copy, "app")
+    exe, key = os.path.join(app, "BlenderHub.exe"), "BlenderHubTest"
+    env = dict(os.environ, BLENDER_HUB_UNINSTALL_KEY=key)
+    env.pop("BLENDER_HUB_GUI_DEFAULT", None)
+    path = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\" + key
+    desk = subprocess.run(["powershell", "-NoProfile", "-Command", "[Environment]::GetFolderPath('Desktop')"], capture_output=True, text=True).stdout.strip()
+    icon = os.path.join(desk, "Blender Hub.lnk")
+    kept = open(icon, "rb").read() if os.path.isfile(icon) else None  # the icon of a real installation
+
+    def entry():
+        try:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as k:
+                return {n: winreg.QueryValueEx(k, n)[0] for n in ("DisplayName", "DisplayIcon", "UninstallString", "InstallLocation")}
+        except OSError:
+            return None
+
+    def window():
+        return subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hub; print(hub.gui_default())", copy],
+                              capture_output=True, text=True, env=env).stdout.strip()
+    try:
+        r = subprocess.run([sys.executable, os.path.join(copy, "install.py"), "--app"], capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL)
+        subprocess.run([exe, "--register"], env=env, timeout=30)
+        e = entry()
+        check("installed: icon on the desktop, listed in Windows, agents without windows", os.path.isfile(icon) and e and e["DisplayName"] == "Blender Hub" and os.path.normcase(e["DisplayIcon"]) == os.path.normcase(exe)
+              and window() == "False", (r.stdout, r.stderr[-300:], e))
+        subprocess.run(e["UninstallString"] + " --quiet", env=env, timeout=30)  # as Windows starts it
+        for _ in range(60):
+            if not entry() and not os.path.exists(exe):
+                break
+            time.sleep(0.5)
+        check("uninstalled by Windows: no icon, not listed, no .exe, the hub itself stays and opens windows again", not os.path.exists(icon) and not entry() and not os.path.exists(exe)
+              and not os.path.exists(os.path.join(app, "launcher.json")) and os.path.isfile(os.path.join(copy, "hub.py")) and window() == "True", (os.listdir(app), entry(), window()))
+    finally:
+        with contextlib.suppress(OSError):
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+        if kept is not None:
+            open(icon, "wb").write(kept)
 
 
 RIG = """
@@ -2415,6 +2461,21 @@ def part_reviews(hub, H):
         bad = str(x)
     check("work that cannot be saved is not closed", "No space left" in bad and o["worker"] in alive(), bad)
     run(H, o["worker"], o["token"], "import builtins; __import__('sys').modules['__main__']._save_images = builtins._sv", agent="Orc")
+
+    # the app was uninstalled meanwhile: the next review of the same work shows its window; at the limit it goes on without
+    v = call("hub_acquire", label="gate", gui=False)
+    make(v, "Gate", "arch")
+    call("hub_release", worker=v["worker"], token=v["token"])
+    keep, hub.GUI_DEFAULT, cap, hub.MAX_WINDOWS = hub.GUI_DEFAULT, "1", hub.MAX_WINDOWS, 0
+    r2 = call("hub_acquire", label="gate r2")
+    stays = r2["worker"] == v["worker"] and not H.workers()[v["worker"]]["gui"]
+    call("hub_release", worker=r2["worker"], token=r2["token"])
+    hub.MAX_WINDOWS = cap
+    r3 = call("hub_acquire", label="gate r3")
+    shown = r3["worker"] == v["worker"] and H.workers()[v["worker"]]["gui"] and make(r3, "Gate", "door") == ["arch", "door"]
+    hub.GUI_DEFAULT = keep
+    call("hub_release", worker=r3["worker"], token=r3["token"], done=True)
+    check("work without a window goes on in one when there is no app any more; no room for a window: it goes on as it was", stays and shown, (stays, shown, r3))
 
     # a window on request for work that runs without one; forgotten, it closes on its own
     hub.WINDOW_IDLE_S = "6"

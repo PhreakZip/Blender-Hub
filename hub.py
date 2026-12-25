@@ -917,7 +917,7 @@ class Hub:
     def resume(self, label=None, blend=None, mode="exclusive", ttl=900, window=False):
         """The next review of the same work goes on in the Blender where it is: free, with the same file, or the same label
         (review numbers do not count). Returns (lease or None, {free worker with work: its label}).
-        window=True: it is reopened as a window when it is not one. {None: name} in the dictionary: it is there, but in use."""
+        window: it is reopened as a window when it is not one ("default", e.g. after the app was removed: if there is room for one). {None: name} in the dictionary: it is there, but in use."""
         want, found, free = _work_name(label), [], {}
         path = os.path.normcase(os.path.abspath(blend)) if blend else None
         for name in sorted(self.workers(clean=True)):
@@ -942,9 +942,16 @@ class Hub:
                 found.append((st.get("idle_s") or 0, name, st))
         for _, name, st in sorted(found, key=lambda f: f[:2]):
             if window and not st.get("gui"):
-                self.check_window_cap()
-                self.stop_worker(name)
-                self.restart_worker(name, gui=True)
+                try:
+                    self.check_window_cap()
+                    room = True
+                except RuntimeError:
+                    if window != "default":
+                        raise
+                    room = False
+                if room:
+                    self.stop_worker(name)
+                    self.restart_worker(name, gui=True)
             r = self.call(name, "lease", mode=mode, label=label, ttl=ttl)
             if r.get("ok"):
                 return dict(r["result"], reused=True, continues={
@@ -1299,7 +1306,7 @@ def _tool_call(hub, name, args):
     """Returns (data, png_image_or_None); raises on error."""
     if name == "hub_acquire":
         g, mode, ttl = _gui_arg(args), args.get("mode", "exclusive"), args.get("ttl", 900)
-        out, free = hub.resume(args.get("label"), args.get("blend"), mode, ttl, window=g and args.get("gui") is not None)
+        out, free = hub.resume(args.get("label"), args.get("blend"), mode, ttl, window=g and ("asked" if args.get("gui") is not None else "default"))
         if not out:
             out = hub.acquire(mode, args.get("label"), args.get("blend"), ttl, gui=g)
             free.pop(out["worker"], None)
@@ -1318,12 +1325,12 @@ def _tool_call(hub, name, args):
     if name == "hub_stop_worker":
         return hub.stop_worker(args["name"], args.get("token")), None
     if name == "hub_restart_worker":
-        g = _gui_arg(args) if args.get("gui") is not None else None
+        g = _gui_arg(args) if args.get("gui") is not None or gui_default() else None  # no app to watch in: a window, whatever it was
         return _working(hub, args["name"], hub.restart_worker(args["name"], gui=g, default_gui=gui_default())), None
     if name == "hub_list_archives":
         return hub.recycled(args.get("name")), None
     if name == "hub_restore_archive":
-        g = _gui_arg(args) if args.get("gui") is not None else None
+        g = _gui_arg(args) if args.get("gui") is not None or gui_default() else None
         out = hub.restore_archive(args["archive"], args.get("name"), gui=g, default_gui=gui_default())
         return _working(hub, next((n for n, w in hub.workers().items() if w.get("pid") == out.get("pid")), None), out), None
     if name == "hub_kill_worker":

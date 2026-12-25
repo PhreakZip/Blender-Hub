@@ -131,6 +131,8 @@ def _load_keys():
             if isinstance(data, dict) and "keys" in data:
                 KEYS.update(data.get("keys") or {})
                 REISSUES.update(data.get("reissues") or {})
+                STATUS["labels"] = [str(x) for x in data.get("labels") or ()][-8:]
+                STATUS["before"] = {str(k): float(v) for k, v in (data.get("saved") or {}).items()}
             else:  # older format: just the key dictionary
                 KEYS.update(data)
 
@@ -142,7 +144,7 @@ def _save_keys():
         os.makedirs(os.path.dirname(ARGS["keys"]), exist_ok=True)
         tmp = ARGS["keys"] + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"keys": KEYS, "reissues": REISSUES}, f)
+            json.dump({"keys": KEYS, "reissues": REISSUES, "labels": STATUS["labels"], "saved": dict(list(STATUS["saved"].items())[-20:])}, f)
         os.replace(tmp, ARGS["keys"])
 
 
@@ -1035,6 +1037,7 @@ def cmd_lease(req):
         PARTS[tok] = {"label": label, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label}
         if _own_label(PARTS[tok]):  # what was worked on here: the next review of the same work comes back to this Blender
             STATUS["labels"] = [x for x in STATUS["labels"] if x != label][-7:] + [label]
+            _save_keys()  # after a restart it is still this work, for the next review
     if TRACK:
         own = None if auto_label or label == "stop" else label
         if own and not TRACK.spans and bpy.data.filepath and not _in_autosave() and TRACK.another(own, bpy.data.filepath):
@@ -3859,6 +3862,7 @@ def _note_file(path):
     """The files this scene was opened from or saved to, as they were then."""
     with contextlib.suppress(OSError):
         STATUS["saved"] = {**STATUS["saved"], os.path.normcase(path): os.path.getmtime(path)}
+        _save_keys()
 
 
 def cmd_quit(req):
@@ -4475,8 +4479,12 @@ def main():
     sock.settimeout(0.5)
     threading.Thread(target=_serve, args=(sock,), daemon=True).start()
     threading.Thread(target=_watchdog, daemon=True).start()
+    _load_keys()  # before anything writes that file again
     STATUS["file"] = bpy.data.filepath or None
     if bpy.data.filepath:
+        with contextlib.suppress(OSError):  # a restart: files saved before this autosave was made hold no more than it does
+            at = os.path.getmtime(bpy.data.filepath)
+            STATUS["saved"] = {k: v for k, v in (STATUS.pop("before", None) or {}).items() if v <= at}
         _note_file(os.path.abspath(bpy.data.filepath))
     if not bpy.data.filepath:  # no .blend: empty scene (the factory Cube/Camera/Light would become "base")
         for coll in (bpy.data.objects, bpy.data.meshes, bpy.data.cameras, bpy.data.lights):
@@ -4500,7 +4508,6 @@ def main():
         # Blender creates its undo stack only with a window, and sculpt operators crash without one
         with contextlib.suppress(Exception):
             bpy.ops.ed.undo_push(message="hub")
-    _load_keys()
     _refresh_owners()
     print(f"[hub-worker] {ARGS['name']} ready on {ARGS['host']}:{ARGS['port']} (Blender {bpy.app.version_string}, "
           f"{'window' if STATUS['gui'] else 'background'})", flush=True)

@@ -99,6 +99,10 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
 - **3D copy:** `model.zip`, the live manifest and its blobs, written after a photo (every two minutes at most), at the release and before Blender closes, at most 32 MB per model and 2 GB in all. Closing waits a few seconds for it, never longer than 15.
 - **Models of older versions** are read once from their autosave folders: date, agent and photo.
 
+## The app in Windows
+- `BlenderHub.exe` writes its own entry for the user (`HKCU\...\Uninstall\BlenderHub`, no administrator rights) when it is installed and each time it is opened. An installer started by a Microsoft Store app writes to a private copy of the registry that Windows does not read; it notices that and says so, and the first start from the desktop makes the entry.
+- Windows runs `BlenderHub.exe --uninstall`, which asks and hands over to `install.py --app --uninstall`: it closes the window, removes the icon (only if it points to this folder), the `.exe`, `launcher.json` and the entry. `hub.app_installed` is asked at every call, so running hubs change to windows at once.
+
 ## Known limits (by design)
 - The history cannot tell a review by a person, or work done in Blender without the hub: neither counts.
 - Scene-wide settings (units, world, frame range) are shared without ownership.

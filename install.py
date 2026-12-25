@@ -16,7 +16,8 @@ Options:
     --name NAME      MCP server name (default: blender-hub)
     --module N=PATH  load a Python file into every hub_exec as `N`; repeat the flag for several
                      (install.ps1: -Module "K=a.py","L=b.py"), e.g. --module K=C:\kits\kit.py
-    --app            only (re)build app\\BlenderHub.exe and its desktop shortcut (with --uninstall: only remove them)
+    --app            only (re)build app\\BlenderHub.exe, its desktop icon and its entry in Windows' list of apps
+                     (with --uninstall: only remove them)
     --no-app         do not build the app, which is optional: without it each session opens a Blender window
                      (with --uninstall: leave it, e.g. another client still uses the hub)
     --windows        always a Blender window per session (~2.4 GB RAM + 1.2 GB VRAM each), also with the app
@@ -33,6 +34,7 @@ import glob
 import time
 import shutil
 import argparse
+import ctypes
 import tempfile
 import subprocess
 
@@ -302,7 +304,7 @@ def build_app(shortcut=True):
                 if os.path.isfile(p)), None)
     target, args = exe, ""
     if csc:
-        r = subprocess.run([csc, "/nologo", "/target:winexe", "/optimize+", f"/out:{exe}", f"/win32icon:{os.path.join(app, 'icon.ico')}",
+        r = subprocess.run([csc, "/nologo", "/target:winexe", "/optimize+", "/codepage:65001", f"/out:{exe}", f"/win32icon:{os.path.join(app, 'icon.ico')}",
                             "/r:System.Windows.Forms.dll", "/r:System.Web.Extensions.dll", os.path.join(app, "launcher", "BlenderHub.cs")],
                            capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW)
         if r.returncode != 0 and not os.path.isfile(exe):
@@ -319,23 +321,109 @@ def build_app(shortcut=True):
         if r.returncode != 0:
             shortcut = False
             say(f"no desktop shortcut ({r.stderr.strip()[-200:]}); open {target} directly", "warn")
-    say(f"app ready: {target}" + (" (desktop shortcut 'Blender Hub')" if shortcut else ""), "ok")
+    prefs = os.path.join(cfg["state"], "app-prefs.json")
+    try:  # closed, or removed, a moment ago: the next job shows the new app all the same
+        with open(prefs, encoding="utf-8") as f:
+            p = json.load(f)
+        if p.get("closed_at"):
+            with open(prefs, "w", encoding="utf-8") as f:
+                json.dump(dict(p, closed_at=0), f)
+    except (OSError, ValueError, AttributeError):
+        pass
+    say(f"app ready: {target}" + (" (icon 'Blender Hub' on the desktop)" if shortcut else ""), "ok")
+    if not csc:
+        return
+    if _private_registry():
+        say("this installer runs inside a Microsoft Store app (Claude Desktop), whose registry Windows does not look at: open "
+            "'Blender Hub' once from the desktop, and it also appears in Settings > Apps, where it can be uninstalled", "info")
+    elif subprocess.run([exe, "--register"], creationflags=NO_WINDOW).returncode == 0:
+        say("listed in Windows (Settings > Apps > Installed apps): uninstall the app there whenever you like", "ok")
 
 
-def remove_app():
-    """--uninstall: the desktop shortcut (only if it points to this folder) and the files built here. Work is kept."""
+APPS_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
+
+
+def _private_registry():
+    """Programs started by an app of the Microsoft Store write to a private copy of the registry, as they do for
+    %LOCALAPPDATA%, and nothing tells them (they have no package name of their own): see where a file really lands."""
+    probe = os.path.join(os.environ.get("LOCALAPPDATA", ""), f"blender-hub-probe-{os.getpid()}.tmp")
+    try:
+        with open(probe, "w"):
+            real = os.path.realpath(probe)
+        os.remove(probe)
+        return "\\localcache\\" in real.lower() and "\\packages\\" in real.lower()
+    except OSError:
+        return False
+
+
+def _unregister():
+    """Off Windows' list of apps, if the entry is this folder's. False: it is still there."""
+    import winreg
+    key = APPS_KEY + (os.environ.get("BLENDER_HUB_UNINSTALL_KEY") or "BlenderHub")
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+            mine = os.path.normcase(winreg.QueryValueEx(k, "InstallLocation")[0]) == os.path.normcase(HERE)
+        if mine:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
+            return not _private_registry()
+    except OSError:
+        pass
+    return True
+
+
+def _tell(en, pt, icon=0x40):
+    u = ctypes.windll.user32
+    u.MessageBoxW(None, pt if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3ff == 0x16 else en, "Blender Hub", icon | 0x10000)
+
+
+def remove_app(after=0, tell=False):
+    """The app's window, the desktop icon (only if it points to this folder), the entry in Windows' list of apps and the
+    files built here. Work and history are kept, and the hub opens Blender windows again (hub.app_installed).
+    after: the process of BlenderHub.exe that asked for it; tell: there is no console, say it in a window."""
     app = os.path.join(HERE, "app")
+    exe = os.path.join(app, "BlenderHub.exe")
+    if after:
+        k = ctypes.windll.kernel32
+        k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x100000, False, after)  # SYNCHRONIZE
+        if h:
+            k.WaitForSingleObject(ctypes.c_void_p(h), 15000)
+            k.CloseHandle(ctypes.c_void_p(h))
+    try:
+        subprocess.run([sys.executable, os.path.join(app, "server.py"), "--close"], creationflags=NO_WINDOW, timeout=20,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
     ps = ("$p=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Blender Hub.lnk'; if(Test-Path $p){"
           "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); if($s.WorkingDirectory -eq $env:BH_D){Remove-Item $p; 'gone'}}")
     r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], capture_output=True, text=True,
                        errors="replace", creationflags=NO_WINDOW, env=dict(os.environ, BH_D=app))
-    for f in ("BlenderHub.exe", "launcher.json"):
+    for i in range(40):  # an .exe that ran a moment ago (or is being scanned) cannot be deleted yet
         try:
-            os.remove(os.path.join(app, f))
+            os.remove(exe)
+        except FileNotFoundError:
+            break
         except OSError:
-            pass
-    say(("desktop shortcut and app removed" if "gone" in (r.stdout or "") else "app files removed")
-        + "; autosaves and archives stay in the blender-hub state folder", "ok")
+            time.sleep(0.25)
+    if os.path.isfile(exe):
+        say(f"{exe} is in use: close Blender Hub and try again", "warn")
+        if tell:
+            _tell("Blender Hub is still in use. Close it and uninstall it again.", "O Blender Hub ainda está em uso. Feche-o e desinstale de novo.", 0x30)
+        return
+    try:
+        os.remove(os.path.join(app, "launcher.json"))
+    except OSError:
+        pass
+    listed = not _unregister()
+    say(("desktop icon and app removed" if "gone" in (r.stdout or "") else "app files removed")
+        + "; models, history and autosaves stay in the blender-hub state folder. From now on each job opens a Blender window "
+        "(unless BLENDER_HUB_GUI_DEFAULT=0 is set)", "ok")
+    if listed:
+        say("Windows may still list 'Blender Hub' in Settings > Apps (this runs inside a Microsoft Store app): uninstall it there, "
+            "Windows then takes it off the list", "info")
+    if tell:
+        _tell("Blender Hub was removed.\n\nThe agents go on working, now in Blender windows. To have the app back, run install.ps1 -App in:\n" + HERE,
+              "O Blender Hub foi removido.\n\nOs agentes continuam trabalhando, agora em janelas do Blender. Para ter o aplicativo de volta, rode install.ps1 -App em:\n" + HERE)
 
 
 def _state_guess(known=None):
@@ -419,12 +507,14 @@ def main():
     ap.add_argument("--windows", action="store_true")
     ap.add_argument("--app", action="store_true")
     ap.add_argument("--no-app", action="store_true")
+    ap.add_argument("--after", type=int, default=0, help=argparse.SUPPRESS)  # these two: BlenderHub.exe --uninstall
+    ap.add_argument("--tell", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--module", action="append", default=[])
     args = ap.parse_args()
 
     check_platform()
     if args.app:
-        remove_app() if args.uninstall else build_app()
+        remove_app(args.after, args.tell) if args.uninstall else build_app()
         return
     if args.uninstall:  # removing must work even if Blender is gone
         entry = {"command": sys.executable, "args": [HUB], "env": {}}  # removal matches by name: no stdio probe

@@ -55,7 +55,7 @@ Other clients:
 powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeCode      # claude mcp add (user scope)
 powershell -ExecutionPolicy Bypass -File install.ps1 -Cursor          # ~/.cursor/mcp.json
 powershell -ExecutionPolicy Bypass -File install.ps1 -Print           # just print the JSON entry
-powershell -ExecutionPolicy Bypass -File install.ps1 -App                      # only (re)build the app and its desktop shortcut
+powershell -ExecutionPolicy Bypass -File install.ps1 -App                      # only (re)build the app, its desktop icon and its entry in Windows
 powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Windows      # always a Blender window per session, also with the app
 powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -NoApp        # without the app: each session opens a Blender window
 powershell -ExecutionPolicy Bypass -File install.ps1 -App -Uninstall           # remove only the app: back to Blender windows
@@ -78,9 +78,11 @@ Use **`pythonw.exe`** (next to `python.exe`): it talks MCP over stdio exactly th
 
 **The app is optional.** The hub does all the work; the app only shows it. With the app, Blender runs without its window and you watch every job in the app. Without it, each session opens a Blender window, as before 0.15. You can also ask your agent for a window in the prompt at any time (`gui=true`): the job stays in the app too. `BLENDER_HUB_GUI_DEFAULT` decides for both cases: `1` = always a window, `0` = never unless asked.
 
-Unless you pass `-NoApp`, the installer also builds `app\BlenderHub.exe` on your machine with the C# compiler that ships with Windows (no binary is downloaded or stored in this repository) and puts a **Blender Hub** shortcut on the desktop.
+Unless you pass `-NoApp`, the installer also builds `app\BlenderHub.exe` on your machine with the C# compiler that ships with Windows (no binary is downloaded or stored in this repository) and puts the **Blender Hub** icon on the desktop.
 
-Uninstall: `powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Uninstall` (or `-ClaudeCode` / `-Cursor`; add `-Config "<path>"` if several Claude Desktop configs exist). Every config file is backed up before it is written (`<file>.bak-blender-hub-<timestamp>`). Uninstalling also removes the shortcut, `BlenderHub.exe` and `launcher.json` (add `-NoApp` to keep them, e.g. when another client still uses the hub); autosaves and archives stay in the state folder. Keep the cloned folder where it is: the config points to it.
+**Uninstall only the app** like any other program: Windows *Settings > Apps > Installed apps > Blender Hub > Uninstall* (or `install.ps1 -App -Uninstall`). Models, history and `.blend` files stay, the hub goes on working, and from then on each job opens a Blender window again. `install.ps1 -App` brings the app back. When the installer was started from inside Claude Desktop from the Microsoft Store (by an agent, for example), Windows does not see the entry until you open **Blender Hub** once from the desktop.
+
+Uninstall everything: `powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Uninstall` (or `-ClaudeCode` / `-Cursor`; add `-Config "<path>"` if several Claude Desktop configs exist). Every config file is backed up before it is written (`<file>.bak-blender-hub-<timestamp>`). Uninstalling also removes the desktop icon, `BlenderHub.exe` and `launcher.json` (add `-NoApp` to keep them, e.g. when another client still uses the hub); autosaves and archives stay in the state folder. Keep the cloned folder where it is: the config points to it.
 
 ### Updating
 1. Finish or save open work (`hub_save`): Blenders that are already open keep the old version until they close, and the app shows no live preview for them.
@@ -111,7 +113,7 @@ Follow these steps exactly. Stop and tell the user if a step fails; do not impro
    powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeCode -Test -Yes
    powershell -ExecutionPolicy Bypass -File install.ps1 -Cursor -Test -Yes
    ```
-   - `[ OK ] smoke test passed` means a background Blender started, ran code, measured, rendered and stopped; `[ OK ] app ready` means `BlenderHub.exe` and its desktop shortcut exist (not with `-NoApp`).
+   - `[ OK ] smoke test passed` means a background Blender started, ran code, measured, rendered and stopped; `[ OK ] app ready` means `BlenderHub.exe` and its desktop icon exist (not with `-NoApp`). If it also says that the installer runs inside a Microsoft Store app, tell the user to open **Blender Hub** once from the desktop: Windows then lists it under Installed apps.
    - `[WARN] a Blender WINDOW could not be opened here` (only with `-Windows` or `-NoApp`): re-run without them, so that agents work without windows and the user watches in the app.
    - `several Claude Desktop configs found`: show the list to the user and re-run with `-Config "<chosen path>"`.
    - `is not valid JSON` / `is not a JSON object`: the client's config is broken; show the user the path, nothing was changed.

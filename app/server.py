@@ -802,6 +802,20 @@ def _app_windows():
     return found
 
 
+def close_windows():
+    """The app is being uninstalled. Only windows of Edge: another program may show the same title."""
+    u, k = ctypes.windll.user32, ctypes.windll.kernel32
+    k.OpenProcess.restype = ctypes.c_void_p
+    for h in _app_windows():
+        pid, buf, n = ctypes.c_ulong(), ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
+        u.GetWindowThreadProcessId(ctypes.c_void_p(h), ctypes.byref(pid))
+        p = k.OpenProcess(0x1000, False, pid.value)
+        if p:
+            if k.QueryFullProcessImageNameW(ctypes.c_void_p(p), 0, buf, ctypes.byref(n)) and buf.value.lower().endswith("msedge.exe"):
+                u.PostMessageW(ctypes.c_void_p(h), 0x10, None, None)  # WM_CLOSE
+            k.CloseHandle(ctypes.c_void_p(p))
+
+
 def _focus_window():
     """Brings an open app window to the front. True if there was one."""
     u = ctypes.windll.user32
@@ -901,6 +915,8 @@ def serve(window, quiet=False):
 
 
 def main():
+    if "--close" in sys.argv:
+        return close_windows()
     if "--serve" in sys.argv:
         return serve(window=False)
     auto = "--auto" in sys.argv
