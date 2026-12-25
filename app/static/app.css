@@ -12,6 +12,8 @@ button:focus-visible,input:focus-visible,.card:focus-visible,#gl:focus-visible{o
 .ghost{background:none;border-color:transparent;color:var(--dim)}.ghost:hover{color:var(--text);border-color:var(--line)}
 h1,h2,.num{font-family:var(--num);font-weight:600;font-stretch:90%}
 #top{display:flex;align-items:center;gap:14px;padding:0 18px;height:52px;border-bottom:1px solid var(--line);flex:none}
+#top button,#totals{flex:none;white-space:nowrap}
+#title,#sub{min-width:0}
 #title{font-size:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #sub,#totals{color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #totals{font-family:var(--num)}

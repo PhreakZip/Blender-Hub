@@ -2,7 +2,7 @@
 
 Standard library only. worker.py writes (one file per Blender process, so nothing is ever locked), the Blender Hub app reads.
 
-    <state>/history/<model id>/<start ms>-<pid>.json   one session: only its process writes it
+    <state>/history/<model id>/<start ms>-<pid>-<k>.json  one stay of a Blender with it: only its process writes it
                                model.zip               the last 3D model: manifest.json + its blobs
                                old.json                found in the autosaves of a hub older than 0.15
                                removed                 the user deleted it from the history
@@ -19,6 +19,7 @@ import shutil
 import threading
 import time
 import zipfile
+import zlib
 
 PAUSE_S = 300            # an agent thinks between commands; after this long nobody is working
 MAX_ZIP = 32 << 20       # a model larger than this keeps its record and photo only
@@ -31,23 +32,42 @@ GENERIC = set("test teste tests testing prop props model models modelo modelos a
               "task tarefa build fix fixes blender scene cena object objeto item new novo unnamed agent agente main tmp temp demo".split())
 DEFAULTS = {"cube", "sphere", "icosphere", "cylinder", "cone", "torus", "plane", "circle", "grid", "suzanne", "monkey", "empty", "light", "sun", "point",
             "spot", "area", "camera", "curve", "beziercurve", "text", "mesh", "object", "armature", "cubo", "esfera", "cilindro", "plano"}
-_REVIEW = re.compile(r"\b(?:r|rev|review|revision|revis[aã]o|round|rodada)\W{0,2}(\d{1,3})\b|\b(?:review|revision|revis[aã]o)\b", re.I)
+# A review number: "review 3", "rev. 3", "revisão 3" anywhere; "r3" and "round 3" only where a name ends (R6, R8 and R15 are not:
+# those are rigs, cars and the like, so a capital R counts up to 5, and r15 never).
+_A, _Z = r"(?<![^\W_])", r"(?![^\W_])"
+_END = r"(?=\s*(?:$|[)\]:,;|/]|[-\u2013\u2014]\s))"
+_REVIEW = re.compile(_A + r"(?:(?i:rev|review|revision|revis[aã]o)[\W_]{0,2}(\d{1,3})" + _Z + r"|(?i:review|revision|revis[aã]o)" + _Z +
+                     r"|(?i:round|rodada)[\W_]{0,2}(\d{1,3})" + _Z + _END + r"|(?:r(?!15)(\d{1,2})|R([1-5]))" + _Z + _END + ")")
 
 
 # ---------------------------------------------------------------- names
+def clean(text):
+    """Half an emoji (a client cut the text) cannot be written to a file."""
+    return str(text or "").encode("utf-8", "replace").decode("utf-8")
+
+
+def _name(label):
+    """Without the review number, and without what follows it: "castle r2: new roof" is work on the castle."""
+    label = clean(label)
+    m = next((m for m in _REVIEW.finditer(label) if re.search(r"\w", label[:m.start()])), None)
+    if m and re.match(r"[\s)\]]*[:,;|/\-\u2013\u2014]", label[m.end():]):
+        label = label[:m.end()]
+    return _REVIEW.sub(" ", label)
+
+
 def work_name(label):
     """A label without its review number: "Castle r2", "castle (review 3)" and "castle" are the same work; "castle v2" is not."""
-    return " ".join(re.findall(r"\w+", _REVIEW.sub(" ", str(label or "").lower()).replace("_", " ")))
+    return " ".join(re.findall(r"\w+", _name(label).lower().replace("_", " ")))
 
 
 def review_number(label):
-    return max([int(m.group(1)) for m in _REVIEW.finditer(str(label or "")) if m.group(1)] or [0])
+    return max([int(x) for m in _REVIEW.finditer(clean(label)) for x in m.groups() if x] or [0])
 
 
 def title_of(label):
     """The label as written, without its review number."""
-    s = re.sub(r"[\(\[]\s*[\)\]]", " ", _REVIEW.sub(" ", str(label or "")))
-    return re.sub(r"\s+", " ", s).strip(" -–—:,;.·|/#")[:80]
+    s = re.sub(r"[\(\[]\s*[\)\]]", " ", _name(label))
+    return re.sub(r"\s+", " ", s).strip(" -–—_:,;.·|/#([")[:80]
 
 
 def related(a, b):
@@ -68,17 +88,17 @@ def own_names(names):
 
 
 # ---------------------------------------------------------------- files
-def store(path, data):
+def store(path, data, tries=20):
     tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
-    raw = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    raw = data if isinstance(data, bytes) else json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(tmp, "wb") as f:
         f.write(raw)
-    _move(tmp, path)
+    _move(tmp, path, tries)
 
 
-def _move(tmp, path):
-    for i in range(20):
+def _move(tmp, path, tries=20):
+    for i in range(tries):
         try:
             os.replace(tmp, path)
             return
@@ -97,7 +117,11 @@ def load(path):
             return d if isinstance(d, dict) else None
         except FileNotFoundError:
             return None
-        except (OSError, ValueError):
+        except ValueError:  # damaged: once more, it may have been replaced at this moment
+            if i:
+                return None
+            time.sleep(0.01)
+        except OSError:
             time.sleep(0.01 * (i + 1))
     return None
 
@@ -111,7 +135,7 @@ def new_id():
 
 
 def _label_dir(state, name):
-    return os.path.join(state, "history", "_labels", hashlib.blake2b(name.encode(), digest_size=10).hexdigest())
+    return os.path.join(state, "history", "_labels", hashlib.blake2b(name.encode("utf-8", "replace"), digest_size=10).hexdigest())
 
 
 # ---------------------------------------------------------------- time
@@ -143,24 +167,58 @@ def sessions(state, mid, but=None):
 
 def total(parts):
     """Every session of one model -> seconds. s0: time that the model's own file knows of and no record here has (they are gone,
-    or were made on another computer)."""
-    return length([s for p in parts for s in p.get("spans") or ()]) + max([p.get("s0") or 0 for p in parts], default=0)
+    or were made on another computer). `part`: what was put into it (see whole)."""
+    return length([s for p in parts for s in p.get("spans") or ()]) + max([p.get("s0") or 0 for p in parts if not p.get("part")], default=0) \
+        + sum(p.get("s0") or 0 for p in parts if p.get("part"))
+
+
+def whole(state, mid, but=None):
+    """The sessions of a model, and of the parts that other agents made for it, until they were put in."""
+    own = sessions(state, mid, but)
+    return own + _parts(state, own, (mid,))
+
+
+def _parts(state, own, seen):
+    got, out = {}, []
+    for p in own:
+        for pid, x in (p.get("parts") or {}).items():
+            at, s, born = (float(v or 0) for v in x)
+            a = got.get(pid) or (0.0, 0.0, born)
+            got[pid] = max(a[0], at), max(a[1], s), min(a[2], born)
+    for pid, (at, s, born) in got.items():
+        if pid in seen or len(seen) > 6:
+            continue
+        theirs = sessions(state, pid)
+        theirs += _parts(state, theirs, (*seen, pid))
+        spans, left = [], s
+        for a, b in union([[a, min(b, at)] for p in theirs for a, b in p.get("spans") or () if a < at]):  # as much as its mark says
+            if left > 0:
+                spans.append([a, min(b, a + left)])
+                left -= b - a
+        agents = {}
+        for p in theirs:
+            agents.update({a["name"]: a for a in p.get("agents") or ()})
+        out.append({"id": pid, "part": True, "first": born, "born": born, "last": at, "spans": spans, "s0": max(0.0, s - length(spans)), "agents": list(agents.values())})
+    return out
 
 
 def merged(parts, old=None):
     """One entry of the history out of its sessions."""
+    put_in, parts = [p for p in parts if p.get("part")], [p for p in parts if not p.get("part")]
     if not parts:
         return dict(old, old=True, s=None, n=None, since=None) if old else None
-    new = max(parts, key=lambda p: p.get("last") or 0)
+    late = sorted(parts, key=lambda p: -(p.get("last") or 0))
     agents, labels, files, events = [], [], [], []
-    for p in sorted(parts, key=lambda p: -(p.get("last") or 0)):
+    for p in late + put_in:
         agents += [a for a in p.get("agents") or () if a["name"] not in {x["name"] for x in agents}]
         labels += [x for x in p.get("labels") or () if x not in labels]
         files += [x for x in p.get("files") or () if x not in files]
         events += p.get("events") or []
-    return {"id": new["id"], "title": next((p["title"] for p in parts if p.get("title")), None), "first": parts[0].get("born") or parts[0]["first"],
-            "last": new["last"], "s": total(parts), "n": max(p.get("n") or 0 for p in parts), "agents": agents[:12], "labels": labels[:12],
-            "files": files[:6], **{k: next((p[k] for p in sorted(parts, key=lambda p: -(p.get("last") or 0)) if p.get(k) is not None), None) for k in ("objects", "tris")},
+    new = late[0]
+    return {"id": new["id"], "title": next((p["title"] for p in parts if p.get("title")), None),
+            "first": min([parts[0].get("born") or parts[0]["first"]] + [p["born"] for p in put_in if p.get("born")]),
+            "last": new["last"], "s": total(parts + put_in), "n": max(p.get("n") or 0 for p in parts), "agents": agents[:12], "labels": labels[:12],
+            "files": files[:6], **{k: next((p[k] for p in late if p.get(k) is not None), None) for k in ("objects", "tris")},
             "end": (new.get("stopped") or {}).get("why"),
             "picture": max((p["picture"] for p in parts if p.get("picture")), key=lambda x: x["at"], default=None) or (old or {}).get("picture"),
             "events": sorted(events, key=lambda e: e.get("at") or 0)[-EVENTS:], "old": bool(old), "since": parts[0]["first"] if old else None}
@@ -168,62 +226,105 @@ def merged(parts, old=None):
 
 # ---------------------------------------------------------------- one Blender process working on a model
 class Track:
-    """Time, reviews and record of the model in this Blender. `now` is always passed in: the clock can be simulated."""
+    """Time, reviews and record of the model in this Blender. `now` is always passed in: the clock can be simulated.
+
+    Which model that is: what the opened file says (adopt); the same work built again by its script (join); or a new one. When
+    the Blender goes on to another model (leave), the record of the first ends where the work on it did and stays as it was;
+    each stay with a model has a file of its own."""
 
     def __init__(self, state, worker, pid, now):
-        self.state, self.worker, self.pid = state, worker, pid
+        self.state, self.worker, self.pid, self.files_made = state, worker, pid, 0
         self.lock = threading.RLock()
-        self.file = f"{int(now * 1000)}-{pid}.json"
-        self.id = None
-        self.others, self.saved_at, self.dirty, self.fresh = [], 0.0, False, 0
-        self.lease_at = self.number = None
+        self.id = self.label = self.lease_at = self.number = self.cut = None
+        self.others, self.saved_at, self.dirty, self.fresh, self.touched, self.changed = [], 0.0, False, 0, False, False
+        self.gone = {}  # ids that turned out to be another model's
         self._clean(now)
 
     def _clean(self, now):
+        self.file = f"{int(now * 1000)}-{self.pid}-{self.files_made}.json"
+        self.files_made += 1
         self.first, self.born, self.last, self.spans, self.open, self.running = now, None, now, [], False, False
-        self.s0, self.n, self.armed, self.stopped, self.changers = 0.0, 0, False, None, []
-        self.title, self.labels, self.agents, self.files, self.names, self.events = None, [], {}, [], [], []
+        self.s0, self.n, self.armed, self.stopped, self.changers, self.look = 0.0, 0, False, None, [], None
+        self.title, self.labels, self.agents, self.files, self.names, self.events, self.parts = None, [], {}, [], [], [], {}
         self.objects = self.tris = self.picture = self.forked_from = self.agent = None
+        self.others, self.written = [], False
+        self._remember()
+
+    def _remember(self):
+        """How it was when this lease began, in case the lease turns out to be about another model."""
+        self.was = {"n": self.n, "armed": self.armed, "stopped": self.stopped, "changers": list(self.changers), "labels": list(self.labels), "title": self.title}
 
     # ---- which model
     def adopt(self, mid, s=0.0, n=0, born=None):
-        """This Blender holds the model `mid`, known from before: its time and reviews go on from where they were."""
+        """The file in this Blender says that it is the model `mid`: its time and reviews go on from where they were."""
         with self.lock:
             if mid == self.id:
                 return
-            self._leave_file(mid)
-            self.id, self.fresh = mid, 0
-            with contextlib.suppress(OSError):
-                os.remove(os.path.join(folder(self.state, mid), "removed"))
-            self.others = sessions(self.state, mid, self.file)
-            self.s0 = max(0.0, float(s or 0) - total(self.others))
-            self.n = max([self.n, int(n or 0)] + [p.get("n") or 0 for p in self.others])
-            self.born = born or (self.others[0].get("born") or self.others[0]["first"] if self.others else None)
-            if self.others:
-                p = max(self.others, key=lambda p: p.get("last") or 0)
-                self.title = next((x["title"] for x in self.others if x.get("title")), None) or self.title
-                self.armed, self.stopped = bool(p.get("armed")) or self.armed, p.get("stopped") if not self.changers else None
-                if self.changers and self.armed and p.get("stopped") and p.get("armed"):  # recognized after its first change: that was a return
-                    back = p["stopped"]
-                    if not (self.agent in (back.get("agents") or ()) and (self.spans or [[self.last]])[0][0] - back["at"] < PAUSE_S):
-                        self.n = max([self.n] + [(q.get("n") or 0) + 1 for q in self.others])
-                self.changers = sorted(set(self.changers) | set(p.get("changers") or ()))
-            self.dirty = True
+            if self.id:
+                theirs = [x for p in sessions(self.state, mid) for x in (p.get("title"), *(p.get("labels") or ())) if x]
+                if self.fresh and self.title and any(related(x, self.title) for x in theirs):
+                    return self.join(mid, s, n, born)  # begun a moment ago under the same name: that was already work on it
+                self.leave(self.cut)
+            self._hold(mid, s, n, born)
 
-    def _leave_file(self, new):
-        """What this process wrote under a provisional id moves along; a finished model keeps its record."""
-        if self.id and self.fresh:
-            d = folder(self.state, self.id)
+    def join(self, mid, s=0.0, n=0, born=None):
+        """What was begun as a new model is `mid`, built again: all of this session belongs to it."""
+        with self.lock:
+            d, self.gone[self.id] = folder(self.state, self.id), mid
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(d, self.file))
                 shutil.rmtree(d) if not [f for f in os.listdir(d) if f.endswith(".json")] else None
-        elif self.id:
-            self.save(self.last, force=True)
-            keep = self.lease_at, self.last, self.open, self.number
-            self._clean(self.last)
-            self.lease_at, last, was_open, self.number = keep
-            if was_open:
-                self.spans, self.open = [[last, last]], True
+            self._hold(mid, s, n, born)
+
+    def _hold(self, mid, s, n, born):
+        self.id, self.fresh = mid, 0
+        with contextlib.suppress(OSError):
+            os.remove(os.path.join(folder(self.state, mid), "removed"))
+        own = sessions(self.state, mid, self.file)
+        self.others = own + _parts(self.state, [*own, {"parts": self.parts}], (mid,))
+        self.s0 = max(0.0, float(s or 0) - total([dict(p, s0=p["s0"] if p.get("part") else 0) for p in self.others]))
+        self.n = max([self.n, int(n or 0)] + [p.get("n") or 0 for p in own])
+        self.born = born or (own[0].get("born") or own[0]["first"] if own else None)
+        if own:
+            p = max(own, key=lambda p: p.get("last") or 0)
+            self.title = next((x["title"] for x in own if x.get("title")), None) or self.title
+            self.armed, self.stopped = bool(p.get("armed")) or self.armed, p.get("stopped") if not self.changers else None
+            if self.changers and self.armed and p.get("stopped") and p.get("armed"):  # recognized after its first change: that was a return
+                back = p["stopped"]
+                if not (self.agent in (back.get("agents") or ()) and (self.spans or [[self.last]])[0][0] - back["at"] < PAUSE_S):
+                    self.n = max([self.n] + [(q.get("n") or 0) + 1 for q in own])
+            self.changers = sorted(set(self.changers) | set(p.get("changers") or ()))
+        self.was = dict(self.was, title=self.title)
+        self.dirty = True
+
+    def leave(self, since=None):
+        """This Blender goes on to something else. The record of the model ends at `since`; the time after it is the next one's."""
+        with self.lock:
+            since = self.last if since is None else since
+            spans, was, label = self.spans, self.was, self.label
+            keep = self.lease_at, self.open, self.running, self.agent, self.last, self.cut, self.touched
+            self.spans = [[a, min(b, since)] for a, b in spans if a < since]
+            whole_lease = self.lease_at is not None and since <= self.lease_at  # nothing of this lease was about it
+            changed = self.touched if whole_lease else self.changed and self.cut is not None  # what goes on to the next one
+            changers = [a for a in self.changers if whole_lease and a not in was["changers"] or a == self.agent] if changed else []
+            if whole_lease:
+                self.n, self.armed, self.stopped, self.changers, self.labels, self.title = (was[k] for k in ("n", "armed", "stopped", "changers", "labels", "title"))
+            elif self.open:
+                self.stopped = {"at": min(self.last, since), "agents": [self.agent] if self.agent else [], "why": "released"}
+            if self.spans:
+                self.last, self.dirty = max(b for _, b in self.spans), True
+                self.save(self.last, force=True)
+            elif self.written:
+                with contextlib.suppress(OSError):
+                    os.remove(os.path.join(folder(self.state, self.id), self.file))
+            self._clean(keep[4])
+            self.lease_at, self.open, self.running, self.agent, self.last, self.cut, self.touched = keep
+            self.changers, self.armed, self.number = changers, bool(changers), review_number(label) or None
+            self.spans = [[max(a, since), b] for a, b in spans if b > since] or ([[self.last, self.last]] if self.open else [])
+            self.id, self.fresh = None, 0
+            if label:
+                self.labels = [label]
+                self.title = None if is_generic(label) else title_of(label)
 
     def begin_model(self, now):
         """A model nobody saw before."""
@@ -232,24 +333,45 @@ class Track:
             self.fresh = 10  # commands during which it may still turn out to be an old one
             self.dirty = True
 
-    def fork(self, now):
-        """From now on this is another model, made from a copy: its clock starts at zero."""
+    def fork(self, now, since=None):
+        """From now on this is another model, made from a copy: its clock starts with the work on it."""
         with self.lock:
-            old, was, lease_at, agent = self.id, self.open, self.lease_at, self.agent
-            labels = self.labels[-1:]
-            self.save(now, force=True)
-            self._clean(now)
-            self.id, self.others, self.forked_from, self.fresh = new_id(), [], old, 0
-            self.labels, self.lease_at, self.agent, self.open = labels, lease_at, agent, was
-            self.title = title_of(labels[0]) if labels and not is_generic(labels[0]) else None
-            self.spans = [[now, now]] if was else []
-            self.dirty = True
+            old = self.id
+            self.leave(self.last if since is None else since)
+            self.begin_model(now)
+            self.forked_from, self.fresh = old, 0
 
-    def another(self, label, file):
-        """A copy that became another model: its label and its file name agree on a name that is not this model's."""
-        stem = os.path.splitext(os.path.basename(file or ""))[0]
-        return bool(self.id and self.title and label and stem) and related(label, stem) and not is_generic(label) \
-            and not related(self.title, label) and not related(self.title, stem) and not any(related(x, label) for x in self.labels)
+    def elsewhere(self, label, before=False):
+        """Is this label the name of other work? before: of a lease that has not begun."""
+        if not self.id or not label or is_generic(label):
+            return False
+        have = [self.was["title"] if not before else self.title, *(self.labels if before else self.was["labels"]), *(x for p in self.others for x in p.get("labels") or ())]
+        have = [x for x in have if x and not is_generic(x)]
+        return bool(have) and not any(related(x, label) for x in have)
+
+    def variant(self, label, file, before=False):
+        """A copy that became another model: its label and its file name agree on a name that is not this model's, and it is not a
+        file this model was saved to."""
+        name = os.path.basename(file or "")
+        known = {x.lower() for x in [*self.files, *(x for p in self.others for x in p.get("files") or ())]}
+        return self.elsewhere(label, before) and name.lower() not in known and related(label, os.path.splitext(name)[0])
+
+    def is_mine(self, mid, label):
+        """Is the model `mid` of a part that came in the very work of this lease (and not just something put into it)?"""
+        names = {work_name(x) for p in sessions(self.state, mid) for x in (p.get("title"), *(p.get("labels") or ())) if x}
+        return not label or is_generic(label) or work_name(label) in names
+
+    def put_in(self, now, mid, s=0.0, n=0, born=None):
+        """A part made elsewhere came into this model. It counts when it was made for it: its name says so, or it was begun within the last day."""
+        with self.lock:
+            theirs = sessions(self.state, mid)
+            names = [x for p in theirs for x in (p.get("title"), *(p.get("labels") or ())) if x]
+            born = born or (theirs[0].get("born") or theirs[0]["first"] if theirs else now)
+            if mid == self.id or not (now - born < 86400 or self.title and any(related(x, self.title) for x in names)):
+                return
+            self.parts[mid] = [now, s, born]
+            own = [p for p in self.others if not p.get("part")]
+            self.others, self.dirty = own + _parts(self.state, [*own, {"parts": self.parts}], (self.id,)), True
 
     def same_as(self, now):
         """The same work done again in a new Blender (its build script ran again): same label, and mostly the same parts, or
@@ -277,8 +399,13 @@ class Track:
     # ---- time
     def lease(self, now, label=None):
         with self.lock:
+            label = clean(label)[:200] or None
             if not self.open:
-                self.lease_at = now
+                if not self.id:  # whoever was here before built nothing
+                    self.spans, self.labels, self.title = [], [], None
+                self.lease_at, self.touched = now, False
+                self._remember()
+            self.label = label
             if label:
                 self.labels = [x for x in self.labels if x != label][-11:] + [label]
                 self.number = review_number(label) or None
@@ -290,6 +417,7 @@ class Track:
         """A command starts. bridge: it ends a job that ran elsewhere all the time (a photo in the render worker)."""
         with self.lock:
             now = max(now, self.last if self.spans else now)
+            self.cut = now if self.touched or self.lease_at is None else self.lease_at  # where another model would begin
             if self.open:
                 if bridge or now - self.last <= PAUSE_S:
                     self.spans[-1][1] = now
@@ -300,7 +428,15 @@ class Track:
                 start = max(self.lease_at or now, now - PAUSE_S)
                 self.spans.append([min(start, now), now])
                 self.open = True
-            self.last, self.running = now, True
+            self.last, self.running, self.dirty = now, True, True
+            self.save(now)
+
+    def tick(self, now):
+        """From another thread, every few seconds of a long command: Blender may be killed in the middle of it."""
+        with self.lock:
+            if self.running and self.spans:
+                self.spans[-1][1], self.dirty = max(now, self.spans[-1][1]), True
+                self.save(now)
 
     def end(self, now, agent=None, changed=False, photo=False):
         with self.lock:
@@ -308,7 +444,7 @@ class Track:
             if not self.open:
                 return
             self.spans[-1][1] = self.last = now
-            self.running, self.dirty = False, True
+            self.running, self.dirty, self.changed = False, True, bool(changed)
             back = self.stopped
             if back:
                 quick = agent in (back.get("agents") or ()) and self.spans[-1][0] - back["at"] < PAUSE_S
@@ -316,7 +452,9 @@ class Track:
                     self.n, self.armed = self.n + 1, False
                 self.stopped = None
             elif photo and self.armed and self.changers and agent and agent not in self.changers:
-                self.n, self.armed = self.n + 1, False  # a reviewer looks at it in the same Blender
+                self.n, self.armed, self.look = self.n + 1, False, agent  # a reviewer looks at it in the same Blender
+            elif changed and agent and agent == self.look:  # no: somebody who looked before building
+                self.n, self.look = max(0, self.n - 1), None
             if self.number:
                 if self.number > self.n:
                     self.n, self.armed = self.number, False
@@ -324,7 +462,7 @@ class Track:
             if agent:
                 self.agent = agent
             if changed:
-                self.armed = True
+                self.armed = self.touched = True
                 if agent and agent not in self.changers:
                     self.changers.append(agent)
 
@@ -334,7 +472,7 @@ class Track:
             if self.open:
                 self.spans[-1][1] = self.last = max(self.last, min(now, self.last + PAUSE_S))
                 self.stopped = {"at": self.last, "agents": [self.agent] if self.agent else [], "why": why}
-                self.open, self.running, self.lease_at, self.dirty = False, False, None, True
+                self.open, self.running, self.lease_at, self.look, self.label, self.dirty = False, False, None, None, None, True
 
     def seconds(self):
         with self.lock:
@@ -352,17 +490,17 @@ class Track:
                 "last": self.last, "spans": [[round(a, 1), round(b, 1)] for a, b in self.spans], "s0": round(self.s0, 1), "n": self.n,
                 "armed": self.armed, "stopped": self.stopped, "changers": self.changers[:20], "title": self.title, "labels": self.labels,
                 "agents": [dict(v, name=k) for k, v in list(self.agents.items())[-20:]], "files": self.files[-6:], "names": self.names[:200],
-                "objects": self.objects, "tris": self.tris, "picture": self.picture, "events": self.events[-EVENTS:], "forked_from": self.forked_from}
+                "objects": self.objects, "tris": self.tris, "picture": self.picture, "events": self.events[-EVENTS:], "forked_from": self.forked_from, "parts": self.parts}
 
-    def save(self, now, force=False):
+    def save(self, now, force=False, patient=False):
         """At most every 5 s, and whenever something ends. Never raises: a full disk must not stop the work."""
         with self.lock:
             if not self.id or not self.spans or not self.dirty or not force and now - self.saved_at < 5:
                 return
             self.saved_at = now
-            with contextlib.suppress(OSError):
-                store(os.path.join(folder(self.state, self.id), self.file), self.record())
-                self.dirty = False
+            with contextlib.suppress(Exception):
+                store(os.path.join(folder(self.state, self.id), self.file), self.record(), 20 if patient else 4)
+                self.dirty, self.written = False, True
                 for label in self.labels:
                     if not is_generic(label):
                         d = _label_dir(self.state, work_name(label))
@@ -389,7 +527,7 @@ def write_model(state, mid, manifest, ids, blobs):
                         raise ValueError("too large")
         _move(tmp, path)
         return True
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+    except (OSError, ValueError, KeyError, EOFError, zlib.error, zipfile.BadZipFile):
         with contextlib.suppress(OSError):
             os.remove(tmp)
         return False
@@ -399,7 +537,7 @@ def read_manifest(state, mid):
     try:
         with zipfile.ZipFile(os.path.join(folder(state, mid), "model.zip")) as z:
             return json.loads(z.read("manifest.json"))
-    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
+    except (OSError, ValueError, KeyError, EOFError, zlib.error, zipfile.BadZipFile):
         return None
 
 
@@ -407,7 +545,7 @@ def read_blob(state, mid, bid):
     try:
         with zipfile.ZipFile(os.path.join(folder(state, mid), "model.zip")) as z:
             return z.read(bid)
-    except (OSError, KeyError, zipfile.BadZipFile):
+    except (OSError, KeyError, EOFError, zlib.error, zipfile.BadZipFile):
         return None
 
 

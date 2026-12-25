@@ -21,6 +21,7 @@ param(
   [switch]$Yes,
   [switch]$Background,
   [switch]$Windows,
+  [switch]$FollowApp,
   [switch]$App,
   [switch]$NoApp,
   [string[]]$Module,
@@ -70,6 +71,7 @@ if ($Uninstall)     { $a += "--uninstall" }
 if ($Yes)           { $a += "--yes" }
 if ($Background)    { $a += "--background" }
 if ($Windows)       { $a += "--windows" }
+if ($FollowApp)     { $a += "--follow-app" }
 if ($App)           { $a += "--app" }
 if ($NoApp)         { $a += "--no-app" }
 # with -File, "K=a.py","L=b.py" arrives as one text

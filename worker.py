@@ -94,6 +94,7 @@ finally:
 LOCK = threading.RLock()       # PARTS/AGENTS/KEYS/NOTICES/PENDING/STATUS between network and main thread
 PARTS = {}                     # token -> {"label", "mode", "ttl", "expires"}
 EXPIRED = {}                   # token -> when it expired
+GRANTED = {}                   # token -> its turn (1, 2, 3...), also after its lease ended
 AGENTS = {}                    # agent -> live token currently using it
 KEYS = {}                      # agent -> agent_key hash (persisted to --keys: survives restarts)
 REISSUES = {}                  # agent -> [{"by": lease label, "at": date}] (the original owner gets told)
@@ -1026,24 +1027,41 @@ def cmd_lease(req):
         raise ValueError("mode = exclusive | shared")
     ttl = min(max(float(req.get("ttl", LEASE_TTL_DEFAULT)), 2.0), LEASE_TTL_MAX)
     auto_label = not req.get("label")
-    label = str(req.get("label") or "unnamed")[:60]
+    full = _history.clean(req.get("label"))[:200]  # sessions write whole sentences here: compared whole, shown short
+    label, after = full[:60] or "unnamed", req.get("after")
     with LOCK:
         live = list(PARTS.values())
         if mode == "exclusive" and live:
             raise PermissionError(f"worker in use by {len(live)} lease(s): {[p['label'] for p in live]}")
         if mode == "shared" and any(p["mode"] == "exclusive" for p in live):
             raise PermissionError("worker reserved in exclusive mode")
+        if after and after not in GRANTED:
+            raise PermissionError("this Blender was started again after that lease: hub_stop_worker(name) closes it")
+        if after and GRANTED.get(STATUS.get("changer"), 0) > GRANTED[after]:  # closing with a token that is over
+            raise PermissionError(f"{STATUS.get('changer_label') or 'another session'!r} changed this scene after you: if it is done too, hub_stop_worker(name) closes it")
         tok = secrets.token_hex(12)
-        PARTS[tok] = {"label": label, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label}
-        if _own_label(PARTS[tok]):  # what was worked on here: the next review of the same work comes back to this Blender
-            STATUS["labels"] = [x for x in STATUS["labels"] if x != label][-7:] + [label]
-            _save_keys()  # after a restart it is still this work, for the next review
+        PARTS[tok] = {"label": label, "full": full, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label}
+        if label != "stop":
+            GRANTED[tok] = len(GRANTED) + 1
+            if not len(bpy.data.objects) and not bpy.data.filepath and STATUS["labels"]:
+                STATUS["labels"] = []  # nothing is left here of what they were about
+            if bpy.data.filepath and not STATUS["labels"]:
+                _note_label(tok)
     if TRACK:
-        own = None if auto_label or label == "stop" else label
-        if own and not TRACK.spans and bpy.data.filepath and not _in_autosave() and TRACK.another(own, bpy.data.filepath):
+        own = None if auto_label or label == "stop" else full
+        if own and not TRACK.spans and bpy.data.filepath and not _in_autosave() and TRACK.variant(own, bpy.data.filepath, True):
             _fork_model()
         TRACK.lease(_now(), own)
     return {"token": tok, "mode": mode, "ttl": ttl, "worker": ARGS["name"]}
+
+
+def _note_label(tok):
+    """What was worked on here: the next review of the same work comes back to this Blender, also after a restart."""
+    with LOCK:
+        p = PARTS.get(tok)
+        if p and p.get("full") and _own_label(p) and STATUS["labels"][-1:] != [p["full"]]:
+            STATUS["labels"] = [x for x in STATUS["labels"] if x != p["full"]][-7:] + [p["full"]]
+            _save_keys()
 
 
 def cmd_renew(req):
@@ -3806,7 +3824,8 @@ def cmd_export_collection(req):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # Never write a Scene datablock (crashed Blender 5.2.3); write the collection only.
     if TRACK and TRACK.id:
-        coll["hub_model"] = _mark()  # the file holds no scene to carry it
+        with contextlib.suppress(Exception):
+            coll["hub_model"] = _mark()  # the file holds no scene to carry it
     try:
         bpy.data.libraries.write(path, {coll}, fake_user=True, path_remap="ABSOLUTE")
     finally:
@@ -3849,8 +3868,8 @@ def cmd_save(req):
     if not copy and not exclusive:
         raise PermissionError("save without copy changes everyone's file: requires an exclusive lease")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    if TRACK and TRACK.labels and TRACK.another(TRACK.labels[-1], path):
-        _fork_model()
+    if TRACK and TRACK.variant(TRACK.label, path):
+        _fork_model(TRACK.lease_at)
     _stamp()
     kept = _images_beside(path)  # before the file: see _save_images
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=copy)
@@ -3861,7 +3880,8 @@ def cmd_save(req):
 def _note_file(path):
     """The files this scene was opened from or saved to, as they were then."""
     with contextlib.suppress(OSError):
-        STATUS["saved"] = {**STATUS["saved"], os.path.normcase(path): os.path.getmtime(path)}
+        STATUS["saved"] = {**{k: v for k, v in STATUS["saved"].items() if k != os.path.normcase(path)}, os.path.normcase(path): os.path.getmtime(path)}
+        STATUS.update(last_file=path, last_file_at=time.time())
         _save_keys()
 
 
@@ -3876,7 +3896,8 @@ def cmd_quit(req):
         raise PermissionError(f"not closed, to keep the work: {STATUS['save_error']}")
     RUNNING = False
     _leave()
-    return {"bye": True}
+    newer = STATUS.get("last_file") and STATUS.get("changed_at", 0) > STATUS["last_file_at"]
+    return {"bye": True, "saved": STATUS["autosave_path"], **({"not_in": STATUS["last_file"]} if newer else {})}
 
 
 CMDS = {k[4:]: v for k, v in list(globals().items()) if k.startswith("cmd_")}
@@ -3917,6 +3938,7 @@ def dispatch(req):
     if cmd == "exec":  # (re)load modules BEFORE the ownership snapshot: their import is nobody's change
         _load_modules(req.get("_agent"))
     before = _snapshot(req.get("_agent"), exclusive) if touches else None
+    uids = _uids() if touches else None
     own_before = None
     if cmd in ("exec", "claim"):
         try:
@@ -3941,6 +3963,9 @@ def dispatch(req):
             _deliver(viol, req.get("_agent"))
             extra["violations"] = viol
         STATUS["dirty"] = True
+        if STATUS.get("just_changed") or _uids() != uids:
+            STATUS.update(changer=token, changer_label=PARTS.get(token, {}).get("label"), changed_at=time.time())
+            _note_label(token)
     if cmd == "lease":
         token = result["token"]
         STATUS["ended"] = None
@@ -3956,9 +3981,14 @@ def _mark():
 
 def _stamp(autosaves=None):
     """Main thread, before a file is written."""
-    if not TRACK or not TRACK.id:
-        return
-    with contextlib.suppress(Exception):
+    if TRACK:
+        with contextlib.suppress(Exception):
+            _identify()  # the user may have opened another file in this window
+            _write_mark(autosaves)
+
+
+def _write_mark(autosaves=None):
+    if TRACK.id:
         mark = _mark()
         for sc in bpy.data.scenes:
             if sc.library is None and sc.get("hub_model") != mark:
@@ -3972,7 +4002,9 @@ def _read_mark(block):
     with contextlib.suppress(Exception):
         d = json.loads(block.get("hub_model") or "null")
         if d and _history.ID_RE.fullmatch(str(d["id"])):
-            return {"mid": d["id"], "s": min(max(float(d.get("s") or 0), 0.0), 1e8), "n": min(max(int(d.get("n") or 0), 0), 9999), "born": float(d.get("born") or 0) or None}
+            born = float(d.get("born") or 0)
+            return {"mid": TRACK.gone.get(d["id"], d["id"]), "s": min(max(float(d.get("s") or 0), 0.0), 1e8),
+                    "n": min(max(int(d.get("n") or 0), 0), 9999), "born": born if 0 < born < time.time() + 86400 else None}
     return None
 
 
@@ -3981,31 +4013,92 @@ def _in_autosave():
     return p.startswith(os.path.normcase(os.path.abspath(os.path.join(ARGS["state"], "autosave"))) + os.sep)
 
 
-def _fork_model():
+def _new_shape(known=False):
+    """The 3D copy of the history is behind; known: and what it has so far is of another model."""
+    KEEP.update(dirty=True, late=0, **({"known": set()} if known else {}))
+
+
+def _fork_model(since=None):
     old = TRACK.id
-    if TRACK.open and TRACK.spans:  # what was done so far belongs to the model it was copied from
-        TRACK.save(time.time(), force=True)
-    TRACK.fork(time.time())
+    TRACK.fork(time.time(), since)
     print(f"[hub-worker] {old} was copied: this is now {TRACK.id}", flush=True)
-    _stamp()  # or its scene would still say that it is the other one
-    KEEP.update(known=set(), dirty=True)
+    _write_mark()  # or its scene would still say that it is the other one
+    _new_shape(True)
+
+
+def _next_work():
+    """This Blender was emptied and goes on to other work: the time since then is not the old model's."""
+    for sc in bpy.data.scenes:
+        if sc.library is None and "hub_model" in sc:
+            del sc["hub_model"]
+    TRACK.leave(TRACK.cut)
+    _new_shape(True)
 
 
 def _identify():
-    """Which model is in this scene? Its file says so. Nothing is known about any other file until somebody works on it."""
+    """Which model is in this scene? Its file says so. True: another one than before."""
     m = _read_mark(bpy.context.scene)
-    if m is None and not TRACK.id:
-        there = {x["mid"]: x for x in map(_read_mark, bpy.data.collections) if x}
-        m = next(iter(there.values())) if len(there) == 1 else None
-        if m is None and _in_autosave():  # an autosave of an older version
-            with contextlib.suppress(OSError):
-                d = os.path.dirname(bpy.data.filepath)
-                mid = (_history.load(os.path.join(d, "model.json")) or {}).get("id") or _history.old_id(d)
-                m = {"mid": mid} if mid else None
-    if m and m["mid"] != TRACK.id:
-        TRACK.adopt(**m)
-        KEEP.update(known=set(), dirty=True)
-    return bool(m)
+    loaded, STATUS["loaded"] = STATUS.get("loaded"), False
+    if m is None and loaded and TRACK.id and len(bpy.data.objects):
+        with LOCK:
+            nobody = not PARTS
+        if nobody:  # the user opened a file that no agent ever worked on
+            TRACK.leave()
+            _new_shape(True)
+    opened, STATUS["path_seen"] = bpy.data.filepath != STATUS.get("path_seen"), bpy.data.filepath
+    if m is None and not TRACK.id and opened and _in_autosave():  # an autosave of an older version
+        with contextlib.suppress(OSError):
+            d = os.path.dirname(bpy.data.filepath)
+            mid = (_history.load(os.path.join(d, "model.json")) or {}).get("id") or _history.old_id(d)
+            m = {"mid": mid} if mid else None
+    if not m or m["mid"] == TRACK.id:
+        return False
+    TRACK.adopt(**m)
+    _new_shape(True)
+    return True
+
+
+def _uids():
+    return {o.session_uid for o in bpy.data.objects if o.library is None}
+
+
+def _which_model(now, changed, before):
+    """After a command that may have changed the scene."""
+    came = [(c, _read_mark(c)) for c in bpy.data.collections if c.library is None and "hub_model" in c]  # exported by an agent, brought in here
+    parts = {m["mid"]: m for _, m in came if m}
+    if not _identify() and changed:
+        have = _uids()
+        if TRACK.id and not before & have and TRACK.elsewhere(TRACK.label):
+            _next_work()
+        if not TRACK.id and have:
+            only = next(iter(parts)) if len(parts) == 1 else None
+            if only and TRACK.is_mine(only, TRACK.label):
+                TRACK.adopt(**parts[only])
+            else:
+                TRACK.begin_model(now)
+            _new_shape(True)
+    if TRACK.fresh:
+        TRACK.fresh -= 1
+        TRACK.names = [o.name for o in list(bpy.data.objects)[:200]]
+        old = TRACK.same_as(now)
+        if old:
+            TRACK.join(old)
+            _write_mark()
+            _new_shape(True)
+    if TRACK.id:
+        for m in parts.values():
+            TRACK.put_in(now, **m)
+        for c, _ in came:
+            del c["hub_model"]
+
+
+def _track_ticks():
+    """A long command goes on for minutes: what it took so far is on disk if Blender does not survive it."""
+    while RUNNING:
+        time.sleep(2.0)
+        if TRACK.running:
+            with contextlib.suppress(Exception):
+                TRACK.tick(time.time())
 
 
 def _track_begin(req):
@@ -4015,30 +4108,21 @@ def _track_begin(req):
     with LOCK:
         if req.get("token") not in PARTS:
             return False
-    STATUS["objects_before"] = len(bpy.data.objects)
+    STATUS["objects_before"] = _uids() if cmd in TOUCHES_SCENE else set()
     TRACK.begin(time.time(), bridge=cmd == "render_commit")
     return True
 
 
 def _track_end(req, resp):
     cmd, agent, now = req.get("cmd"), req.get("_agent") or req.get("agent"), time.time()
-    changed = bool(STATUS.get("just_changed")) or cmd in TOUCHES_SCENE and len(bpy.data.objects) != STATUS.pop("objects_before", 0)
+    before = STATUS.pop("objects_before", None) or set()
+    changed = bool(STATUS.get("just_changed")) or cmd in TOUCHES_SCENE and _uids() != before
     photo = cmd in ("turntable", "render_commit", "screenshot") and bool(resp.get("ok"))
     TRACK.end(now, agent if isinstance(agent, str) else None, changed, photo)
     if cmd in TOUCHES_SCENE:
-        KEEP["dirty"] = True
-        _identify()
-        have = sum(1 for o in bpy.data.objects if o.library is None)
-        if not TRACK.id and changed and have:
-            TRACK.begin_model(now)
-        if TRACK.fresh:
-            TRACK.fresh -= 1
-            TRACK.names = [o.name for o in list(bpy.data.objects)[:200]]
-            old = TRACK.same_as(now)
-            if old:
-                TRACK.adopt(old)
-                _stamp()
-                KEEP.update(known=set())
+        _new_shape()
+        _which_model(now, changed, before)
+    TRACK.cut = None  # between commands
     if not TRACK.id:
         return
     if cmd in TOUCHES_SCENE:
@@ -4049,9 +4133,10 @@ def _track_end(req, resp):
         f = os.path.basename(str(req.get("path")))
         TRACK.files = [x for x in TRACK.files if x != f] + [f]
     with LOCK:
-        TRACK.events = list(HISTORY)
+        since = TRACK.spans[0][0] if TRACK.spans else now  # what was before belongs to the model that was here then
+        TRACK.events = [e for e in HISTORY if (e.get("at") or 0) >= since]
         for a, i in AGENT_INFO.items():
-            if a in AGENT_LAST:
+            if AGENT_LAST.get(a, 0) >= since:
                 TRACK.agents[a] = {"task": i.get("task"), "step": i.get("step")}
         if isinstance(agent, str) and agent:
             TRACK.agents[agent] = TRACK.agents.pop(agent, {})  # the last one to work comes last
@@ -4070,7 +4155,7 @@ def _leave():
         with contextlib.suppress(Exception):
             TRACK.stop(time.time(), "closed")
             _keep_model(True, leaving=True)
-            TRACK.save(time.time(), force=True)
+            TRACK.save(time.time(), force=True, patient=True)
 
 
 def _keep_model(nobody, leaving=False):
@@ -4085,6 +4170,8 @@ def _keep_model(nobody, leaving=False):
             return
         if LIVE["rendering"] or LIVE["loading"]:
             return
+    elif KEEP.get("late"):  # it did not get ready in time a moment ago
+        return
     elif busy:
         KEEP["thread"].join(3.0)
         if KEEP["thread"].is_alive():
@@ -4116,6 +4203,9 @@ def _keep_model(nobody, leaving=False):
                 P["known"].update(got)
         if out is None or manifest is None:
             KEEP["again"] = now + 20
+            if time.perf_counter() > limit:  # not a command that wanted in: a scene too large to try over and over
+                KEEP["late"] = KEEP.get("late", 0) + 1
+                KEEP["dirty"] = KEEP["late"] < 2
             return
         ids = mod.blob_ids(manifest)
         TRACK.tris, TRACK.objects = manifest["tris"], len(manifest["nodes"])
@@ -4503,6 +4593,7 @@ def main():
         with contextlib.suppress(Exception):
             TRACK = _history.Track(ARGS["state"], ARGS["name"], os.getpid(), time.time())
             _identify()
+            threading.Thread(target=_track_ticks, daemon=True).start()
     BOOT_HANDLERS.update(id(h) for h in _handlers())
     if bpy.app.background and ARGS["role"] != "render":
         # Blender creates its undo stack only with a window, and sculpt operators crash without one
@@ -4704,6 +4795,11 @@ def _gui_start(sock):
         @bpy.app.handlers.persistent
         def _load_off(*_a):
             LIVE["loading"] = False
+
+        @bpy.app.handlers.persistent
+        def _loaded(*_a):
+            STATUS["loaded"] = True
+        bpy.app.handlers.load_post.append(_loaded)
         # first in line: handlers of other add-ons that run before ours must already see the flag
         bpy.app.handlers.render_init.insert(0, _render_on)
         bpy.app.handlers.render_pre.insert(0, _render_on)
@@ -4792,10 +4888,15 @@ def _loop_once(block=True):
         with LOCK:
             nobody = not PARTS
         if TRACK:
-            if nobody:
-                TRACK.stop(now, (STATUS["ended"] or {}).get("why"))
-            TRACK.save(now, force=nobody)
-            _keep_model(nobody)
+            try:
+                if nobody:
+                    TRACK.stop(now, (STATUS["ended"] or {}).get("why"))
+                TRACK.save(now, force=nobody)
+                _keep_model(nobody)
+            except Exception as e:  # a wrong record must not take the work down with it
+                if STATUS.get("track_error") != str(e):
+                    STATUS["track_error"] = str(e)
+                    print(f"[hub-worker] history: {type(e).__name__}: {e}", flush=True)
         if ARGS["role"] == "render" and _rss_mb()[0] > RENDER_MAX_MB:  # nothing queued: give the memory back
             RUNNING = False
             return
@@ -4814,7 +4915,9 @@ def _loop_once(block=True):
     token = req.get("token")
     STATUS.update(busy=req.get("cmd"), busy_since=time.time(), busy_token=token, last_activity=time.time())
     STATUS["just_changed"] = None
-    tracked = _track_begin(req)
+    tracked = False
+    with contextlib.suppress(Exception):
+        tracked = _track_begin(req)
     try:
         result, extra, token = dispatch(req)
         resp = dict({"id": req.get("id"), "ok": True, "result": result}, **extra)

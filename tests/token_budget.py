@@ -3,7 +3,7 @@
     python tests/token_budget.py [--json out.json]
 
 Runs hub.py as a real MCP stdio server against a throwaway state dir (ports 9971+), uses one
-background worker (the default), and measures what an agent pays for each step. Text tokens are estimated as
+worker in a window, and measures what an agent pays for each step. Text tokens are estimated as
 characters / 3.6 (typical for JSON); image tokens as width * height / 750 (Claude's image rule).
 """
 import os

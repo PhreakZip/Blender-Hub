@@ -1,6 +1,6 @@
 import { Renderer, bounds, srgb } from './gl.js';
 import { Camera } from './camera.js';
-import { t, num, dur, clock, day, moment, monthOf, getLang, setLang } from './i18n.js';
+import { t, num, dur, age, ago, clock, day, moment, monthOf, getLang, setLang } from './i18n.js';
 
 const $ = s => document.querySelector(s);
 const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids.filter(k => k !== null && k !== undefined && k !== false)); return e; };
@@ -46,7 +46,7 @@ function state(j) {
   if (j.busy) return ['busy', t('s_busy') + ' ' + dur(now() - j.busy_since)];
   if (!j.labels.length) return j.ended ? (j.ended.why === 'released' ? ['done', t('s_released')] : ['closed', t('s_expired')]) : ['closed', t('s_free')];
   const quiet = now() - j.last_at;
-  return quiet > 300 ? ['closed', t('s_quiet', { n: dur(quiet) })] : ['think', t('s_think')];
+  return quiet > 300 ? ['closed', t('s_quiet', { n: age(quiet) })] : ['think', t('s_think')];
 }
 const running = j => j.state === 'on' && (j.labels.length > 0 || j.busy);
 const empty = j => !running(j) && !j.mseq && !j.history.length && !j.agents.length;
@@ -121,7 +121,7 @@ function keepsake(j, into) {
   c.neu.hidden = !j.new || !!j.job; put(c.neu, t('new')); c.x.hidden = !list; put(c.x, t('forget'));
   put(c.b, title(j)); c.b.title = title(j);
   put(c.p, j.agents.length ? t('by', { a: j.agents.join(', ') + (j.more ? ` +${j.more}` : '') }) : '\u00a0');
-  put(c.s, list ? t('ago', { t: dur(now() - j.last) }) : moment(j.last)); c.s.title = moment(j.last);
+  put(c.s, list ? ago(j.last, now()) : moment(j.last)); c.s.title = moment(j.last);
   const fs = facts(j); if (c.f.childElementCount !== fs.length) c.f.replaceChildren(...fs.map(() => el('span'))); fs.forEach((x, i) => put(c.f.children[i], x));
   const geo = j.mseq && !(m && !m.nodes.some(n => n.g));
   if (!geo && j.photo && !c.asked) { c.asked = true; api('sheet/' + j.id).then(r => r.blob()).then(b => { c.pic.src = URL.createObjectURL(b); c.pic.onload = () => URL.revokeObjectURL(c.pic.src); c.pic.hidden = false; }).catch(() => {}); }
@@ -255,6 +255,7 @@ function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel
 
 function hint() {
   const m = models.get(S.open), j = jobOf(S.open);
+  $('#gl').style.opacity = m ? '' : 0;  // the canvas still holds what was drawn last: another model
   put($('#hint'), !m ? (saved(j) ? t(j.mseq ? 'loading' : 'no3d') : j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
   if (!m) { put($('#note'), ''); $('#note').dataset.k = ''; return; }
   const used = new Set(m.nodes.flatMap(n => n.mats)), bad = Object.entries(m.mats).filter(([k, x]) => used.has(k) && x.approx), list = [...new Set(bad.flatMap(([, x]) => x.approx))].slice(0, 4);
@@ -334,7 +335,7 @@ const upd = () => { partsKey = null; render(); redraw(); };
 const what = e => { const k = 'c_' + e.cmd, w = t(k); return w === k ? t('c_other') : w; };
 function line(e) {
   const n = ['added', 'changed', 'removed'].filter(k => e[k]).map(k => t(k, { n: e[k] })).join(', ');
-  return el('li', { className: e.ok ? '' : 'bad' }, el('div', {}, el('span', { textContent: e.note || what(e) }), el('time', { textContent: t('ago', { t: dur(now() - e.at) }) })), (n || !e.ok || e.note) && el('small', { textContent: [e.note && what(e), n, !e.ok && `${t('failed')}: ${e.error || ''}`].filter(Boolean).join('  ·  ') }));
+  return el('li', { className: e.ok ? '' : 'bad' }, el('div', {}, el('span', { textContent: e.note || what(e) }), el('time', { textContent: ago(e.at, now()) })), (n || !e.ok || e.note) && el('small', { textContent: [e.note && what(e), n, !e.ok && `${t('failed')}: ${e.error || ''}`].filter(Boolean).join('  ·  ') }));
 }
 
 // ---- everything on screen
@@ -343,7 +344,7 @@ function render() {
   if (S.open && !jobOf(S.open) && S.rev && !S.model) { close(); return; }
   const j = S.open && jobOf(S.open); if (S.open && !j) return;
   $('#back').hidden = !S.open && S.view === 'bench'; put($('#back'), t(S.open && S.view === 'history' ? 'history' : 'back')); $('#tohistory').hidden = !!S.open || S.view === 'history'; put($('#tohistory'), t('history') + (S.total ? ` (${num(S.total)})` : '')); put($('#lang'), t('lang'));
-  put($('#title'), j ? title(j) : S.view === 'history' ? t('history') : 'Blender Hub'); document.title = j ? `${title(j)} · Blender Hub` : 'Blender Hub';
+  put($('#title'), j ? title(j) : S.view === 'history' ? t('history') : 'Blender Hub'); $('#title').title = j ? title(j) : ''; document.title = j ? `${title(j)} · Blender Hub` : 'Blender Hub';
   put($('#sub'), j && j.agents[0] ? t('by', { a: j.agents[0].name || j.agents[0] }) : '');
   const run = S.jobs.filter(running); put($('#totals'), run.length ? `${run.length} ${t('running').toLowerCase()}  ·  ${num(S.jobs.filter(x => x.state === 'on').reduce((a, x) => a + (x.ram || 0), 0))} MB` : '');
   if (j) { if (j.history) { side(j); hint(); } } else if (S.view === 'history') past(); else bench();

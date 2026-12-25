@@ -22,6 +22,7 @@ Options:
                      (with --uninstall: leave it, e.g. another client still uses the hub)
     --windows        always a Blender window per session (~2.4 GB RAM + 1.2 GB VRAM each), also with the app
     --background     never a window unless an agent asks for one, also without the app
+    --follow-app     a window only while the app is not installed. The default; takes back an earlier --windows or --background
     --yes            do not ask before writing a config file
 
 Every config file is backed up next to itself (<file>.bak-blender-hub-<timestamp>) before writing.
@@ -162,17 +163,23 @@ def confirm(msg, yes):
         fail(f"{msg} -> needs confirmation; re-run with --yes to write without asking.")
 
 
+ENVS = []  # what the entries written in this run hold
+
+
 def keep_env(old, entry, args):
     """Updating an entry keeps what the user added to its env (API keys, modules, limits); only what this run decides
-    changes: BLENDER_EXE, the modules when --module is given, the window mode when --windows/--background is given."""
-    old = old if isinstance(old, dict) else {}
+    changes: BLENDER_EXE, the modules when --module is given, the window mode when one is chosen."""
+    old = dict(old) if isinstance(old, dict) else {}
+    if args.follow_app or args.no_app and old.get("BLENDER_HUB_GUI_DEFAULT") == "0" and not args.background:  # no app and no window: nothing to see
+        old.pop("BLENDER_HUB_GUI_DEFAULT", None)
     env = dict(old, **entry["env"])
     kept = sorted(k for k in old if k in env and k not in entry["env"])
     if kept:
         say("kept from the previous entry: " + ", ".join(kept), "info")
     if env.get("BLENDER_HUB_GUI_DEFAULT") == "1" and not args.windows:
         say("BLENDER_HUB_GUI_DEFAULT=1 is still set: agents open a Blender window each, also with the app. Use "
-            "--background (install.ps1 -Background) to work without windows and watch in the app", "warn")
+            "--follow-app (install.ps1 -FollowApp) to work without windows and watch in the app", "warn")
+    ENVS.append(env)
     return dict(entry, env=env)
 
 
@@ -417,7 +424,7 @@ def remove_app(after=0, tell=False):
     listed = not _unregister()
     say(("desktop icon and app removed" if "gone" in (r.stdout or "") else "app files removed")
         + "; models, history and autosaves stay in the blender-hub state folder. From now on each job opens a Blender window "
-        "(unless BLENDER_HUB_GUI_DEFAULT=0 is set)", "ok")
+        "(if an entry has BLENDER_HUB_GUI_DEFAULT=0, not before you register it again with -NoApp)", "ok")
     if listed:
         say("Windows may still list 'Blender Hub' in Settings > Apps (this runs inside a Microsoft Store app): uninstall it there, "
             "Windows then takes it off the list", "info")
@@ -505,6 +512,7 @@ def main():
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--background", action="store_true")
     ap.add_argument("--windows", action="store_true")
+    ap.add_argument("--follow-app", action="store_true")
     ap.add_argument("--app", action="store_true")
     ap.add_argument("--no-app", action="store_true")
     ap.add_argument("--after", type=int, default=0, help=argparse.SUPPRESS)  # these two: BlenderHub.exe --uninstall
@@ -553,7 +561,10 @@ def main():
         remove_app()
     elif did and not args.no_app:
         build_app()
-    elif did and not args.uninstall and not args.windows and not args.background:
+    elif did and not args.uninstall and any(e.get("BLENDER_HUB_GUI_DEFAULT") == "0" for e in ENVS + [entry["env"]]):
+        say("BLENDER_HUB_GUI_DEFAULT=0: agents work without a window, also without the app. For a window per session without it: "
+            "run this again with --follow-app (install.ps1 -FollowApp)", "warn")
+    elif did and not args.uninstall and not args.windows:
         say("the app is still installed from before: agents work without windows. To go back to a Blender window per session: "
             "install.ps1 -App -Uninstall" if os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe")) else
             "without the app each session opens a Blender window. To add it later: install.ps1 -App", "info")

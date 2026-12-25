@@ -1,7 +1,7 @@
 """Blender Hub app: local server + window. Standard library only.
 
     pythonw app/server.py --open              # what BlenderHub.exe runs: start (or focus) the app
-    pythonw app/server.py --auto --state DIR  # what the hub runs when an agent starts working without a window
+    pythonw app/server.py --auto --state DIR  # what the hub runs when an agent starts working
     python  app/server.py --serve             # server only, prints the address (tests, any browser)
 
 It is a VIEWER. It reads the hub's registry, asks each worker for its status and its model (worker.py: live_watch /
@@ -15,6 +15,7 @@ import contextlib
 import ctypes
 import glob
 import json
+import math
 import os
 import re
 import secrets
@@ -36,7 +37,8 @@ VERSION = "0.15.0"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TITLE = "Blender Hub"
 QUIET_AFTER_CLOSE_S = 8 * 3600   # the user closed the app: agents do not pop it up again for this long
-RECENT = 12                      # finished models under the live ones: a week, or a day once they were opened
+RECENT, UNSEEN = 12, 60          # finished models under the live ones: those opened already (a day), and those nobody opened yet (a week)
+WEEK = 7 * 86400
 CACHE_MB = 768
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
         ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
@@ -188,11 +190,11 @@ class Library:
     """The history of every model (history.py), read from disk again only where something changed."""
 
     def __init__(self):
-        self.items, self.stamps = {}, {}
+        self.items, self.stamps, self.bad = {}, {}, {}  # bad: records that cannot be read -> (stamp, when to try again)
         self.where = {}  # blob -> a model whose 3D copy has it
         p = _load(PREFS, {})
         self.seen, self.dismissed = (dict(p.get(k) or {}) if isinstance(p.get(k), dict) else {} for k in ("seen", "dismissed"))
-        self.imported = False
+        self.imported = self.more = False
         self.lock, self.full_at, self.kept_at, self.unkept = threading.Lock(), 0.0, 0.0, False
         with contextlib.suppress(Exception):  # no index, or a damaged one: everything is read again
             i = _load(INDEX, {})
@@ -234,29 +236,29 @@ class Library:
         found, changed = set(), False
         with contextlib.suppress(OSError):
             found = {n for n in os.listdir(os.path.join(STATE, "history")) if MODEL_RE.fullmatch(n)}
-        now, more = time.time(), False
+        now, more, spent = time.time(), False, 0.0
         full = now - self.full_at > 10
         for mid in found:
             if not full and mid in self.stamps and not (mid in self.items and now - self.items[mid]["last"] < 3600):
                 continue
-            if time.time() - now > 0.5:  # many at once (the first start): the page shows them as they come
-                more = True
-                break
             d = history.folder(STATE, mid)
             try:
                 stamp = os.stat(d).st_mtime_ns
-                if self.stamps.get(mid) == stamp:
-                    continue
-                gone = os.path.exists(os.path.join(d, "removed"))
-                x = None if gone else history.merged(history.sessions(STATE, mid), history.load(os.path.join(d, "old.json")))
-                z = os.path.join(d, "model.zip")
-                if x:
-                    x.pop("events", None)
-                    x["mseq"] = os.stat(z).st_mtime_ns // 1000000 if os.path.exists(z) else 0
-            except (OSError, ValueError, KeyError, TypeError):
+            except OSError:
                 continue
-            if not x and not gone:  # its first record is being written: look again next time
+            if self.stamps.get(mid) == stamp or mid in self.bad and self.bad[mid][0] == stamp and now < self.bad[mid][1]:
                 continue
+            if spent > 0.5:  # many at once (the first start): the page shows them as they come
+                more = True
+                break
+            t0, x, gone = time.perf_counter(), None, os.path.exists(os.path.join(d, "removed"))
+            with contextlib.suppress(Exception):  # damaged: one record must not hide the others
+                x = None if gone else self._read(mid, d)
+            spent += time.perf_counter() - t0
+            if not x and not gone:  # or its first record is being written
+                self.bad[mid] = stamp, now + 60
+                continue
+            self.bad.pop(mid, None)
             self.stamps[mid], changed = stamp, True
             if x:
                 self.items[mid] = x
@@ -265,25 +267,41 @@ class Library:
         for mid in [m for m in self.stamps if m not in found]:
             self.stamps.pop(mid)
             changed = self.items.pop(mid, None) is not None or changed
+        self.more = more
         if full and not more:
             self.full_at = now
         return changed
+
+    @staticmethod
+    def _read(mid, d):
+        x = history.merged(history.whole(STATE, mid), history.load(os.path.join(d, "old.json")))
+        if x:
+            x.pop("events", None)
+            z = os.path.join(d, "model.zip")
+            x["mseq"] = os.stat(z).st_mtime_ns // 1000000 if os.path.exists(z) else 0
+            number = lambda k, need=False: isinstance(x.get(k), (int, float)) and math.isfinite(x[k]) or not need and x.get(k) is None
+            if not (x["id"] == mid and number("last", True) and all(map(number, ("first", "s", "n", "since", "objects", "tris"))) and isinstance(x.get("title"), (str, type(None)))
+                    and all(isinstance(v, str) for k in ("labels", "files") for v in x[k]) and all(isinstance(a["name"], str) for a in x["agents"])):
+                raise ValueError("damaged")
+        return x
 
     def card(self, x, job=None):
         return {"id": x["id"], "title": _no_folders(x.get("title")), "first": x.get("first"), "last": x["last"], "s": x.get("s"), "since": x.get("since"), "n": x.get("n"),
                 "agents": [a["name"] for a in x["agents"][:3]], "more": max(0, len(x["agents"]) - 3), "objects": x.get("objects"), "tris": x.get("tris"),
                 "end": x.get("end"), "mseq": x["mseq"], "photo": bool(x.get("picture")), "old": bool(x.get("old")), "job": job,
-                "new": not (x.get("old") and x.get("s") is None) and (self.seen.get(x["id"]) or 0) < x["last"]}
+                "new": not (x.get("old") and x.get("s") is None) and (self.seen.get(x["id"]) or 0) < x["last"] and time.time() - x["last"] < WEEK}
 
     def recent(self, busy, still=()):
-        """still: models whose Blender is open. Released a moment ago, their record does not say so yet."""
+        """Those the user did not see yet never lose their place to others. still: models whose Blender is open. Released a moment
+        ago, their record does not say so yet."""
         now = time.time()
         out = [c for c in (self.card(x) for x in list(self.items.values()) if x["id"] not in busy and x.get("s") is not None)
-               if (self.dismissed.get(c["id"]) or 0) < c["last"] and now - c["last"] < (7 * 86400 if c["new"] else 86400)]
+               if (self.dismissed.get(c["id"]) or 0) < c["last"] and now - c["last"] < (WEEK if c["new"] else 86400)]
         for c in out:
             if not c["end"] and c["id"] in still:
                 c["end"] = "released"
-        return sorted(out, key=lambda c: -c["last"])[:RECENT]
+        out.sort(key=lambda c: -c["last"])
+        return sorted([c for c in out if c["new"]][:UNSEEN] + [c for c in out if not c["new"]][:RECENT], key=lambda c: -c["last"])
 
     def page(self, q, before, limit, busy):
         """Newest work first. before: (last, id) of the last card the page has."""
@@ -300,7 +318,7 @@ class Library:
         if not x:
             return None
         d = history.folder(STATE, mid)
-        events = (history.merged(history.sessions(STATE, mid), history.load(os.path.join(d, "old.json"))) or {}).get("events") or ()
+        events = (history.merged(history.whole(STATE, mid), history.load(os.path.join(d, "old.json"))) or {}).get("events") or ()
         return dict(self.card(x), state="closed", saved=True, labels=[], file=next(iter(x.get("files") or ()), None), history=[
             {k: _no_folders(v) for k, v in e.items()} for e in events], live={"tris": x.get("tris")}, view={}, sheet=(x.get("picture") or {}).get("at"),
             agents=[{k: _no_folders(v) for k, v in a.items()} for a in x["agents"]])
@@ -321,14 +339,19 @@ class Library:
         f = os.path.realpath(os.path.join(base, str(p))) if p else ""
         return f if f.startswith(base + os.sep) and f.lower().endswith(".png") else None
 
+    def _since(self, marks, ids):
+        """Models -> the moment of the click: the record of one that was just released is still being written."""
+        now = time.time()
+        return {m: t for m, t in {**marks, **{m: max(now, self.items[m]["last"]) for m in ids if m in self.items}}.items() if now - t < WEEK + 86400}
+
     def look(self, ids):
-        now = {m: self.items[m]["last"] for m in ids if m in self.items}
-        self.seen = dict(sorted({**self.seen, **now}.items(), key=lambda e: e[1])[-1000:])
+        self.seen = self._since(self.seen, ids)
         _prefs(seen=self.seen)
 
     def dismiss(self, mid):
-        self.dismissed = dict(sorted({**self.dismissed, mid: self.items[mid]["last"]}.items(), key=lambda e: e[1])[-1000:])
+        self.dismissed = self._since(self.dismissed, [mid])
         _prefs(dismissed=self.dismissed)
+        self.look([mid])
 
 
 def _plain(text):
@@ -455,7 +478,7 @@ class Bench:
             if link:
                 link.close()
             changed = True
-        if time.time() - self.scanned > 2 or changed:
+        if time.time() - self.scanned > 2 or changed or self.lib.more:
             self.scanned = time.time()
             changed = self.lib.scan() or changed
         if changed:
