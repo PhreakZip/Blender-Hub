@@ -145,7 +145,7 @@ hub_turntable(worker, token, agent="YourName", collection="Agent_YourName")
 hub_measure(worker, token, a=..., b=...)  /  hub_view / hub_screenshot
 hub_measure(worker, token, moves=["Arm x-30..60", "Drill spin"])   # rigged model: what breaks when it moves
 hub_export_collection(worker, token, agent="YourName", collection="Agent_YourName", path="C:\\...\\part.blend")
-hub_release(worker, token)   # when you are done
+hub_release(worker, token, done=True)   # approved: saves and closes its Blender (without done: the next review goes on in it)
 ```
 
 ### Rules that matter
@@ -172,7 +172,8 @@ hub_release(worker, token)   # when you are done
   - `[]`: the same moves again after a fix (or every action, the first time). `sheet=true` adds one small image of the worst moments, the two parts in orange and blue.
   - The answer: `cross` (parts through each other: depth, worst pose, how many poses, where **on the model at rest**), `open` (neighbours whose joint came apart), `ground` (only for a model that stands on z=0: a fault in an action or a single pose; in a range it is only told, as in `Leg y-60..60 all (floor at Leg y3)`, because the body could be raised), `skin` (stretched or crushed), `weights`, `idle` (a bone that moves nothing), `held` (a constraint did not let it get there), `light` (faces that touch without depth), `note` (weights Roblox changes on import, faces pinched inside a bend), `opens` (a jaw or lid that opens as it turns about a pivot on both parts), `slides` (a part that goes deeper into the one it already sat in, by the same hole: right for a piston, a spike or a button, wrong for a leg pushed into a body; a wider head, cap, handle or plate that follows it in, or a tapered part pressed deeper than its hole, is a `cross`), `past_edge` (a part that sits in another one was moved past an edge of it: fine for a slide that overhangs, the end of the way for a knob), `hidden` (a crossing nobody can see, inside a third solid: a telescopic mast, a barrel behind its mantlet), `clear` (the range without trouble). Parts that touch at rest are fits and are not counted unless they go deeper or meet somewhere else; `joint` lists neighbours that sink a little at their joint, as the blocks of a blocky elbow do. A part inside another one at rest (a piston rod, a magazine, a lever under a canopy) counts only where it comes through the wall somewhere else than the hole it already had. To count as sliding in a hole, one end must be inside at rest by about 1.2% of the model's size (and 4% of its own length); for a door that starts just inside its wall, `note` says how much is missing. Meshes that are not attached are tested too, as far as the parts can reach. `ok: true` means none of the faults was found in the poses tested; `cut` says what was not tested.
 - **Live by default:** the user follows the model in the app, or in a Blender window if the app is not installed; nothing extra to call and no tokens spent. `hub_view(collection=...)` sets what `hub_screenshot` frames (and what the app's *Follow* button follows). Pass `gui=true` only when the user asks for a real Blender window; the app shows that job too. For a job that already runs without one: `hub_stop_worker(name, token)` (the work is saved), `hub_restart_worker(name, gui=true)`, then `hub_lease` and `hub_note` again.
-- **When you finish:** `hub_release`. A background worker closes by itself (work saved); if it has a window, ask the user before closing it (`hub_stop_worker`): windows never close on their own and are never recycled.
+- **One Blender per model, also across reviews:** the next review goes on where the last one stopped, in the same Blender. Keep it while you wait for a review, or hand `worker` + `token` to the reviewer. After a `hub_release`, `hub_acquire` with the **same label** (review numbers such as `r2` do not count; `v2` does) or the same `blend` returns that Blender (`continues`: last label, agents, objects); use the same `agent` name to change its objects. `free_with_work` lists other open Blenders that nobody uses, `same_work_open_in` one that somebody still holds with this work. For a second, empty Blender use another label.
+- **When the model is approved** and nobody will edit it any more: `hub_release(done=true)` saves the work and closes its Blender, with or without a window, also when your lease ran out meanwhile (not while another session works there, nor if the work could not be saved). `hub_restart_worker(name)` brings it back. Between reviews use plain `hub_release`. What is forgotten closes by itself after saving: a background worker after 2 h, a window after 1 h without a lease, a change or the user in it.
 - **Errors are actionable**: `your lease expired` → `hub_lease(worker, mode=<your original mode>, label=...)` for a new token, then pass `agent_key` in your next `hub_exec` / `hub_turntable` / `hub_export_collection`; `requires a valid lease token ... was RECYCLED ...` → `hub_restore_archive(archive)`; `already exists: resuming it requires its agent_key` → use your key, or `hub_agent_key` with a token that still uses the agent.
 - Never stop or kill a worker another session is using; the hub refuses, so do not try to work around it.
 
@@ -224,7 +225,7 @@ Quality is not affected: it is the same Blender. Sheets rendered by the shared r
 | one idle job | 2.4 GB RAM, 1.26 GB VRAM | 0.23 GB RAM, 0 VRAM |
 | 5 jobs after rendering, app included | ~12 GB RAM, ~6.3 GB VRAM (5 × one window) | **3.4 GB RAM, 1.2 GB VRAM** (~1.4 GB RAM once the render worker leaves) |
 | time to start | 7.6 s | 4.9 s |
-| typical session | ~11,770 tokens | ~11,780 tokens (with the new motion test in the definitions) |
+| typical session | ~11,770 tokens | ~11,850 tokens (with the new motion test and the rule of one Blender per model) |
 | motion test of a 30-bone robot, 110 poses | a script of ~3,600 tokens per model | **~480 tokens** (call + answer), ~20 s |
 
 ## Window mode (optional)
@@ -273,7 +274,8 @@ Environment variables (set them in the MCP entry's `env`):
 |---|---|---|
 | `BLENDER_EXE` | auto-detect | Blender executable |
 | `BLENDER_HUB_STATE` | `%LOCALAPPDATA%\blender-hub` | registry, logs, autosaves, archives, renders |
-| `BLENDER_HUB_MAX_WINDOWS` | `10` | cap on open windows (they never idle-exit) |
+| `BLENDER_HUB_MAX_WINDOWS` | `10` | cap on open windows |
+| `BLENDER_HUB_WINDOW_IDLE` | `3600` | a window saves and closes after N s with no lease, no command, no change by hand and not in front; `0` = never |
 | `BLENDER_HUB_MODULES` | — | `NAME=PATH;...` Python files preloaded into every `hub_exec` (see Shared modules) |
 | `BLENDER_HUB_OVERLAY` | `1` | live panel in windows (who is working); `0` hides it |
 | `BLENDER_HUB_GUI_DEFAULT` | not set | not set: MCP tools open a Blender window only if the app is not installed; `1`: always unless `gui=false`; `0`: never unless `gui=true` (the Python API always defaults to background) |

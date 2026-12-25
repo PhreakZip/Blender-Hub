@@ -97,7 +97,7 @@ PENDING = {}                   # token -> requests queued/running (does not expi
 STATUS = {"busy": None, "busy_since": None, "busy_token": None, "busy_deadline": None, "file": None, "commands": 0, "dirty": False,
           "last_activity": time.time(), "last_autosave": None, "autosave_path": None,
           "started": time.time(), "objects": 0, "owners": {}, "gui": not bpy.app.background,
-          "ended": None, "last_error": None}
+          "ended": None, "last_error": None, "labels": [], "saved": {}}
 JOBS = queue.Queue()
 AGENT_LAST = {}                # agent -> time of its last command (live overlay)
 AGENT_INFO = {}                # agent -> {"task", "step", "step_at", "last_change", "stats"} (what it is doing)
@@ -1026,6 +1026,8 @@ def cmd_lease(req):
             raise PermissionError("worker reserved in exclusive mode")
         tok = secrets.token_hex(12)
         PARTS[tok] = {"label": label, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label}
+        if _own_label(PARTS[tok]):  # what was worked on here: the next review of the same work comes back to this Blender
+            STATUS["labels"] = [x for x in STATUS["labels"] if x != label][-7:] + [label]
     return {"token": tok, "mode": mode, "ttl": ttl, "worker": ARGS["name"]}
 
 
@@ -3828,7 +3830,14 @@ def cmd_save(req):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     kept = _images_beside(path)  # before the file: see _save_images
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=copy)
+    _note_file(path)
     return dict({"path": path}, **kept)
+
+
+def _note_file(path):
+    """The files this scene was opened from or saved to, as they were then."""
+    with contextlib.suppress(OSError):
+        STATUS["saved"] = {**STATUS["saved"], os.path.normcase(path): os.path.getmtime(path)}
 
 
 def cmd_quit(req):
@@ -3838,6 +3847,8 @@ def cmd_quit(req):
     if others:
         raise PermissionError(f"other live leases: {others}")
     _autosave(force=True)
+    if STATUS.get("save_error"):  # a full disk: closing now would lose the work
+        raise PermissionError(f"not closed, to keep the work: {STATUS['save_error']}")
     RUNNING = False
     return {"bye": True}
 
@@ -4134,7 +4145,7 @@ def _status(app=False):
             "busy_overdue_s": round(time.time() - STATUS["busy_deadline"], 1) if STATUS["busy"] and STATUS["busy_deadline"] else None,
             "queue": JOBS.qsize(), "participants": parts, "agents": agents, "owners": owners, "key_reissues": reissues,
             "modules": _modules_view(),
-            "agents_info": _agents_info_view(),
+            "agents_info": _agents_info_view(), "labels": STATUS["labels"], "saved": STATUS["saved"],
             "overlay": _overlay_lines(),
             "commands": STATUS["commands"], "objects": STATUS["objects"], "autosave": STATUS["autosave_path"],
             "live_redraws": LIVE["count"], "live_ops_hooked": bool(LIVE.get("ops_hooked")),
@@ -4241,6 +4252,8 @@ def main():
     threading.Thread(target=_serve, args=(sock,), daemon=True).start()
     threading.Thread(target=_watchdog, daemon=True).start()
     STATUS["file"] = bpy.data.filepath or None
+    if bpy.data.filepath:
+        _note_file(os.path.abspath(bpy.data.filepath))
     if not bpy.data.filepath:  # no .blend: empty scene (the factory Cube/Camera/Light would become "base")
         for coll in (bpy.data.objects, bpy.data.meshes, bpy.data.cameras, bpy.data.lights):
             for idb in list(coll):
@@ -4513,6 +4526,18 @@ def _gui_quit():
     return None
 
 
+def _in_front():
+    """Is the user in this Blender's window right now? Then it does not close by itself."""
+    try:
+        import ctypes
+        u, pid = ctypes.windll.user32, ctypes.c_ulong()
+        u.GetForegroundWindow.restype = ctypes.c_void_p
+        u.GetWindowThreadProcessId(ctypes.c_void_p(u.GetForegroundWindow()), ctypes.byref(pid))
+        return pid.value == os.getpid()
+    except (ImportError, AttributeError, OSError):
+        return False
+
+
 def _loop_once(block=True):
     global RUNNING
     try:
@@ -4533,10 +4558,15 @@ def _loop_once(block=True):
         if ARGS["role"] == "render" and _rss_mb()[0] > RENDER_MAX_MB:  # nothing queued: give the memory back
             RUNNING = False
             return
-        if ARGS["idle"] > 0 and nobody and now - STATUS["last_activity"] > ARGS["idle"]:
+        # the last autosave tells when the user last changed something by hand in a window
+        used = max(STATUS["last_activity"], STATUS["last_autosave"] or 0)
+        if ARGS["idle"] > 0 and nobody and now - used > ARGS["idle"] and not (STATUS["gui"] and _in_front()):
             print(f"[hub-worker] {ARGS['name']} idle for {ARGS['idle']}s: saving and exiting", flush=True)
             _autosave()
-            RUNNING = False
+            if STATUS.get("save_error"):
+                STATUS["last_activity"] = now  # could not save: stays open and tries again later
+            else:
+                RUNNING = False
         return
     t0 = time.perf_counter()
     token = req.get("token")

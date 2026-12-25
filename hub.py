@@ -49,7 +49,9 @@ AUTOSAVE_S = os.environ.get("BLENDER_HUB_AUTOSAVE", "5")  # s after a change (ne
 GUI_DEFAULT = os.environ.get("BLENDER_HUB_GUI_DEFAULT", "").strip().lower()
 
 
-MAX_WINDOWS = int(os.environ.get("BLENDER_HUB_MAX_WINDOWS", "10"))  # windows never idle-exit: separate, lower cap
+MAX_WINDOWS = int(os.environ.get("BLENDER_HUB_MAX_WINDOWS", "10"))
+# a window nobody works in or looks at saves and closes too: it costs ten times more than a background worker. 0 = never
+WINDOW_IDLE_S = os.environ.get("BLENDER_HUB_WINDOW_IDLE", "3600")
 _FALSE = ("0", "false", "no", "off", "")
 
 
@@ -74,6 +76,12 @@ def _gui_arg(args):
     """gui from the tool call; when omitted: BLENDER_HUB_GUI_DEFAULT, else a window only if there is no app to watch in."""
     v = args.get("gui")
     return gui_default() if v is None else _parse_bool(v)
+
+
+def _work_name(label):
+    """A label without its review number: "Castle r2", "castle (review 3)" and "castle" are the same work; "castle v2" is not."""
+    s = re.sub(r"\b(?:r|rev|review|revision|revis[aã]o|round|rodada)\W{0,2}\d+\b|\b(?:review|revision|revis[aã]o)\b", " ", str(label or "").lower())
+    return " ".join(re.findall(r"\w+", s))
 
 
 def _meta_path(folder):
@@ -556,8 +564,7 @@ class Hub:
     # ---- lifecycle
     def start_worker(self, name, blend=None, wait=90, limit=None, check_ram=False, keep_keys=False,
                      keys_from=None, recycled_from=None, gui=False):
-        """gui=True: windowed Blender (the user watches live). The queue is served by a timer,
-        with no idle exit (it is closed by the user or by hub_stop_worker)."""
+        """gui=True: windowed Blender (the user watches live). The queue is served by a timer."""
         if not NAME_RE.fullmatch(name or ""):
             raise ValueError("worker name: letters, digits, _ and - (max 32)")
         blend = os.path.abspath(blend) if blend else None
@@ -630,7 +637,7 @@ class Hub:
                 shutil.copyfile(keys_from, keys_path)
             cmd = [BLENDER] + ([] if gui else ["-b"]) + ["--factory-startup"] + ([blend] if blend else []) + [
                 "--python", WORKER, "--", "--port", str(port), "--name", name, "--secret", secret,
-                "--idle", "0" if gui else IDLE_S, "--autosave", AUTOSAVE_S, "--state", STATE_DIR, "--keys", keys_path,
+                "--idle", WINDOW_IDLE_S if gui else IDLE_S, "--autosave", AUTOSAVE_S, "--state", STATE_DIR, "--keys", keys_path,
                 "--keep", "20"]
             with open(log_path, "w", encoding="utf-8", errors="replace") as log:
                 # stdin=DEVNULL: Blender must not inherit (and steal) the MCP stdio
@@ -866,6 +873,60 @@ class Hub:
                 return dict(r["result"], reused=False)
         raise RuntimeError("no free name")
 
+    def resume(self, label=None, blend=None, mode="exclusive", ttl=900, window=False):
+        """The next review of the same work goes on in the Blender where it is: free, with the same file, or the same label
+        (review numbers do not count). Returns (lease or None, {free worker with work: its label}).
+        window=True: it is reopened as a window when it is not one. {None: name} in the dictionary: it is there, but in use."""
+        want, found, free = _work_name(label), [], {}
+        path = os.path.normcase(os.path.abspath(blend)) if blend else None
+        for name in sorted(self.workers(clean=True)):
+            try:
+                st = self.status(name)
+            except Exception:
+                continue
+            if not (st.get("owners") or st.get("saved")):
+                continue
+            labels = st.get("labels") or []
+            same = bool(want) and want in map(_work_name, labels)
+            if path:
+                same = False
+                with contextlib.suppress(OSError):  # a file that somebody else wrote since then is not what is open there
+                    same = abs(os.path.getmtime(path) - (st.get("saved") or {}).get(path, 0)) < 0.01
+            if st.get("participants") or st.get("busy"):
+                if same:
+                    free[None] = name
+                continue
+            free[name] = labels[-1] if labels else ", ".join(sorted(set((st.get("owners") or {}).values()))) or "no label"
+            if same:
+                found.append((st.get("idle_s") or 0, name, st))
+        for _, name, st in sorted(found, key=lambda f: f[:2]):
+            if window and not st.get("gui"):
+                self.check_window_cap()
+                self.stop_worker(name)
+                self.restart_worker(name, gui=True)
+            r = self.call(name, "lease", mode=mode, label=label, ttl=ttl)
+            if r.get("ok"):
+                return dict(r["result"], reused=True, continues={
+                    "label": free[name], "agents": sorted(set((st.get("owners") or {}).values())), "objects": st.get("objects")}), free
+        return None, free
+
+    def finish(self, name, token):
+        """The work is approved: saves and closes its Blender, unless somebody else still works there."""
+        def close(tok):
+            self.stop_worker(name, tok)
+            return {"released": True, "closed": True}
+        try:
+            return close(token)
+        except PermissionError as e:
+            if "lease expired" in str(e):  # approval took longer than the lease: closed if nobody came in meanwhile
+                return close(None)
+            if "other live leases" not in str(e):
+                raise
+            r = self.call(name, "release", token=token)
+            if not r.get("ok"):
+                raise RuntimeError(r.get("error"))
+            return {"released": True, "closed": False, "why": str(e).split(": ", 1)[-1]}
+
     def _recycle_one(self, reg, blend=None, gui=False):
         """Limit reached: the unleased worker idle for the longest is stopped (autosave) and booted clean.
 
@@ -1074,7 +1135,7 @@ TOKEN = S
 KEY = S
 NOTE = S
 TOOLS = [
-    ("hub_acquire", "Lease a free Blender worker (boots one if needed). The user watches in the Blender Hub app, or in a Blender window if it is not installed (gui=true: always a window). Returns worker + token. mode: exclusive (default) | shared.",
+    ("hub_acquire", "Lease a Blender worker. Same label or blend as a free one: goes on in it (next review). The user watches in the Blender Hub app, or in a Blender window if it is not installed (gui=true: always a window). Returns worker + token. mode: exclusive (default) | shared.",
      {"mode": {"type": "string", "enum": ["exclusive", "shared"]},
       "label": {"type": "string", "description": "what you are doing (shown live)"},
       "blend": S, "ttl": {"type": "number"}, "gui": {"type": "boolean"}}, ["label"]),
@@ -1082,7 +1143,8 @@ TOOLS = [
      {"worker": S, "mode": {"type": "string", "enum": ["exclusive", "shared"]},
       "label": S, "ttl": {"type": "number"}}, ["worker", "label"]),
     ("hub_renew", "Renew your lease (every command already renews it).", {"worker": S, "token": TOKEN}, ["worker", "token"]),
-    ("hub_release", "Release your lease.", {"worker": S, "token": TOKEN}, ["worker", "token"]),
+    ("hub_release", "Release your lease. done=true: the work is approved, save and close its Blender.",
+     {"worker": S, "token": TOKEN, "done": {"type": "boolean"}}, ["worker", "token"]),
     ("hub_list_workers", "Status of every worker (leases, agents and what they do, busy, RAM); verbose=true: everything.",
      {"verbose": {"type": "boolean"}}, []),
     ("hub_start_worker", "Boot a worker with a name/.blend (hub_acquire does it for you).",
@@ -1195,14 +1257,23 @@ def _working(hub, worker, out):
 def _tool_call(hub, name, args):
     """Returns (data, png_image_or_None); raises on error."""
     if name == "hub_acquire":
-        g = _gui_arg(args)
-        out = hub.acquire(args.get("mode", "exclusive"), args.get("label"), args.get("blend"), args.get("ttl", 900), gui=g)
+        g, mode, ttl = _gui_arg(args), args.get("mode", "exclusive"), args.get("ttl", 900)
+        out, free = hub.resume(args.get("label"), args.get("blend"), mode, ttl, window=g and args.get("gui") is not None)
+        if not out:
+            out = hub.acquire(mode, args.get("label"), args.get("blend"), ttl, gui=g)
+            free.pop(out["worker"], None)
+            if None in free:
+                out["same_work_open_in"] = free.pop(None)  # its holder can hand worker + token over instead
+            if free:
+                out["free_with_work"] = free
         return _working(hub, out["worker"], out), None
     if name == "hub_start_worker":
         g = _gui_arg(args)
         if g:
             hub.check_window_cap()
         return _working(hub, args["name"], hub.start_worker(args["name"], args.get("blend"), limit=MAX_WORKERS, check_ram=True, gui=g)), None
+    if name == "hub_release" and _parse_bool(args.get("done", False)):
+        return hub.finish(args["worker"], args["token"]), None
     if name == "hub_stop_worker":
         return hub.stop_worker(args["name"], args.get("token")), None
     if name == "hub_restart_worker":
@@ -1223,8 +1294,8 @@ def _tool_call(hub, name, args):
             try:
                 st = hub.status(n)
                 if st.get("gui") and not st.get("participants"):
-                    st["note"] = (f"released window (no lease, idle {round((st.get('idle_s') or 0) / 60)} min): ask the user "
-                                  "before closing it (hub_stop_worker)")
+                    st["note"] = (f"released window (no lease, idle {round((st.get('idle_s') or 0) / 60)} min): if it is yours and "
+                                  "approved, close it (hub_stop_worker)")
                 out[n] = st if verbose else _short_status(st)
             except Exception as e:
                 out[n] = {"error": f"no answer: {e}"}
@@ -1315,7 +1386,8 @@ def serve_mcp():
                                        "hub_note(task=) at start; note= (short line, shown live) on each hub_exec. "
                                        "Change only your Agent_<agent> collection; undo anything listed in `violations`; `notices` mean someone changed your objects. "
                                        "Review with hub_turntable (one image), fit parts and test rigs with hub_measure, read sizes with hub_scene (text); use hub_screenshot sparingly (images cost tokens). "
-                                       "Done: hub_release (a Blender window: ask the user before closing it)."}
+                                       "One Blender per model: for the next review keep it, hand worker+token over, or hub_acquire with the same label (same `agent` name). "
+                                       "Approved, no more edits: hub_release(done=true) saves and closes it."}
             elif method == "tools/list":
                 res = {"tools": [{"name": n, "description": d,
                                   "inputSchema": {"type": "object", "properties": p, "required": r}}

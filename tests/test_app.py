@@ -22,9 +22,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -52,7 +52,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -2305,6 +2305,99 @@ np.save = bad
     t2 = lease(H, "p2")
     n = run(H, "p2", t2, PIX.replace("('baked', 'red')", "('baked', 'red', 'late')"))
     check("after a crash every image is back", n == {"baked": [0, 1, 0], "red": [1, 0, 0], "late": [0, 0, 1]}, n)
+
+
+# ================================================================ one Blender per model, closed when it is approved
+def part_reviews(hub, H):
+    def call(n, **a):
+        return hub._tool_call(H, n, a)[0]
+
+    def make(got, agent, obj, **k):
+        r = call("hub_exec", worker=got["worker"], token=got["token"], agent=agent, note="x", **k,
+                 code=f"bpy.ops.mesh.primitive_cube_add(); bpy.context.object.name = '{obj}'; result = sorted(o.name for o in coll.objects)")
+        return r["result"]["result"]
+
+    def alive():
+        return sorted(H.workers(clean=True))
+    names = {a: hub._work_name(a) for a in ("Castle r2", "castle (review 3)", "Revisão 2: castle", "castle - rev. 1", "castle v2", "r2", "")}
+    check("the review number is not part of the work's name; a version is", list(names.values()) == ["castle"] * 4 + ["castle v2", "", ""], names)
+
+    a = call("hub_acquire", label="Castle r1", gui=False)
+    make(a, "Ana", "tower")
+    b = call("hub_acquire", label="castle r2", gui=False)
+    check("somebody still works there: the same label gets a Blender of its own, and is told where the work is", b["worker"] != a["worker"] and "continues" not in b
+          and b["same_work_open_in"] == a["worker"], b)
+    check("done=true closes its Blender at once", call("hub_release", worker=b["worker"], token=b["token"], done=True) == {"released": True, "closed": True}
+          and alive() == [a["worker"]], alive())
+    path = os.path.join(STATE, "castle.blend")
+    call("hub_save", worker=a["worker"], token=a["token"], path=path)
+    call("hub_release", worker=a["worker"], token=a["token"])
+    o = call("hub_acquire", label="orc", gui=False)
+    check("other work gets its own Blender and is told about the open one", o["worker"] != a["worker"] and o.get("free_with_work") == {a["worker"]: "Castle r1"}, o)
+    r2 = call("hub_acquire", label="castle (review 2)")
+    check("the next review goes on where the first one stopped", r2["worker"] == a["worker"] and r2["reused"] and r2["continues"] == {"label": "Castle r1", "agents": ["Ana"], "objects": 1}, r2)
+    check("and changes the same objects", make(r2, "Ana", "roof") == ["roof", "tower"])
+    call("hub_release", worker=r2["worker"], token=r2["token"])
+    r3 = call("hub_acquire", label="fixes", blend=path, gui=False)
+    check("so does an agent that only knows the file", r3["worker"] == a["worker"] and r3["continues"]["objects"] == 2, r3)
+    call("hub_release", worker=r3["worker"], token=r3["token"])
+    os.utime(path, (time.time() + 60,) * 2)
+    r4 = call("hub_acquire", label="fixes", blend=path, gui=False)
+    check("a file written by somebody else since then is opened anew", r4["worker"] != a["worker"] and "continues" not in r4, r4)
+    call("hub_release", worker=r4["worker"], token=r4["token"], done=True)
+
+    s = call("hub_acquire", label="castle", mode="shared", gui=False)
+    s2 = H.call(s["worker"], "lease", mode="shared", label="reviewer")["result"]["token"]
+    e = call("hub_release", worker=s["worker"], token=s["token"], done=True)
+    check("done while somebody else is there: released, not closed", e["closed"] is False and "reviewer" in e["why"] and s["worker"] in alive(), e)
+    H.call(s["worker"], "release", token=s2)
+
+    s = call("hub_acquire", label="castle", ttl=2, gui=False)
+    time.sleep(3)
+    w = H.workers()[s["worker"]]
+    e = call("hub_release", worker=s["worker"], token=s["token"], done=True)
+    check("the approval came after the lease ran out: it closes all the same", e["closed"] and not hub._is_our_worker(w) and alive() == [o["worker"]], (e, alive()))
+    try:
+        call("hub_release", worker=o["worker"], token="made up", done=True)
+        bad = "closed"
+    except PermissionError as x:
+        bad = str(x)
+    check("a wrong token closes nothing", "closed" != bad and alive() == [o["worker"]], bad)
+    H.restart_worker(a["worker"])
+    t = lease(H, a["worker"])
+    check("closed work comes back whole", run(H, a["worker"], t, "result = sorted(o.name for o in bpy.data.objects)", agent="Ana") == ["roof", "tower"])
+    H.call(a["worker"], "release", token=t)
+
+    # the disk is full: closing would lose the work
+    run(H, o["worker"], o["token"], "import builtins, bpy; builtins._sv = m = __import__('sys').modules['__main__']._save_images\n"
+        "def full(*a, **k): raise OSError('No space left')\n__import__('sys').modules['__main__']._save_images = full", agent="Orc")
+    try:
+        call("hub_release", worker=o["worker"], token=o["token"], done=True)
+        bad = "closed"
+    except PermissionError as x:
+        bad = str(x)
+    check("work that cannot be saved is not closed", "No space left" in bad and o["worker"] in alive(), bad)
+    run(H, o["worker"], o["token"], "import builtins; __import__('sys').modules['__main__']._save_images = builtins._sv", agent="Orc")
+
+    # a window on request for work that runs without one; forgotten, it closes on its own
+    hub.WINDOW_IDLE_S = "6"
+    make(o, "Orc", "head")
+    call("hub_release", worker=o["worker"], token=o["token"])
+    v = call("hub_acquire", label="orc r2", gui=True)
+    w = H.workers()[v["worker"]]
+    check("asked for a window: the same work, now in one", v["worker"] == o["worker"] and w["gui"] and "continues" in v and make(v, "Orc", "tusk") == ["head", "tusk"], v)
+    call("hub_release", worker=v["worker"], token=v["token"])
+    v = call("hub_acquire", label="orc r3")
+    check("the next review stays in that window", v["worker"] == o["worker"] and H.workers()[v["worker"]]["pid"] == w["pid"], v)
+    time.sleep(8)
+    check("a window with a lease stays open, however quiet", hub._is_our_worker(w))
+    call("hub_release", worker=v["worker"], token=v["token"])
+    for _ in range(50):
+        if not hub._is_our_worker(w):
+            break
+        time.sleep(.5)
+    d = os.path.join(STATE, "autosave", v["worker"])
+    check("a forgotten window saves and closes", not hub._is_our_worker(w) and any(f.endswith(".blend") for f in os.listdir(d)))
 
 
 if __name__ == "__main__":
