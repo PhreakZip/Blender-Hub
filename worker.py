@@ -655,6 +655,7 @@ def _open_kits(users, left=None):
     and flags set on everything of a hidden model, its kit included, do not empty it. -> [(object or collection, flag, value)]
     left: takes the names of the parts of a hidden kit that stay hidden because they cut others."""
     saved, seen, todo = [], set(), [(o, o.hide_render or any(c.hide_render for c in o.users_collection) and not o.visible_get()) for o in users]
+    todo.sort(key=lambda t: t[1])  # hidden users come first: one that is seen must not leave a kit closed for them
 
     def put(x, k):
         if getattr(x, k):
@@ -738,19 +739,19 @@ def _sources(obs):
     cutters as hidden as what they cut, taken for cutters because they have no material and it has)"""
     out, doubt, both, cut, seen = {}, set(), set(), set(), set()  # out: how hidden the model that draws it is
 
-    def rank(o):  # how hidden: with its collection, by itself, from renders too
+    def rank(o, some=any):  # how hidden: with its collection (some of them; for a part all of them), by itself, from renders too
         if o.visible_get():
             return 0
         off = o.hide_viewport
         with contextlib.suppress(Exception):
             off = off or o.hide_get()
-        return 1 + bool(off) + bool(o.hide_render or any(c.hide_viewport or c.hide_render for c in o.users_collection))
+        return 1 + bool(off) + bool(o.hide_render or some(c.hide_viewport or c.hide_render for c in o.users_collection))
 
     def use(v, level, how="", plain=False):
         if isinstance(v, bpy.types.Object):
             if out.get(v.name, 9) <= level:
                 return
-            if how and v.name not in out and rank(v) <= level:  # hidden together: a model of its own...
+            if how and v.name not in out and rank(v, all) <= level:  # hidden together: a model of its own...
                 if how == "NODES":
                     doubt.add(v.name)
                 if how != "CUT":

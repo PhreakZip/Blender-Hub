@@ -751,6 +751,18 @@ for i in range(6):  # every pass gives way after its pictures are painted, and t
 result = seen
 """, args={"root": ROOT, "dir": STATE}, timeout=120)
     check("pictures of passes that gave way do not pile up", 0 < max(out) <= 8, out)  # one per material
+    out = run(H, "n1", t, """
+import sys, numpy as np
+sys.path.insert(0, args["root"]); import live_export as X; sys.path.pop(0)
+bpy.ops.wm.read_factory_settings(use_empty=True); bpy.ops.mesh.primitive_cube_add(); o = bpy.context.object; m = bpy.data.materials.new("baked"); m.use_nodes = True; o.data.materials.append(m); n = m.node_tree; p = n.nodes["Principled BSDF"]
+def tex(name, rgb):
+    i = bpy.data.images.new(name, 16, 16, float_buffer=True); q = np.ones((16, 16, 4), np.float32); q[..., :3] = rgb; i.pixels.foreach_set(q.ravel()); x = n.nodes.new("ShaderNodeTexImage"); x.image = i; return x.outputs[0]
+c, f = (.193, .048, .029), (.5, .5, 1); k = n.nodes.new("ShaderNodeNormalMap"); n.links.new(tex("color", c), p.inputs["Base Color"]); n.links.new(tex("flat", f), k.inputs["Color"]); n.links.new(k.outputs[0], p.inputs["Normal"])
+man, blobs, _ = X.export(set(), lambda o: None, lambda: False); d = next(iter(man["mats"].values())); result = []
+for leaf, want in ((d["base"]["a"], c), (d["normal"], f)):
+    x = np.frombuffer(blobs[leaf["tex"]][12:16], np.uint8)[:3] / 255; x = x if leaf.get("lin") else np.where(x <= .04045, x / 12.92, ((x + .055) / 1.055) ** 2.4); result.append(float(abs(x - want).max()))
+""", args={"root": ROOT})
+    check("a bake into float images reaches the app as it is, colour and normal map", max(out) < .006, out)
 
 
 def part_server(hub, H):
@@ -1464,6 +1476,10 @@ JOINT_CASES = [  # name, build, args, moves, crossing pairs (None: must be ok), 
     ("R15 leg raised with a key on its place", R15, {"lift": 1}, ["UpperLeg.L y-75 mx0.05"], None, None),
     ("a screw with a loose head that turns in", 'r = rig([("Wall", None, (0, 0, 0)), ("S", "Wall", (0, 0, 3))]); skin(r, box("wall", (1.4, 1.4, 1), (0, 0, .5), "Wall"), cyl("shank", .08, .85, (0, 0, 1.125), "S"), cyl("head", .2, .2, (0, 0, 1.6), "S"))', {}, ["S z0..90 mz0..-0.65"], ["Wall>S"], (68, 72)), ("the same screw, one pose", 'r = rig([("Wall", None, (0, 0, 0)), ("S", "Wall", (0, 0, 3))]); skin(r, box("wall", (1.4, 1.4, 1), (0, 0, .5), "Wall"), cyl("shank", .08, .85, (0, 0, 1.125), "S"), cyl("head", .2, .2, (0, 0, 1.6), "S"))', {}, ["S z45 mz-0.65"], ["Wall>S"], None),
     ("the same screw, not yet home", 'r = rig([("Wall", None, (0, 0, 0)), ("S", "Wall", (0, 0, 3))]); skin(r, box("wall", (1.4, 1.4, 1), (0, 0, .5), "Wall"), cyl("shank", .08, .85, (0, 0, 1.125), "S"), cyl("head", .2, .2, (0, 0, 1.6), "S"))', {}, ["S z0..90 mz0..-0.48"], None, None),
+    ("a screw whose bone sits at its head", 'r = rig([("Wall", None, (0, 0, 0)), ("S", "Wall", (0, 0, 1.5))]); skin(r, box("wall", (1.4, 1.4, 1), (0, 0, .5), "Wall"), cyl("shank", .08, .8, (0, 0, 1.1), "S"), cyl("head", .3, .2, (0, 0, 1.6), "S"))', {}, ["S z45 mz-0.7"], ["Wall>S"], None), ("the same, straight in", 'r = rig([("Wall", None, (0, 0, 0)), ("S", "Wall", (0, 0, 1.5))]); skin(r, box("wall", (1.4, 1.4, 1), (0, 0, .5), "Wall"), cyl("shank", .08, .8, (0, 0, 1.1), "S"), cyl("head", .3, .2, (0, 0, 1.6), "S"))', {}, ["S mz-0.7"], ["Wall>S"], None), ("the same, home", 'r = rig([("Wall", None, (0, 0, 0)), ("S", "Wall", (0, 0, 1.5))]); skin(r, box("wall", (1.4, 1.4, 1), (0, 0, .5), "Wall"), cyl("shank", .08, .8, (0, 0, 1.1), "S"), cyl("head", .3, .2, (0, 0, 1.6), "S"))', {}, ["S z0..90 mz0..-0.49"], None, None),
+    ("a fist in the torso, its front level with it", 'r = rig([("T", None, (0, 0, 3)), ("A", "T", (1.5, 0, 3))]); skin(r, box("torso", (2, 1, 2), (0, 0, 3), "T"), box("fist", (.5, .5, .5), (1.5, -.25, 3), "A"))', {}, ["A mx-0.75"], ["T>A"], None), ("the same on its way", 'r = rig([("T", None, (0, 0, 3)), ("A", "T", (1.5, 0, 3))]); skin(r, box("torso", (2, 1, 2), (0, 0, 3), "T"), box("fist", (.5, .5, .5), (1.5, -.25, 3), "A"))', {}, ["A mx-0.2"], None, None),
+    ("a block in a body, one side level with it", 'box("Body", (1, 1, 1), (0, 0, 1)); box("Block", (.25, .25, .25), (.75, -.375, 1)); NAMES = ("Body", "Block"); e = bpy.data.objects.new("Root", None); bpy.context.scene.collection.objects.link(e); [setattr(bpy.data.objects[n], "parent", e) for n in NAMES]', {}, ["Block mx-0.4"], ["Body>Block"], None),
+    ("a cylinder of three objects, the rod ends in the gland", 'cyl("Barrel", .15, 1, (0, 0, .5)); cyl("Gland", .18, .12, (0, 0, 1.06)); cyl("Rod", .07, 1, (0, 0, 1.53)); NAMES = ("Barrel", "Gland", "Rod"); e = bpy.data.objects.new("Root", None); bpy.context.scene.collection.objects.link(e); [setattr(bpy.data.objects[n], "parent", e) for n in NAMES]', {}, ["Rod mz-0.7..0", "Rod mz-0.4"], None, None),
     ('a twisted bar with a collar', TWISTED + UNION + 'r = rig([("G", None, (0, 0, 0)), ("D", "G", (0, 0, 1))]); m = twist("d", [(.08, .08), (-.08, .08), (-.08, -.08), (.08, -.08)], .6, 2, 1, "D"); joined(m, box("collar", (.3, .3, .1), (0, 0, 1.25)), g="D"); skin(r, box("house", (.6, .6, 1), (0, 0, .5), "G"), m)', {}, ['D mz-0.4..0'], ['G>D'], (-0.21, -0.18)),
     ('a stick under a canopy without glass, its console deep in the hull', 'r = rig([("Hull", None, (0, 0, 0)), ("Can", "Hull", (-1, 0, .5)), ("Stick", "Hull", (0, 0, .5))]); skin(r, box("hull", (3, 1.6, 1), (0, 0, 0), "Hull"), box("console", (.3, .6, .7), (.45, 0, .6), "Hull"), box("stick", (.08, .08, .8), (0, 0, .7), "Stick"), cyl("can", .8, 1.4, (0, 0, 1.1), "Can"))', {}, ['Stick y0..60'], ['Hull>Stick'], None),
     ('a fist into a chest of two boxes, flush in front', 'r = rig([("T", None, (0, 0, 0)), ("A", "T", (0, -1.4, 2.4))]); skin(r, box("torso", (1.4, 1, 2), (0, 0, 2), "T"), box("chest", (2.4, 1, .7), (0, 0, 2.4), "T"), box("fist", (.4, 1, .4), (0, -1.4, 2.4), "A"))', {}, ['A my0..0.9'], ['T>A'], (.35, .45)),
@@ -2058,6 +2074,18 @@ for x in k_.all_objects: x.location.y += 7
             new(KIT_TOOLS + "a = group('M', True); k_ = group('Kit', a); " + wall + "put(k_, -2, a); put(k_, 2, a); " + put_ + "; bpy.context.view_layer.update(); hide('Library'); " + how)
             f.append([H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, sheet=False, force=True, **kw)["result"]["frames"][0] for kw in ({}, dict(shading="wireframe"), dict(timeline=[1]))])
         check(f"a model hidden by its collections shows its houses when {name} are also linked in a library", all(same(x, y) for x, y in zip(*f)), f)
+    f, told = [], []  # a window that is also linked in a hidden library is still a part of this model
+    for more in ("", "l = bpy.data.collections.new('Library'); bpy.context.scene.collection.children.link(l); l.objects.link(g); l.hide_viewport = l.hide_render = True; "):
+        new(KIT_TOOLS + "a = group('M', True); w = cube('wall', 1, (0, 0, .5), (1, .8, .5), a); g = cube('glass', .5, (.5, 0, .5), (.3, .6, 1), a); g.scale.x = .2; m = w.modifiers.new('m', 'BOOLEAN'); m.object = g; m.solver = 'EXACT'; " + more + "bpy.context.view_layer.update(); hide('M')")
+        r = [H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, shading=sh, sheet=False, force=True)["result"] for sh in ("solid", "wireframe")]
+        f.append([x["frames"][0] for x in r])
+        told.append(r[0].get("warning"))
+    check("a window that is also linked in a hidden library is drawn", all(same(x, y) for x, y in zip(*f)) and told[0] == told[1] and "glass" in str(told[0]), (f, told))
+    f = []
+    for how in ("hide('M')", "z = group('Agent_B', True); z.objects.link(max((o for o in a.objects if o.type == 'EMPTY'), key=lambda o: o.name)); [setattr(c, k, True) for c in [a, *a.children_recursive] for k in ('hide_viewport', 'hide_render')]"):
+        new(KIT_TOOLS + "a = group('M', True); k_ = group('Kit', a); cube('wall', 1, (0, 0, .5), (1, .8, .5), k_); put(k_, -2, a); put(k_, 2, a); bpy.context.view_layer.update(); " + how)
+        f.append([H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, sheet=False, force=True)["result"]["frames"][0]])
+    check("one instance that is also linked in a visible collection does not take the others away", same(f[0][0], f[1][0]), f)
     posts = """
 s = cube('post', .06, (3, 0, 0), (1, .6, 0), group('Src', True)); hide('Src')
 cu = bpy.data.curves.new('path', 'CURVE'); cu.dimensions = '3D'; sp = cu.splines.new('POLY'); sp.points.add(2)

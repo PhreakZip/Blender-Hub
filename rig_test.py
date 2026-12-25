@@ -516,8 +516,9 @@ def contact(a, b, va, vb, Ta, Tb, tol, seam=None, housed=()):
                     np.r_[np.where(on_b[s], 0, d[s]), np.where(on_b[s], d[s], 0)], np.zeros((0, 3)), np.zeros(0)]
     # a small loose part may be completely inside a big one without touching its surface
     (la, ha), (lb, hb) = a.boxes(va), b.boxes(vb)
-    a_in = (la[:, None] >= lb[None] - 1e-9).all(2) & (ha[:, None] <= hb[None] + 1e-9).all(2) & b.closed[None]
-    b_in = (lb[None] >= la[:, None] - 1e-9).all(2) & (hb[None] <= ha[:, None] + 1e-9).all(2) & a.closed[:, None]
+    hair = tol * 0.05
+    a_in = (la[:, None] >= lb[None] - hair).all(2) & (ha[:, None] <= hb[None] + hair).all(2) & b.closed[None]
+    b_in = (lb[None] >= la[:, None] - hair).all(2) & (hb[None] <= ha[:, None] + hair).all(2) & a.closed[:, None]
     todo = (set(out) | {(int(x), int(y)) for x, y in zip(*np.nonzero(a_in | b_in))}) - set(housed)
     for k in todo:
         touched = k in out
@@ -527,7 +528,7 @@ def contact(a, b, va, vb, Ta, Tb, tol, seam=None, housed=()):
                 continue
             q = (va if src is a else vb)[src.isl_verts[si]]
             mids = (A if src is a else B)[src.big[si]].mean(1)
-            q = q[((q >= lohi[0]) & (q <= lohi[1])).all(1)]
+            q = q[((q >= lohi[0] - hair) & (q <= lohi[1] + hair)).all(1)]
             if len(q) > 300:
                 q = q[np.linspace(0, len(q) - 1, 300).astype(int)]
             if touched:
@@ -537,18 +538,18 @@ def contact(a, b, va, vb, Ta, Tb, tol, seam=None, housed=()):
             if not len(q):
                 continue
             if not touched:
-                q = q[:12]
+                q = np.concatenate([q[:12], mids[:12]])
             tree = dst.tree(di, va if dst is a else vb, T is not None)
             loc = _apply(_inv(T), q) if T is not None else q
             reach = float(np.linalg.norm(lohi[1] - lohi[0])) * 2 + 1.0
             for w, l in zip(q, loc.tolist()):
                 l = Vector(l)
                 near = tree.find_nearest(l)
-                if near[0] is not None and near[3] > tol * 0.05 and _inside(tree, l, reach):
+                if near[0] is not None and near[3] > hair and _inside(tree, l, reach):
                     pts.append(w)
                     deep.append(near[3])
-                elif not touched:
-                    break  # one point outside is enough: it is not inside
+                elif not touched and (near[0] is None or near[3] > hair):
+                    break  # one point outside is enough: it is not inside (on the surface it says nothing: sides that are level)
         if pts:
             if not touched:
                 out[k] = [np.zeros((0, 3)), np.zeros(0, np.int64), np.zeros((0, 3)), np.zeros(0), None, None]
@@ -1582,10 +1583,10 @@ class Judge:
                 else:
                     v = ("cross", min(v[1], v2[1] + 2 * tol), v2[2], v2[3])
                     self.deepest = max(self.deepest, v[1])
-            if v and v[0] == "joint" and np.linalg.norm(v[2] - near[0]) > reach:  # around the axis, but far from the joint: did the turn do it, or a slide along the axis (the head of a screw)?
+            if v and v[0] == "joint":  # did the turn do it, or a slide along the axis (the head of a screw)? and is it still a joint, or has all of it gone in?
                 if pressed is None:
                     pressed = self._pressed(i, j, co, F, M)
-                if k in pressed:
+                if k in pressed or not self._pinned(i, j, F) and any(self._outside(x) and self._sunk(x, F, o) for x, o in (((i, k[0]), j), ((j, k[1]), i))):
                     v = "cross", v[1], v[2], c[0][: len(c[0]) // 2] if len(c[0]) else v[2][None]
             if v:
                 w = v[2]
@@ -1636,6 +1637,14 @@ class Judge:
             out.setdefault((a, x), set()).add((b, y))
             out.setdefault((b, y), set()).add((a, x))
         P, some = self.m.parts, {k[:2] for k in self.fits}
+        still = [n for n, p in enumerate(P) if p.mover is None and p.rigid]
+        for n, a in enumerate(still):  # two that never move are not judged against each other, but one may hide what the other does
+            for b in still[n + 1:]:
+                if (P[a].home.min(0) <= P[b].home.max(0) + self.tol).all() and (P[b].home.min(0) <= P[a].home.max(0) + self.tol).all():
+                    (la, ha), (lb, hb) = self._boxes(P[a]), self._boxes(P[b])
+                    for x, y in zip(*np.nonzero(((la[:, None] - self.tol <= hb[None]) & (ha[:, None] + self.tol >= lb[None])).all(2))):
+                        out.setdefault((a, int(x)), set()).add((b, int(y)))
+                        out.setdefault((b, int(y)), set()).add((a, int(x)))
         for a, b in self.touch - some:  # neighbours with a small gap: the loose solids next to it
             (la, ha), (lb, hb) = P[a].boxes(P[a].home), P[b].boxes(P[b].home)
             gap = 0.05 * min(P[a].size[0], P[b].size[0]) + 2 * self.tol
@@ -1739,16 +1748,16 @@ class Judge:
                 for v in q[((q >= self._boxes(p)[0][y]) & (q <= self._boxes(p)[1][y])).all(1)].tolist())
         return self.samples["out", x]
 
-    def _sunk(self, x, F):
-        """Is every corner of (part, loose solid) in a solid of another part in this pose? Then it went in whole."""
+    def _sunk(self, x, F, only=None):
+        """Is every corner of (part, loose solid) in a solid of another part (of this one) in this pose? Then it went in whole."""
         if self.sunk[0] is not F:
             self.sunk = F, {}
-        if x not in self.sunk[1]:
+        if (x, only) not in self.sunk[1]:
             P, far = self.m.parts, 1e3 * self.m.diag + 1
             q = P[x[0]].home[P[x[0]].isl_verts[x[1]]]
             q = _apply(F[x[0]], q[:: max(1, len(q) // 60)])
             for n, p in enumerate(P):
-                if n == x[0] or n in self.gone or F[n] is None or not len(q):
+                if n == x[0] or only not in (None, n) or n in self.gone or F[n] is None or not len(q):
                     continue
                 (lo, hi), v = self._boxes(p), _apply(_inv(F[n]), q)
                 out = np.ones(len(q), bool)
@@ -1757,8 +1766,8 @@ class Judge:
                     for i in np.nonzero(out & ((v >= lo[y] - self.tol) & (v <= hi[y] + self.tol)).all(1))[0]:
                         out[i] = (t.find_nearest(v[i].tolist())[3] or 0.0) > 2 * self.tol and not _inside(t, Vector(v[i].tolist()), far)
                 q = q[out]
-            self.sunk[1][x] = not len(q)
-        return self.sunk[1][x]
+            self.sunk[1][x, only] = not len(q)
+        return self.sunk[1][x, only]
 
     def _pinned(self, a, b, F):
         """Did these two not move against each other, or only turn about their joint? There a block may sink into the next one.

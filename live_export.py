@@ -35,6 +35,7 @@ _IMG = {}       # image key -> (stamp, id): avoids hashing the same pixels on ev
 _IMG_AT = {}    # image name -> time of the last read of unsaved pixels
 _STALE = [False]  # this pass reused pixels read less than a second ago: another pass must follow
 _SEEN = {}      # image -> id, during one pass
+_ENCODED = set()  # ids of float images that were sent as sRGB bytes
 _AGED = set()   # ids of this pass whose pixels may be older than the image
 # painting (live_paint.py)
 _PAINTED = {}   # what a tree of nodes computes -> (blob id, its highest value, what is only approximate)
@@ -260,7 +261,7 @@ def _image_id(im, known, blobs):
             px = live_paint.read_image(im, MAX_IMAGE)[0]
             if px is None:
                 return None
-            tid = _send(_as_bytes(im, px, True), known, blobs)
+            tid = _send(_as_bytes(im, px, True), known, blobs, px.dtype != np.uint8 and im.colorspace_settings.name not in ("Non-Color", "Raw"))
             _IMG[key] = stamp, tid
             return tid
     # painted or generated: the pixels in memory
@@ -279,7 +280,7 @@ def _image_id(im, known, blobs):
     im.pixels.foreach_get(px)
     px = px.reshape(h, w, ch)
     step = max(1, -(-max(w, h) // MAX_IMAGE))
-    tid = _send(_as_bytes(im, px[::step, ::step]), known, blobs)
+    tid = _send(_as_bytes(im, px[::step, ::step]), known, blobs, im.is_float and im.colorspace_settings.name not in ("Non-Color", "Raw"))
     _IMG[key], _IMG_AT[key] = ((w, h), tid), now
     return tid
 
@@ -298,9 +299,11 @@ def _as_bytes(im, px, light=None):
     return out
 
 
-def _send(px, known, blobs):
+def _send(px, known, blobs, coded=False):
     data = b"BHI1" + struct.pack("<2I", px.shape[1], px.shape[0]) + px.tobytes()
     tid = _id("t_", data)
+    if coded:
+        _ENCODED.add(tid)
     if tid not in known and tid not in blobs:
         blobs[tid] = data
     return tid
@@ -502,7 +505,9 @@ class _Mat:
             if im.source in ("SEQUENCE", "MOVIE", "TILED") or nd.projection != "FLAT":
                 self.miss(nd)
             r = {"tex": _image(im, self.known, self.blobs), "name": im.name}
-            if im.colorspace_settings.name in ("Non-Color", "Raw", "Linear Rec.709"):
+            if out.name == "Alpha" and im.alpha_mode == "NONE":
+                return self.const(1.0)
+            if im.colorspace_settings.name in ("Non-Color", "Raw", "Linear Rec.709") and r["tex"] not in _ENCODED:
                 r["lin"] = True
             if nd.interpolation == "Closest":
                 r["near"] = True
