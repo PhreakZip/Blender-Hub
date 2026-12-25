@@ -44,6 +44,7 @@ import contextlib
 import collections
 import linecache
 import shutil
+import tempfile
 
 import bpy
 import bmesh
@@ -96,6 +97,7 @@ LOCK = threading.RLock()       # PARTS/AGENTS/KEYS/NOTICES/PENDING/STATUS betwee
 PARTS = {}                     # token -> {"label", "mode", "ttl", "expires"}
 EXPIRED = {}                   # token -> when it expired
 GRANTED = {}                   # hash of a token -> its turn (1, 2, 3...), also after its lease ended and after a restart
+SHARED = set()                 # tokens of shared leases
 GRANTED_HERE = []              # leases since this process began
 AGENTS = {}                    # agent -> live token currently using it
 KEYS = {}                      # agent -> agent_key hash (persisted to --keys: survives restarts)
@@ -141,7 +143,7 @@ def _load_keys():
                 KEYS.update(data)
 
 
-KEPT = ("changer", "changer_label", "used", "full_save", "emptied", "whole", "solid", "changed")  # of STATUS, across a restart
+KEPT = ("changer", "changer_label", "used", "full_save", "emptied", "whole", "solid", "changed", "base", "restored")  # of STATUS, across a restart
 
 
 def _save_keys():
@@ -204,7 +206,7 @@ def _check_token(req):
         if tok in PARTS:
             _renew(tok)
             return tok
-        if tok in EXPIRED and GRANTED.get(STATUS.get("changer"), 0) > GRANTED.get(_khash(tok), 0) and STATUS.get("changer_label"):
+        if tok in EXPIRED and tok not in SHARED and GRANTED.get(STATUS.get("changer"), 0) > GRANTED.get(_khash(tok), 0) and STATUS.get("changer_label"):
             raise PermissionError(f"your lease expired and this Blender went on to {STATUS['changer_label']!r}: hub_acquire with your label for a new token "
                                   "(hub_lease only if that is your work too), then pass your agent_key")
         if tok in EXPIRED:
@@ -429,15 +431,37 @@ def _tree_hash(tree, seen):
     return _h(*parts)
 
 
+def _same_picture(im, path, data=None):
+    """Does this picture look like the file it named before, or like what was packed in it? Then it was only written somewhere else."""
+    tmp = old = None
+    try:
+        data = data or im.packed_file and im.packed_file.data
+        if data:
+            fd, tmp = tempfile.mkstemp(suffix=os.path.splitext(path)[1] or ".png")
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+        old = bpy.data.images.load(tmp or bpy.path.abspath(path, library=im.library), check_existing=False)
+        old.colorspace_settings.name = im.colorspace_settings.name
+        return tuple(old.size) == tuple(im.size) and _image_key(old)[1] == _image_key(im)[1]
+    except Exception:
+        return False
+    finally:
+        if old is not None:
+            bpy.data.images.remove(old)
+        if tmp:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+
+
 def _images_of(tree, out=None, seen=None):
-    """{image: (file, painted, packed)} of a node tree."""
+    """{image: (file, painted, what is packed in it)} of a node tree."""
     out, seen = {} if out is None else out, set() if seen is None else seen
     if tree is not None and tree.name_full not in seen:
         seen.add(tree.name_full)
         for n in tree.nodes:
             im = getattr(n, "image", None)
             if im is not None:
-                out[im.name_full] = (im.filepath_raw, im.is_dirty, im.packed_file is not None)
+                out[im.name_full] = (im.filepath_raw, im.is_dirty, im.packed_file and im.packed_file.data)
             _images_of(getattr(n, "node_tree", None), out, seen)
     return out
 
@@ -447,7 +471,7 @@ def _repainted(name, was, since):
     im = bpy.data.images.get(name)
     if im is None:
         return True
-    now = (im.filepath_raw, im.is_dirty, im.packed_file is not None)
+    now = (im.filepath_raw, im.is_dirty, im.packed_file and im.packed_file.data)
     if now == was:
         return False
     before = (UNSEEN["sig"] or {}).get(("i", name))  # looked at just before this agent came
@@ -455,8 +479,10 @@ def _repainted(name, was, since):
         return _image_key(im)[1] != before
     if im.is_dirty:
         return not was[1]
-    if now[2] and not was[2]:
-        return False
+    if now[2] != was[2] and not was[1]:
+        return bool(was[2]) and not _same_picture(im, was[0], was[2])  # packed now: no change; saving a packed picture packs it again
+    if now[0] != was[0] and not was[1]:
+        return np is None or not _same_picture(im, was[0])
     with contextlib.suppress(OSError):
         return os.path.getmtime(bpy.path.abspath(im.filepath_raw, library=im.library)) < since - 1.0
     return True
@@ -1088,6 +1114,8 @@ def cmd_lease(req):
         if label != "stop":
             GRANTED[_khash(tok)] = max(GRANTED.values(), default=0) + 1
             GRANTED_HERE.append(1)
+            if mode == "shared":
+                SHARED.add(tok)
     names = STATUS["labels"]
     here = {"holds": {"label": names[-1][:60], "objects": STATUS["objects"]}} if names and full and not {_history.work_name(full)} & {_history.work_name(x) for x in names} else {}
     if TRACK:
@@ -1239,9 +1267,10 @@ def _live_refresh(force=False):
 
 
 class _LiveOp:
-    """Wraps a bpy.ops callable: counts nesting, and after a TOP-LEVEL operator returns (a safe point: nothing
-    is being evaluated or rendered) lets the live window catch up. Everything else is delegated untouched."""
+    # Wraps a bpy.ops callable: counts nesting, and after a TOP-LEVEL operator returns (a safe point: nothing
+    # is being evaluated or rendered) lets the live window catch up. Everything else is delegated untouched.
     __slots__ = ("_op",)
+    __doc__ = property(lambda self: self._op.__doc__)
 
     def __init__(self, op):
         self._op = op
@@ -2238,6 +2267,9 @@ def _unseen_sig():
     out.update({("i", k): v for k, v in known.items()})
     for im in _held([i for i in bpy.data.images if i.packed_file is not None]):
         out["p", im.name_full] = (im.packed_file.size, hashlib.blake2b(im.packed_file.data, digest_size=16).hexdigest() if im.packed_file.size < 64_000_000 else 0)
+    for im in bpy.data.images:
+        if im.source == "FILE" and im.users and not im.is_dirty and im.name_full not in known and (im.filepath_raw or im.packed_file):
+            out["f", im.name_full] = im.filepath_raw
     new = {a for a in bpy.data.actions if ("a", a.name_full) not in (UNSEEN["sig"] or ())}
     for a in {*bpy.data.actions} - new | _held(new):
         h = hashlib.blake2b(digest_size=16)
@@ -2258,7 +2290,11 @@ def _unseen_sig():
 
 
 def _differ(a, b):
-    return any(a.get(k) != b.get(k) for k in a.keys() | b.keys() if k[0] != "m" or k in a and k in b)
+    """b: how it is now."""
+    if any(a.get(k) != b.get(k) for k in a.keys() | b.keys() if k[0] not in "mf" or k[0] == "m" and k in a and k in b):
+        return True
+    named = [(bpy.data.images.get(k[1]), a[k]) for k in a if k[0] == "f" and k in b and a[k] != b[k]]  # it names another file now
+    return any(im and not _same_picture(im, was) for im, was in named)
 
 
 def _settle(who=None):
@@ -3982,7 +4018,13 @@ def cmd_save(req):
         raise PermissionError("save without copy changes everyone's file: requires an exclusive lease")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     kept = _images_beside(path)  # before the file: see _save_images
+    had = {**(STATUS.get("maybe") or {}), **(STATUS.get("vouched") or {}), **(STATUS.get("saved") or {})}.get(os.path.normcase(path))
+    with contextlib.suppress(OSError):
+        if had and os.path.getmtime(path) > had + 0.01:
+            kept["warning"] = f"{os.path.basename(path)} was changed by somebody else since this Blender opened or saved it: that version is now " + os.path.basename(path) + "1"
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=copy)  # _saving and _saved do the rest, also for a script that saves by itself
+    if "warning" in kept and not os.path.exists(path + "1"):
+        kept["warning"] = kept["warning"].split(": that")[0] + ", and is replaced"
     return dict({"path": path}, **kept)
 
 
@@ -4159,6 +4201,12 @@ def _show_all():
         for c in bpy.data.collections:
             if c.library is None and c not in inside and len(c.all_objects):
                 bpy.context.scene.collection.children.link(c)
+        STATUS["origin"] = [c.session_uid for c in bpy.data.collections if "hub_model" in c]  # where it was taken from: not a part that came in
+        for c in bpy.data.collections:
+            m = _read_mark(c) if TRACK and "hub_model" in c else None
+            if m and not TRACK.book.sessions(m["mid"]):  # exported out of a scene of several, under an id of its own
+                _write_mark(c["hub_model"])
+                del c["hub_model"]
 
 
 def _observe(now, lease, agent):
@@ -4169,7 +4217,7 @@ def _observe(now, lease, agent):
     for c in [c for c in bpy.data.collections if c.library is None and "hub_model" in c]:  # exported by an agent, brought in here
         m = _read_mark(c)
         if m:
-            TRACK.part(now, m, TRACK.log.label(lease))
+            TRACK.part(now, m, TRACK.log.label(lease), c.session_uid in (STATUS.get("origin") or ()))
         del c["hub_model"]
 
 
@@ -4181,7 +4229,7 @@ def _by_hand():
 def _told():
     """What may lead hub_acquire to this Blender now, and what the app shows of its model."""
     h = TRACK.log.holds()
-    told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[-8:], "not_in": h.not_in, "emptied": h.emptied[-8:], "whole": h.whole}
+    told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[-8:], "not_in": h.not_in, "emptied": h.emptied[-8:], "whole": h.whole, "base": h.base}
     mid, was = TRACK.id, STATUS.get("model_id")
     if mid != was:
         STATUS["model_id"] = mid
@@ -4343,7 +4391,7 @@ def _data_count():
     return sum(len(getattr(bpy.data, k)) for k in ("images", "materials", "meshes", "node_groups", "curves", "armatures", "actions", "textures", "texts"))
 
 
-DATA = ("objects", "meshes", "materials", "node_groups", "images", "actions", "armatures", "curves", "textures", "lights", "cameras", "lattices", "metaballs", "hair_curves", "pointclouds", "volumes", "shape_keys", "fonts", "worlds")
+DATA = ("objects", "meshes", "materials", "node_groups", "images", "actions", "armatures", "curves", "textures", "lights", "cameras", "lattices", "metaballs", "hair_curves", "pointclouds", "volumes", "shape_keys", "fonts", "worlds", "grease_pencils", "particles", "speakers", "lightprobes")
 
 
 def _newest():
@@ -4758,7 +4806,7 @@ def _status(app=False):
             "busy_s": round(time.time() - STATUS["busy_since"], 1) if STATUS["busy_since"] else None,
             "busy_overdue_s": round(time.time() - STATUS["busy_deadline"], 1) if STATUS["busy"] and STATUS["busy_deadline"] else None,
             "queue": JOBS.qsize(), "participants": parts, "agents": agents, "owners": owners, "key_reissues": reissues,
-            "modules": _modules_view(), "emptied": _emptied(), "model_id": STATUS.get("model_id"), "changed": STATUS.get("changed"), "leased": bool(GRANTED_HERE),
+            "modules": _modules_view(), "emptied": _emptied(), "model_id": STATUS.get("model_id"), "changed": STATUS.get("changed"), "base": STATUS.get("base"), "restored": STATUS.get("restored"), "leased": bool(GRANTED_HERE),
             "agents_info": _agents_info_view(), "labels": STATUS["labels"], **{k: STATUS.get(k) or {} for k in ("saved", "vouched", "maybe")},
             "overlay": _overlay_lines(),
             "commands": STATUS["commands"], "objects": STATUS["objects"], "autosave": STATUS["autosave_path"],
@@ -4861,6 +4909,8 @@ def _booted(path):
         m = {"mid": mid, "s": 0.0, "n": 0, "born": None} if mid else None
     log = STATUS.pop("log", None)
     if not (inner and log and TRACK.load(log, m, objs, at)):
+        if inner:  # opened by its path only: as old as the work in it, not as the moment it was put away
+            at = ((_history.load(os.path.join(os.path.dirname(path), "keys.json")) or {}).get("changed") or [at])[0] or at
         TRACK.opened(time.time(), path, at, m, objs, None, False, inner)
     _told()
 
@@ -4877,6 +4927,9 @@ def main():
     sock.listen(32)
     sock.settimeout(0.5)
     _load_keys()  # before anything writes that file again
+    d, own = os.path.split(os.path.dirname(os.path.abspath(bpy.data.filepath))) if bpy.data.filepath else ("", "")
+    if own and own != ARGS["name"] and os.path.normcase(d) == os.path.normcase(os.path.join(os.path.abspath(ARGS["state"]), "autosave")):
+        STATUS["restored"] = own  # the archive this work was opened from
     STATUS.update(file=bpy.data.filepath or None, objects=len(bpy.data.objects) if bpy.data.filepath else 0)
     threading.Thread(target=_serve, args=(sock,), daemon=True).start()  # from now on others see it: with work in it, not as a free one
     threading.Thread(target=_watchdog, daemon=True).start()

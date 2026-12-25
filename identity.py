@@ -12,10 +12,11 @@ import history as H   # clean, work_name, related, is_generic, own_names, title_
 # Words of a file name that tell a stage or a place, not a model.
 STAGE = set("blockout block blocking blocks wip draft sketch rough scratch final low high lowpoly highpoly game export exports exported out output outputs clean "
             "cleaned fixed old copy backup backups bkp bak checkpoint snapshot save saved saves latest current template empty start untitled default file files blend blends blender scene scenes "
-            "base studio starter setup asset assets model models modelo modelos mesh meshes render renders source src work working test teste tests tmp temp desktop documents downloads "
+            "step steps iteration attempt progress stage pass session part piece safe safety autosave etapa passo parte progresso seguranca base studio starter setup asset assets model models modelo modelos mesh meshes render renders source src work working test teste tests tmp temp desktop documents downloads "
             "sculpt sculpted retopo retopology hipoly lopoly hp lp bake baked uv uvs unwrapped textured painted rigged animated decimated optimized detailed "
             "rascunho copia bloco blocagem escultura esculpido retopologia texturizado pintado cena novo new version versao r rev".split())
 STAGE |= set(H.work_name(os.path.basename(os.path.expanduser("~"))).split())      # C:/Users/<name>/model.blend
+STEP = {"before", "pre", "after", "antes", "depois", "pos"}      # before_decimate.blend, pre_boolean.blend: a copy on the way
 TASK = STAGE | set("fix fixes review revisao rebuild redo update improve".split())
 STUDIO = {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"}      # the worker leaves these out of `objs` when anything else is there
 
@@ -23,7 +24,9 @@ STUDIO = {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"}      # the worker leaves 
 # ------------------------------------------------------------ names
 def words(text, drop=STAGE):
     """Without stages and numbers, also one that is attached: knight2 and castleV2 are knight and castle, r15 is itself."""
-    found = (re.sub(r"(?<=[^\W\d_]{3})v?\d+$", "", w) for w in H.work_name(text).split())
+    found = [re.sub(r"(?<=[^\W\d_]{3})v?\d+$", "", w) for w in H.work_name(text).split()]
+    if len(found) > 1 and found[0] in STEP:
+        return set()
     return {w for w in found if w not in drop and not re.fullmatch(r"v?\d+", w)}
 
 
@@ -37,6 +40,12 @@ def file_name(path):
         if words(s):
             return s
     return ""
+
+
+def names_beside(new, olds):
+    """What the older files are called, seen from a new one. A folder that both are in tells nothing (tavern/wip2.blend, tavern/fruit_stand.blend)."""
+    here = os.path.dirname(key(new))
+    return [stem(o) if os.path.dirname(key(o)) == here else file_name(o) for o in olds]
 
 
 def same_file_name(a, b):
@@ -100,7 +109,7 @@ class Log:
 
     def chapter(self, start, how, lease, **k):
         c = Obj(own=H.new_id(), start=start, how=how, lease=lease, by=[], names=[], made=[], gone=[], left=set(), anchor=set(), have={}, last=[], empty=None, empty_by=None, clean=True, files=[],
-                parts={}, mark=None, forked=None, sealed=None, sure=None, guess=None, moved=False, since=None, changed_at=None, id=None, link=None, not_about=set(), kept=False, weak=False, inner=False, whole=False, was_at=None)
+                parts={}, mark=None, forked=None, sealed=None, sure=None, guess=None, moved=False, since=None, changed_at=None, id=None, link=None, not_about=set(), kept=False, weak=False, inner=False, whole=False, was_at=None, first=None)
         c.__dict__.update(k)
         self.chapters.append(c)
         return c
@@ -113,7 +122,7 @@ class Log:
         if not objs:
             if c and c.have:
                 if c.empty is None:   # whole: its file has all of it; was_at: how old what was cleared away is
-                    c.empty, c.empty_by, c.whole, c.was_at = cut, lease, not c.moved, c.changed_at
+                    c.empty, c.empty_by, c.whole, c.was_at = cut, lease, not c.moved, c.changed_at or c.was_at
                 c.moved, c.changed_at = True, now
             return self.who()
         if c and c.empty is not None and set(objs) & c.anchor:   # undone
@@ -143,7 +152,7 @@ class Log:
     def opened(self, now, path, mtime, mark, objs, cut, lease, user=False, inner=False, agent=None):
         """load_post, boot. inner: one of the hub's own autosaves. An empty file says nothing about a model."""
         c = self.chapter(cut, "user" if user else "opened", None if user else lease, mark=self.book.real(mark) if mark and objs else None,
-                         anchor=set(objs), have=dict(objs), names=list(objs.values()), inner=inner)
+                         anchor=set(objs), have=dict(objs), names=list(objs.values()), inner=inner, first=None if inner else sorted(objs.values()), was_at=mtime if inner else None)
         if not inner:
             c.files = [Obj(path=key(path), full=path, at=now, kind="open", lease=lease, moved=True, mtime=mtime)]
         return self.who()
@@ -168,9 +177,16 @@ class Log:
             c = self.chapter(now if c is None else c.empty, "built", lease, moved=True)
         me, k, L = self.leases[lease] if lease is not None else None, key(path), self.label(lease)
         f = Obj(path=k, full=path, at=now, kind="export" if export else "save", lease=lease, moved=c.moved, mtime=None)
+        if c.forked and not export and self.book.owner(k) == c.forked:   # back into the file it was taken from: what was saved in between was a copy on the way
+            was, to = c.id, c.forked
+            for x in self.chapters:
+                if x.id == was:
+                    x.id, x.link, x.forked, x.sealed, x.sure = to, "same", None, x.sealed and to, to
         if (c.sealed or c.mark or me and c.start < me.at) and not self.knows(c.id, path):   # it was a model before this lease or this save
             owner = self.book.owner(k)
             told = self.names(c.id, but=lease)
+            if not told and c.how == "opened" and c.lease == lease and not export:   # a base made by this lease, opened again for the next one
+                told = [file_name(f.full) for x in self.chapters if x.id == c.id for f in x.files if words(file_name(f.full))]
             if elsewhere(L, told) and (H.related(L, file_name(path)) or not export and self.one_more(c.id, path) or owner and owner != c.id and any(H.related(L, n) for n in self.book.names(owner))):
                 if me.company:                               # others work on what is here: only the file is another model
                     f.kind, f.as_ = "foreign", owner or H.new_id()
@@ -179,6 +195,8 @@ class Log:
                 if c.start < me.at:                          # the work since this lease began goes along
                     names, c.names = c.names, me.names or c.names
                     c = self.chapter(me.at, "fork", lease, anchor=c.anchor, have=c.have, names=names, by=[lease], changed_at=c.changed_at, forked=c.id, clean=False)
+                elif c.kept:                                 # it was saved to its own file before: from then on
+                    c = self.chapter(c.files[-1].at, "fork", lease, anchor=c.anchor, have=c.have, names=c.names, by=[lease], changed_at=c.changed_at, forked=c.id, clean=False)
                 else:
                     c.forked, c.mark, c.sealed, c.files, c.how = c.id, None, None, [], "fork"
                 c.sure, c.guess = self.recognize(c, agent, now, [L, file_name(path)])
@@ -259,7 +277,7 @@ class Log:
         if {f.path for f in news} & {f.path for f in olds if f.kind != "export"}:
             return "same"
         if news:
-            new, old = file_name(news[-1].full), [file_name(f.full) for f in olds]
+            new, old = file_name(news[-1].full), names_beside(news[-1].full, [f.full for f in olds])
             # 2. label and file agree on a name that is not this work's
             if elsewhere(L, told) and H.related(L, new):
                 return "other"
@@ -349,7 +367,8 @@ class Log:
 
     def one_more(self, mid, path):
         """No file of the model is called like this one, whose own name says something (backup.blend does not): made from a base, for a set."""
-        new, old = stem(path), [*self.book.called(mid), *(file_name(f.full) for c in self.chapters if c.id == mid for f in c.files)]
+        here = os.path.basename(os.path.dirname(path))        # called after the folder that both are in
+        new, old = stem(path), [*(x for x in self.book.called(mid) if x != here), *names_beside(path, [f.full for c in self.chapters if c.id == mid for f in c.files])]
         old = [o for o in old if words(o)]
         return bool(words(new) and old) and not any(same_file_name(new, o) for o in old)
 
@@ -357,6 +376,8 @@ class Log:
         """Found again by a label and by its parts, but its file has another name, and the label does not speak for that name: one more of a set."""
         L, new = self.label(b.by[-1] if b.by else b.lease) or "", [file_name(f.full) for f in b.files if f.kind not in ("foreign", "export") and words(file_name(f.full))]
         old = [n for n in [*self.book.called(mid), *(file_name(f.full) for c in self.chapters if c.id == mid and c is not b for f in c.files)] if words(n)]
+        here = {os.path.basename(os.path.dirname(f.full)) for f in b.files}
+        old = [n for n in old if n not in here]               # called after the folder that both are in
         return bool(new and old) and mid not in b.parts and not any(same_file_name(n, o) for n in new for o in old) and not any(H.related(L, n) for n in new)
 
     def connected(self, owner, f, b):
@@ -388,13 +409,16 @@ class Log:
     # ---- question 2: what leads to the scene that is here now?
     def holds(self):
         """{files, labels} that hub_acquire may answer with this Blender, and the file that done=true compares with."""
-        out, i = Obj(files={}, maybe={}, vouched={}, labels=[], emptied=[], whole=None, changed=[0, False], last_file=None, not_in=None, free=True), len(self.chapters) - 1
+        out, i = Obj(files={}, maybe={}, vouched={}, labels=[], emptied=[], whole=None, changed=[0, False], base=None, last_file=None, not_in=None, free=True), len(self.chapters) - 1
         if i < 0:
             return out
         line = [self.chapters[i]]
         while i > 0 and self.chapters[i].link == "same":
             i -= 1
             line.insert(0, self.chapters[i])
+        b = next((c for c in line if c.files and c.files[0].kind == "open" and c.first is not None), None)
+        if b and b is line[0] and not any(f.kind == "save" for c in line for f in c.files):   # a copy taken from a file, nothing of it saved yet: when that was written, and whether it has other parts now
+            out.base = [b.files[0].path, b.files[0].mtime, sorted(self.now.names) != b.first]
         if self.now.empty is not None:                            # emptied: it holds nothing of them, but this is where they were
             out.emptied = list(dict.fromkeys(self.label(n) for c in line for n in (*c.by, c.empty_by) if n is not None and self.told(n, c)))
             line = []
@@ -422,8 +446,8 @@ class Log:
         if out.last_file and c.have and c.empty is None and out.last_file.path not in out.files:   # an unsure link: said, not handed out
             out.maybe[out.last_file.path] = out.last_file.mtime
         out.free = not c.have or c.empty is not None
-        at, on_disk = c.changed_at if c.empty is None else c.was_at, [f for f in c.files if f.kind in ("save", "open") and f.mtime is not None]
-        out.changed = [max([at or 0, *(f.mtime for f in on_disk)]), at is not None]   # how new the work is, and whether somebody did it here
+        at, on_disk = c.changed_at if c.empty is None and c.changed_at else c.was_at, [f for f in c.files if f.kind in ("save", "open") and f.mtime is not None]
+        out.changed = [max([at or 0, *(f.mtime for f in on_disk)]), bool(at) and (c.empty is not None or c.changed_at is not None)]   # how new the work is, and whether somebody did it here
         if c.empty is not None and c.whole and on_disk:
             out.whole = on_disk[-1].full                          # nothing was lost with the scene
         elif out.last_file and c.moved:

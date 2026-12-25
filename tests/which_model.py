@@ -494,6 +494,44 @@ def newest_wins(w, c):
     c.eq("by label", w.ask("Golem r2"), ("continues", ["body", "head", "horns"]))
     t = w.lease(r, "Golem r2"); t.ex(1, C); t.rel(); c.eq("the other one was cleared", w.ask("Golem r3"), ("continues", ["body", "head", "horns"]))
 
+# ------------------------------------------------------------ rev22
+@case("[489]", "a copy on the way, saved in a round whose label names the task, then the model's own file")
+def step_in_a_task(w, c):
+    for n, f in (("before_decimate", "a"), ("with_windows", "b"), ("step1", "c"), ("pre_boolean", "d"), ("lod1", "e")):
+        b, s = w.acq("Tower " + f); prop(s, KN, 30, f"tower_{f}.blend"); s.rel(True); closed(w)
+        b, s = w.acq("Fix the roof", P(f"tower_{f}.blend")); s.ex(6, M); s.hub_save(P(n + ".blend")); s.ex(5, M); s.hub_save(P(f"tower_{f}.blend")); s.rel()
+        c.eq("next round " + n, w.ask(f"Tower {f} r2", P(f"tower_{f}.blend"))[0], "continues"); closed(w)
+    c.eq("models", [m[:2] for m in models(w)], [(f"Tower {f}", 41) for f in "abcde"])
+@case("[489]", "a copy on the way, and nothing saved after it")
+def step_only(w, c):
+    b, s = w.acq("Knight"); prop(s, KN, 30, "knight.blend"); s.rel(True); closed(w)
+    b, s = w.acq("Fix the armor", P("knight.blend")); s.ex(6, M); s.hub_save(P("before_uv.blend")); s.rel(); c.eq("models", [m[:2] for m in models(w)], [("Knight", 36)])
+@case("[492]", "first names that say nothing, in a project folder that has a name")
+def named_folder(w, c):
+    for i, n in enumerate(("wip2", "test1", "blockout", "wip")):
+        d = f"C:/Projects/tavern{i}_game/"; b, s = w.acq(f"Fruit stall {'abcd'[i]}"); s.ex(5, B("post", "cloth", "box")); s.hub_save(d + n + ".blend"); s.ex(5, C, B("post", "cloth", "box", "sign")); s.hub_save(d + "fruit_stand.blend"); s.rel(True); closed(w)
+    c.eq("models", [m[:2] for m in models(w)], [(f"Fruit stall {x}", 10) for x in "abcd"])
+@case("[493]", "walker and crawler from a base that the same lease built, and from one that it corrected first")
+def base_of_its_own(w, c):
+    b, s = w.acq("Zombie pack"); prop(s, KN, 4, "base_rig.blend")
+    for n in ("walker", "crawler"): s.ex(0, O("base_rig.blend")); s.ex(8, M); s.hub_save(P(n + ".blend"))
+    s.rel(True); c.eq("models", [m[:2] for m in models(w)], [("Base rig", 4), ("Crawler", 8), ("Walker", 8)]); closed(w)
+    b, s = w.acq("More of them", P("base_rig.blend")); s.ex(2, M); s.hub_save(P("base_rig.blend")); s.ex(8, M); s.hub_save(P("spitter.blend")); s.rel(); c.eq("corrected first", [m[:2] for m in models(w)], [("Base rig", 6), ("Crawler", 8), ("Spitter", 8), ("Walker", 8)])
+@case("[480]", "one lease: built and saved, built again, its sword exported before the whole is saved")
+def exported_first(w, c):
+    b, s = w.acq("Knight"); prop(s, KN, 30, "cavaleiro.blend"); s.ex(5, C, B(*KN)); s.export(P("sword.blend")); s.ex(5, M); s.hub_save(P("cavaleiro.blend")); s.rel(); c.eq("models", [m[:2] for m in models(w)], [("Knight", 40)])
+@case("[498]", "a reviewer changed something in the copy it opened: the work of the builder wins, a rebuilt copy does not lose")
+def copy_touched(w, c):
+    b, s = w.acq("Golem"); prop(s, ("body", "head"), 5, "golem.blend"); r = Box(w, P("golem.blend")); t = w.lease(r, "Golem review", P("golem.blend")); s.ex(5, B("horns")); s.rel(); w.t += 3; t.ex(1, M); t.rel()
+    c.eq("by label", w.ask("Golem r2"), ("continues", ["body", "head", "horns"])); c.eq("its base", r.log.holds().base[2], False)
+    t = w.lease(r, "Golem r2"); t.ex(1, B("moss")); c.eq("other parts now", r.log.holds().base[2], True); t.rel(); c.eq("work of its own counts", w.ask("Golem r3"), ("continues", ["body", "head", "moss"]))
+    t = w.lease(r, "Golem r3"); t.hub_save(P("golem.blend")); c.eq("saved: no copy any more", r.log.holds().base, None)
+@case("[516]", "labels of a review")
+def review_labels(w, c):
+    for x, n in (("Review 2 of the stone well", 2), ("2nd review of the stone well", 2), ("second review of the stone well", 0), ("R2 of the stone well", 2), ("stone well r2 bug fixes", 2), ("stone_well_r2_fix", 2), ("stone-well-r2-fixes", 2), ("Stone well (r2) fix", 2), ("stone well r2 final", 2)):
+        c.eq(x, (H.work_name(x), H.review_number(x)), ("stone well", n))
+    for x in ("Zombie R15", "castle r2 roof", "final boss of the castle", "round table of the king", "castle final", "2 towers of the king"): c.eq(x, (H.work_name(x), H.review_number(x)), (x.lower(), 0))
+
 if __name__ == "__main__":
     only, bad = [a for a in sys.argv[1:] if a != "-v"], 0
     for name, ref, text, f in T:

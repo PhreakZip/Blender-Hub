@@ -203,9 +203,23 @@ function redraw() { if (S.open && !frameAsked) { frameAsked = true; requestAnima
 const size = () => { const c = R.canvas, d = Math.min(devicePixelRatio || 1, 1.5); return [Math.max(1, Math.round(c.clientWidth * d)), Math.max(1, Math.round(c.clientHeight * d)), d]; };
 const visible = m => m.nodes.filter(n => !S.hidden.has(n.id) && !(S.only && !S.only.has(n.id)));
 
+// The scene was replaced: the view the user turned stays, unless what is there now is of another size or somewhere else.
+function refit(m) {
+  if (!m.nodes.every(n => !n.g || R.geo.get(n.g))) return;
+  const box = bounds(m.nodes, R.geo); if (!box) return;
+  if (m.was) {
+    const len = b => Math.hypot(...b[1].map((v, i) => v - b[0][i])), k = len(box) / Math.max(len(m.was), 1e-6);
+    const off = Math.hypot(...box[0].map((v, i) => (v + box[1][i] - m.was[0][i] - m.was[1][i]) / 2));
+    if (k > 2 || k < .5 || off > len(box) / 2) { cam.touched = false; m.framed = null; }
+    m.was = null;
+  }
+  m.box = box;
+}
+
 function drawModel() {
   const m = models.get(S.open); if (!m || document.hidden) return;
   const [w, h] = size(), b = bounds(visible(m), R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo);
+  refit(m);
   if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && m.posing)) { cam.frame(b, false, false); m.framed = m.key; } }
   const t0 = performance.now(), D = m.diff, k = D && !m.posing ? Math.max(0, 1 - (t0 - D.at) / 2600) : 0;
   const tint = k > 0 && S.mode !== 4 ? id => D.add.has(id) ? [.16, .62, .31, .62 * k] : D.mod.has(id) ? [.89, .54, .08, .55 * k] : null : null, sel = S.sel, lit = id => id === sel && S.mode !== 4 ? [.95, .66, .16, .3] : tint ? tint(id) : null;
@@ -285,6 +299,7 @@ function side(j) {
   if (dl.childElementCount !== rows.length) dl.replaceChildren(...rows.map(() => el('div', {}, el('dt'), el('dd'))));
   rows.forEach(([k, v], i) => { const d = dl.children[i]; put(d.firstChild, t(k)); put(d.lastChild, v); d.title = k === 'worktime' ? t('worktimeWhy') : k === 'reviews' ? t('reviewsWhy') : ''; });
   photo(j);
+  if (S.only && m?.nodes.length && !m.nodes.some(n => S.only.has(n.id))) S.only = null;  // the picked part is gone: joined, renamed or replaced
   const pk = [m?.key, S.find, S.sel, [...S.hidden].join(), S.only && [...S.only].join(), getLang()].join('~');
   if (pk !== partsKey) { partsKey = pk; parts(m); }
   const ak = j.history.length + '/' + (j.history.at(-1)?.at ?? 0) + getLang() + Math.floor(now() / 30);
@@ -376,8 +391,9 @@ async function sync() {
       }
       if (!wanted(id)) return;
       next.last = next.nodes.length ? next.sigs : old?.last;  // what was there before it was cleared
-      if (id === S.open && old?.last && next.nodes.length && !next.nodes.some(n => old.last.has(n.id))) {  // another model: seen whole, whatever was picked or turned before
-        S.hidden = new Set(); S.only = S.sel = null; cam.touched = false; next.framed = null; partsKey = null;
+      next.box = old?.box; next.was = old?.was;
+      if (id === S.open && old?.last && next.nodes.some(n => !old.last.has(n.id)) && [...old.last.keys()].filter(k => next.sigs.has(k)).length * 2 <= old.last.size) {  // replaced: at most half of it is left (the rule of identity.py)
+        S.hidden = new Set(); S.only = S.sel = null; partsKey = null; next.was = old.box || old.was;
       }
       models.set(id, next); render(); thumbs(); redraw();
     }).then(() => { misses.delete(id); damaged.delete(id); }, e => { const n = (misses.get(id) || 0) + 1; misses.set(id, n); if (n > 2 && / 404$/.test(e.message)) damaged.add(id); }).finally(() => { loading.delete(id); const j = jobOf(id); if (j && j.mseq > (models.get(id)?.mseq ?? 0)) setTimeout(sync, Math.min(400 * 3 ** (misses.get(id) || 0), 15000)); });

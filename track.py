@@ -198,11 +198,13 @@ class Track:
             if objs != (c.have if c and c.empty is None else {}) and (objs or c):
                 self.seen(now, objs, None, None, count)
 
-    def part(self, now, m, label):
-        """A marked collection came in: work of another Blender. m: what its mark says."""
+    def part(self, now, m, label, origin=False):
+        """A marked collection came in: work of another Blender. m: what its mark says. origin: it was in the file that was opened."""
         with self.lock:
             if self.log.now and m["mid"] != self.log.now.id:
                 names = {H.work_name(x) for x in self.book.names(m["mid"])}
+                if origin and label and not H.is_generic(label) and H.work_name(label) not in names:
+                    return  # a piece taken out of that model, worked on by itself
                 self.log.now.__dict__.setdefault("marks", {})[m["mid"]] = [m["s"], m["born"]]
                 self.log.part(now, m["mid"], not label or H.is_generic(label) or H.work_name(label) in names)
                 self._new()

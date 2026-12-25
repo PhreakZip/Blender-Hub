@@ -119,7 +119,8 @@ class World:
             else:
                 ok = named
             if ok:
-                found.append((h.changed[0], not h.emptied, h.changed[1], -i, b))   # the newest work wins (hub._State)
+                when = h.base[1] + .005 * h.changed[1] if h.base and not h.base[2] else h.changed[0]
+                found.append((when, not h.emptied, h.changed[1], -i, b))   # the newest work wins (hub._State)
         best = max(found, key=lambda f: f[:4], default=(None,))[-1]
         return best, best and ("used" if best.live else "continues")
 
