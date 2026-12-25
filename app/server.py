@@ -281,7 +281,8 @@ class Library:
             x["mseq"] = os.stat(z).st_mtime_ns // 1000000 if os.path.exists(z) else 0
             number = lambda k, need=False: isinstance(x.get(k), (int, float)) and math.isfinite(x[k]) or not need and x.get(k) is None
             if not (x["id"] == mid and number("last", True) and all(map(number, ("first", "s", "n", "since", "objects", "tris"))) and isinstance(x.get("title"), (str, type(None)))
-                    and all(isinstance(v, str) for k in ("labels", "files") for v in x[k]) and all(isinstance(a["name"], str) for a in x["agents"])):
+                    and all(isinstance(v, str) for k in ("labels", "files") for v in x[k]) and all(isinstance(a["name"], str) for a in x["agents"])
+                    and isinstance(x.get("picture") or {}, dict)):
                 raise ValueError("damaged")
         return x
 
@@ -312,15 +313,19 @@ class Library:
         rest = [x for x in hit if (-x["last"], x["id"]) > (-before[0], before[1])] if before else hit
         return {"items": [self.card(x, busy.get(x["id"])) for x in rest[:limit]], "total": len(hit), "all": len(self.items), "more": len(rest) > limit}
 
+    @staticmethod
+    def events(mid):
+        """What was done to a model, in every Blender that had it."""
+        x = history.merged(history.whole(STATE, mid), history.load(os.path.join(history.folder(STATE, mid), "old.json"))) or {}
+        return [{k: _no_folders(v) for k, v in e.items()} for e in x.get("events") or ()]
+
     def saved(self, mid):
         """A model of the history in the shape of a live job, for the same page."""
         x = self.items.get(mid)
         if not x:
             return None
-        d = history.folder(STATE, mid)
-        events = (history.merged(history.whole(STATE, mid), history.load(os.path.join(d, "old.json"))) or {}).get("events") or ()
-        return dict(self.card(x), state="closed", saved=True, labels=[], file=next(iter(x.get("files") or ()), None), history=[
-            {k: _no_folders(v) for k, v in e.items()} for e in events], live={"tris": x.get("tris")}, view={}, sheet=(x.get("picture") or {}).get("at"),
+        return dict(self.card(x), state="closed", saved=True, labels=[], file=next(iter(x.get("files") or ()), None), history=self.events(mid),
+            live={"tris": x.get("tris")}, view={}, sheet=(x.get("picture") or {}).get("at"),
             agents=[{k: _no_folders(v) for k, v in a.items()} for a in x["agents"]])
 
     def manifest(self, mid):
@@ -456,6 +461,11 @@ class Bench:
                 j["misses"], j["end"] = 0, None
                 j["pub_full"] = pub
                 j["label"] = next((p["label"] for p in pub["labels"] if p["label"]), None) or j.get("label") or (pub["ended"] or {}).get("label")
+                mid = (pub["model"] or {}).get("id")
+                if mid != j.get("of"):
+                    j["of"], j["earlier"] = mid, []
+                    with contextlib.suppress(Exception):  # a damaged record: the work in this Blender still shows
+                        j["earlier"] = [e for e in self.lib.events(mid) if isinstance(e.get("at"), (int, float))] if mid else []
                 pic = st.get("picture")
                 if pic and str(pic.get("file", "")).lower().endswith(".png") and pic != j["sheet"]:
                     j["sheet"], changed = {"at": pic["at"], "file": pic["file"]}, True
@@ -574,8 +584,12 @@ class Bench:
         for jid, j in list(self.jobs.items()):
             if not j["pub"]:
                 continue
+            own = j["pub"]["history"]  # and, of a model that was opened again, what was done to it before
+            here = {e["at"] for e in own}
+            before = [e for e in j.get("earlier") or () if e["at"] not in here]
+            photo = j["sheet"] or (self.lib.items.get(j.get("of")) or {}).get("picture") or {}
             out.append(dict(j["pub"], id=jid, state=j["state"], mseq=j["mseq"], born=j.get("born"), end=j.get("end"),
-                            label=j.get("label"), sheet=(j["sheet"] or {}).get("at")))
+                            label=j.get("label"), sheet=photo.get("at"), history=sorted(before + own, key=lambda e: e["at"])[-60:]))
         out.sort(key=lambda j: j["born"] or 0)
         return out
 
@@ -684,9 +698,9 @@ class Handler(BaseHTTPRequestHandler):
             j = b.jobs.get(parts[1])
             if j and parts[0] == "manifest" and j["manifest"]:
                 return self._send(200, dict(j["manifest"], mseq=j["mseq"]))
-            if j and parts[0] == "sheet" and j["sheet"]:
-                with contextlib.suppress(OSError):
-                    with open(j["sheet"]["file"], "rb") as f:
+            if j and parts[0] == "sheet":
+                with contextlib.suppress(OSError, TypeError):
+                    with open(j["sheet"]["file"] if j["sheet"] else b.lib.picture(j.get("of")), "rb") as f:
                         return self._send(200, f.read(), "image/png")
         return self._send(404, {"error": "not found"})
 
@@ -809,8 +823,23 @@ def _running(stay=False):
         return None
 
 
+def _command(pid):
+    """The command line of another process of this user, or ''."""
+    k, buf = ctypes.windll.kernel32, ctypes.create_string_buffer(66000)  # a UNICODE_STRING (16 bytes) and its text
+    k.OpenProcess.restype = ctypes.c_void_p
+    h = k.OpenProcess(0x1000, False, pid)
+    if not h:
+        return ""
+    bad = ctypes.windll.ntdll.NtQueryInformationProcess(ctypes.c_void_p(h), 60, buf, ctypes.sizeof(buf), None)
+    k.CloseHandle(ctypes.c_void_p(h))
+    return "" if bad else buf.raw[16:16 + int.from_bytes(buf.raw[:2], "little")].decode("utf-16-le", "replace")
+
+
 def _app_windows():
+    """The windows open_window() made for this state folder: another installation has its own, with the same title. Known by
+    the profile or the key in the address: a hub under a Microsoft Store app calls the same folder by another path."""
     u = ctypes.windll.user32
+    path, key = os.path.join(STATE, "app-window").lower(), _load(PREFS, {}).get("token")
     found = []
     proto = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
 
@@ -819,24 +848,23 @@ def _app_windows():
         u.GetClassNameW(ctypes.c_void_p(h), cls, 64)
         u.GetWindowTextW(ctypes.c_void_p(h), txt, 256)
         if cls.value.startswith("Chrome_WidgetWin") and txt.value.endswith(TITLE) and u.IsWindowVisible(ctypes.c_void_p(h)):
-            found.append(h)
+            pid = ctypes.c_ulong()
+            u.GetWindowThreadProcessId(ctypes.c_void_p(h), ctypes.byref(pid))
+            line = _command(pid.value)
+            if path in line.lower() or key and key in line:
+                found.append(h)
         return True
     u.EnumWindows(proto(each), None)
     return found
 
 
 def close_windows():
-    """The app is being uninstalled. Only windows of Edge: another program may show the same title."""
-    u, k = ctypes.windll.user32, ctypes.windll.kernel32
-    k.OpenProcess.restype = ctypes.c_void_p
+    """The app is being uninstalled. Two copies of the hub can share a state folder: the window is of the one that serves it."""
+    line = _command(_load(APP_FILE, {}).get("pid") or 0).lower()
+    if "server.py" in line and os.path.abspath(__file__).lower() not in line.replace("/", "\\"):
+        return
     for h in _app_windows():
-        pid, buf, n = ctypes.c_ulong(), ctypes.create_unicode_buffer(1024), ctypes.c_ulong(1024)
-        u.GetWindowThreadProcessId(ctypes.c_void_p(h), ctypes.byref(pid))
-        p = k.OpenProcess(0x1000, False, pid.value)
-        if p:
-            if k.QueryFullProcessImageNameW(ctypes.c_void_p(p), 0, buf, ctypes.byref(n)) and buf.value.lower().endswith("msedge.exe"):
-                u.PostMessageW(ctypes.c_void_p(h), 0x10, None, None)  # WM_CLOSE
-            k.CloseHandle(ctypes.c_void_p(p))
+        ctypes.windll.user32.PostMessageW(ctypes.c_void_p(h), 0x10, None, None)  # WM_CLOSE
 
 
 def _focus_window():

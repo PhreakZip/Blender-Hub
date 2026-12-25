@@ -248,14 +248,15 @@ export class Renderer {
   // Frees what no model on the bench refers to (old versions) and, when it is a lot, what was not drawn lately
   // (the browser cache still has it). `keep`: ids of every current model.
   sweep(keep, limit = 400e6) {
-    const gl = this.gl, id = k => k[0] === 't' ? k.slice(0, -1) : k; let total = 0; const all = [], t0 = performance.now();
+    const gl = this.gl, id = k => k[0] === 't' ? k.slice(0, -1) : k; let total = 0, freed = false; const all = [], t0 = performance.now();
     for (const [k, g] of this.geo) if (g) { total += g.bytes; all.push([g.used, k, this.geo, g]); }
     for (const [k, t] of this.tex) if (t) { total += t.bytes; all.push([t.used, k, this.tex, t]); }
     for (const [used, k, map, x] of all.sort((a, b) => a[0] - b[0])) {
       if (keep.has(id(k)) ? total < limit || used > t0 - 20000 : used > t0 - 1500) continue;
-      map.delete(k); total -= x.bytes;
+      map.delete(k); freed = true; total -= x.bytes;
       if (x.t) gl.deleteTexture(x.t); else { x.bufs.forEach(b => gl.deleteBuffer(b)); gl.deleteVertexArray(x.vao); gl.deleteVertexArray(x.evao); }
     }
+    if (freed) gl.finish(); // the video card gets it back only when it is told, and a still page tells it nothing
     return total;
   }
 

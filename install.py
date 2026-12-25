@@ -163,9 +163,6 @@ def confirm(msg, yes):
         fail(f"{msg} -> needs confirmation; re-run with --yes to write without asking.")
 
 
-ENVS = []  # what the entries written in this run hold
-
-
 def keep_env(old, entry, args):
     """Updating an entry keeps what the user added to its env (API keys, modules, limits); only what this run decides
     changes: BLENDER_EXE, the modules when --module is given, the window mode when one is chosen."""
@@ -179,7 +176,6 @@ def keep_env(old, entry, args):
     if env.get("BLENDER_HUB_GUI_DEFAULT") == "1" and not args.windows:
         say("BLENDER_HUB_GUI_DEFAULT=1 is still set: agents open a Blender window each, also with the app. Use "
             "--follow-app (install.ps1 -FollowApp) to work without windows and watch in the app", "warn")
-    ENVS.append(env)
     return dict(entry, env=env)
 
 
@@ -286,6 +282,9 @@ def do_claude_code(args, entry):
 
 
 # ---------------------------------------------------------------- smoke test
+DESKTOP = "$d=$env:BLENDER_HUB_DESKTOP; if(!$d){$d=[Environment]::GetFolderPath('Desktop')}; "  # the variable: only for the tests
+
+
 def build_app(shortcut=True):
     """app\\BlenderHub.exe: compiled here with the C# compiler that ships with Windows (.NET Framework 4), so no
     binary is downloaded or stored in the repository. Without it, the shortcut starts the app with Python directly."""
@@ -310,6 +309,10 @@ def build_app(shortcut=True):
     csc = next((p for p in (os.path.join(win, "Microsoft.NET", d, "v4.0.30319", "csc.exe") for d in ("Framework64", "Framework"))
                 if os.path.isfile(p)), None)
     target, args = exe, ""
+    try:  # an uninstall without Python leaves it behind (BlenderHub.cs)
+        os.remove(os.path.join(app, "BlenderHub.tmp"))
+    except OSError:
+        pass
     if csc:
         r = subprocess.run([csc, "/nologo", "/target:winexe", "/optimize+", "/codepage:65001", f"/out:{exe}", f"/win32icon:{os.path.join(app, 'icon.ico')}",
                             "/r:System.Windows.Forms.dll", "/r:System.Web.Extensions.dll", os.path.join(app, "launcher", "BlenderHub.cs")],
@@ -320,7 +323,7 @@ def build_app(shortcut=True):
     if not csc:
         target, args = cfg["python"], f'"{os.path.join(app, "server.py")}" --open'
     if shortcut:
-        ps = ("$d=[Environment]::GetFolderPath('Desktop'); $s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'Blender Hub.lnk'));"
+        ps = (DESKTOP + "$s=(New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $d 'Blender Hub.lnk'));"
               "$s.TargetPath=$env:BH_T; $s.Arguments=$env:BH_A; $s.WorkingDirectory=$env:BH_D; $s.IconLocation=$env:BH_I; $s.Save()")
         r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], capture_output=True, text=True,
                            errors="replace", creationflags=NO_WINDOW,
@@ -378,17 +381,18 @@ def _unregister():
     return True
 
 
-def _tell(en, pt, icon=0x40):
+def _tell(en, pt):
     u = ctypes.windll.user32
-    u.MessageBoxW(None, pt if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3ff == 0x16 else en, "Blender Hub", icon | 0x10000)
+    # MB_SYSTEMMODAL + MB_SETFOREGROUND: BlenderHub.exe has ended, and this process alone may not come in front of other windows
+    u.MessageBoxW(None, pt if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3ff == 0x16 else en, "Blender Hub", 0x40 | 0x11000)
 
 
 def remove_app(after=0, tell=False):
-    """The app's window, the desktop icon (only if it points to this folder), the entry in Windows' list of apps and the
-    files built here. Work and history are kept, and the hub opens Blender windows again (hub.app_installed).
+    """The files built here, the app's window, the desktop icon (only if it points to this folder) and the entry in
+    Windows' list of apps. Work and history are kept, and the hub opens Blender windows again (hub.app_installed).
     after: the process of BlenderHub.exe that asked for it; tell: there is no console, say it in a window."""
     app = os.path.join(HERE, "app")
-    exe = os.path.join(app, "BlenderHub.exe")
+    exe, tmp = os.path.join(app, "BlenderHub.exe"), os.path.join(app, "BlenderHub.tmp")
     if after:
         k = ctypes.windll.kernel32
         k.OpenProcess.restype = ctypes.c_void_p
@@ -396,27 +400,27 @@ def remove_app(after=0, tell=False):
         if h:
             k.WaitForSingleObject(ctypes.c_void_p(h), 15000)
             k.CloseHandle(ctypes.c_void_p(h))
-    try:
-        subprocess.run([sys.executable, os.path.join(app, "server.py"), "--close"], creationflags=NO_WINDOW, timeout=20,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except (OSError, subprocess.SubprocessError):
-        pass
-    ps = ("$p=Join-Path ([Environment]::GetFolderPath('Desktop')) 'Blender Hub.lnk'; if(Test-Path $p){"
-          "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); if($s.WorkingDirectory -eq $env:BH_D){Remove-Item $p; 'gone'}}")
-    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], capture_output=True, text=True,
-                       errors="replace", creationflags=NO_WINDOW, env=dict(os.environ, BH_D=app))
-    for i in range(40):  # an .exe that ran a moment ago (or is being scanned) cannot be deleted yet
+    for i in range(40):  # first of all: if it is in use, the app stays as it is. One that runs can be renamed, not deleted
         try:
-            os.remove(exe)
-        except FileNotFoundError:
+            if os.path.isfile(exe):
+                os.replace(exe, tmp)
+            if os.path.isfile(tmp):
+                os.remove(tmp)
             break
         except OSError:
             time.sleep(0.25)
     if os.path.isfile(exe):
         say(f"{exe} is in use: close Blender Hub and try again", "warn")
-        if tell:
-            _tell("Blender Hub is still in use. Close it and uninstall it again.", "O Blender Hub ainda está em uso. Feche-o e desinstale de novo.", 0x30)
         return
+    try:
+        subprocess.run([sys.executable, os.path.join(app, "server.py"), "--close"], creationflags=NO_WINDOW, timeout=20,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    ps = (DESKTOP + "$p=Join-Path $d 'Blender Hub.lnk'; if(Test-Path $p){"
+          "$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); if($s.WorkingDirectory -eq $env:BH_D){Remove-Item $p; 'gone'}}")
+    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps], capture_output=True, text=True,
+                       errors="replace", creationflags=NO_WINDOW, env=dict(os.environ, BH_D=app))
     try:
         os.remove(os.path.join(app, "launcher.json"))
     except OSError:
@@ -429,8 +433,10 @@ def remove_app(after=0, tell=False):
         say("Windows may still list 'Blender Hub' in Settings > Apps (this runs inside a Microsoft Store app): uninstall it there, "
             "Windows then takes it off the list", "info")
     if tell:
-        _tell("Blender Hub was removed.\n\nThe agents go on working, now in Blender windows. To have the app back, run install.ps1 -App in:\n" + HERE,
-              "O Blender Hub foi removido.\n\nOs agentes continuam trabalhando, agora em janelas do Blender. Para ter o aplicativo de volta, rode install.ps1 -App em:\n" + HERE)
+        _tell("Blender Hub was removed.\n\nThe agents go on working, now in Blender windows. To have the app back, run install.ps1 -App in:\n" + HERE
+              + "\n\nIf you chose to work without windows (-Background), run there, with the name of your client: install.ps1 -ClaudeDesktop -FollowApp -NoApp",
+              "O Blender Hub foi removido.\n\nOs agentes continuam trabalhando, agora em janelas do Blender. Para ter o aplicativo de volta, rode install.ps1 -App em:\n" + HERE
+              + "\n\nSe você escolheu trabalhar sem janelas (-Background), rode nela, com o nome do seu cliente: install.ps1 -ClaudeDesktop -FollowApp -NoApp")
 
 
 def _state_guess(known=None):
@@ -561,7 +567,7 @@ def main():
         remove_app()
     elif did and not args.no_app:
         build_app()
-    elif did and not args.uninstall and any(e.get("BLENDER_HUB_GUI_DEFAULT") == "0" for e in ENVS + [entry["env"]]):
+    elif did and not args.uninstall and entry["env"].get("BLENDER_HUB_GUI_DEFAULT") == "0":
         say("BLENDER_HUB_GUI_DEFAULT=0: agents work without a window, also without the app. For a window per session without it: "
             "run this again with --follow-app (install.ps1 -FollowApp)", "warn")
     elif did and not args.uninstall and not args.windows:

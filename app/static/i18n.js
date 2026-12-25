@@ -45,7 +45,8 @@ export const t = (k, v = {}) => (T[lang][k] ?? k).replace(/\{(\w+)\}/g, (_, n) =
 export const getLang = () => lang;
 export const setLang = l => { lang = l; localStorage.setItem('lang', l); document.documentElement.lang = l === 'pt' ? 'pt-BR' : 'en'; };
 export const num = n => (n ?? 0).toLocaleString(lang === 'pt' ? 'pt-BR' : 'en-US');
-const loc = () => lang === 'pt' ? 'pt-BR' : 'en-US', fmt = (s, o) => new Intl.DateTimeFormat(loc(), o).format(new Date(s * 1000));
+const formats = new Map(); // making one is slow, and a long history writes hundreds of dates every second
+const fmt = (s, o) => { const k = lang + JSON.stringify(o); if (!formats.has(k)) formats.set(k, new Intl.DateTimeFormat(lang === 'pt' ? 'pt-BR' : 'en-US', o)); return formats.get(k).format(new Date(s * 1000)); };
 export const day = s => fmt(s, { day: '2-digit', month: '2-digit' });
 export const moment = s => fmt(s, { day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit' });
 export const monthOf = s => { const x = fmt(s, { month: 'long', year: 'numeric' }); return x[0].toUpperCase() + x.slice(1); };

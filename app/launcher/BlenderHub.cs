@@ -54,13 +54,13 @@ static class Program
         return Convert.ToString(cfg["python"]);
     }
 
-    static void Run(string exe, string args, string dir)
+    static Process Run(string exe, string args, string dir)
     {
         var p = new ProcessStartInfo(exe, args);
         p.UseShellExecute = false;
         p.CreateNoWindow = true;
         p.WorkingDirectory = dir;
-        Process.Start(p);
+        return Process.Start(p);
     }
 
     static DialogResult Say(string en, string pt, MessageBoxIcon icon, MessageBoxButtons buttons = MessageBoxButtons.OK)
@@ -72,6 +72,11 @@ static class Program
     {
         string k = Environment.GetEnvironmentVariable("BLENDER_HUB_UNINSTALL_KEY");
         return Apps + (string.IsNullOrEmpty(k) ? "BlenderHub" : k);
+    }
+
+    static bool Same(object path, string mine)
+    {
+        return string.Equals(Convert.ToString(path), mine, StringComparison.OrdinalIgnoreCase);
     }
 
     // The entry of this user in Settings > Apps > Installed apps. No administrator rights, nothing outside of it.
@@ -92,30 +97,62 @@ static class Program
         }
     }
 
+    // Another copy of the hub has its own app: only what belongs to this folder goes.
+    static void Unregister()
+    {
+        using (var k = Registry.CurrentUser.OpenSubKey(KeyName()))
+            if (k == null || !Same(k.GetValue("InstallLocation"), Path.GetDirectoryName(Here))) return;
+        Registry.CurrentUser.DeleteSubKeyTree(KeyName(), false);
+    }
+
+    static void RemoveIcon()
+    {
+        string desk = Environment.GetEnvironmentVariable("BLENDER_HUB_DESKTOP");  // only for the tests
+        string icon = Path.Combine(desk ?? Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Blender Hub.lnk");
+        if (!File.Exists(icon)) return;
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+        if (Same(shell.CreateShortcut(icon).WorkingDirectory, Here)) File.Delete(icon);
+    }
+
     static int Uninstall(bool quiet)
     {
-        if (!quiet && Say("Remove the Blender Hub app?\n\nYour models, their history and every .blend file stay. The agents go on working: from now on each job opens a Blender window, as it did without the app.",
-                          "Remover o aplicativo Blender Hub?\n\nSeus modelos, o histórico e todos os arquivos .blend ficam guardados. Os agentes continuam trabalhando: a partir de agora cada trabalho abre uma janela do Blender, como era sem o aplicativo.",
+        if (!quiet && Say("Remove the Blender Hub app?\n\nYour models, their history and every .blend file stay. The agents go on working: from now on each job opens a Blender window, as it did without the app (unless you chose to work without windows).",
+                          "Remover o aplicativo Blender Hub?\n\nSeus modelos, o histórico e todos os arquivos .blend ficam guardados. Os agentes continuam trabalhando: a partir de agora cada trabalho abre uma janela do Blender, como era sem o aplicativo (a não ser que você tenha escolhido trabalhar sem janelas).",
                           MessageBoxIcon.Question, MessageBoxButtons.YesNo) != DialogResult.Yes) return 1602;  // cancelled by the user
+        try  // a running .exe cannot be deleted, but it can be renamed. First of all: if it is in use, the app stays as it is
+        {
+            string tmp = Path.Combine(Here, "BlenderHub.tmp");
+            File.Delete(tmp);
+            File.Move(Path.Combine(Here, "BlenderHub.exe"), tmp);
+        }
+        catch (Exception)
+        {
+            if (!quiet) Say("Blender Hub is still in use. Close it and uninstall it again.", "O Blender Hub ainda está em uso. Feche-o e desinstale de novo.", MessageBoxIcon.Warning);
+            return 1;
+        }
         try
         {
             string python = Python(), script = Path.Combine(Path.GetDirectoryName(Here), "install.py");
             if (!File.Exists(python) || !File.Exists(script)) throw new FileNotFoundException(python);
-            // this file cannot remove itself while it runs: install.py waits for the end of this process
-            Run(python, "\"" + script + "\" --app --uninstall --after " + Process.GetCurrentProcess().Id + (quiet ? "" : " --tell"), Path.GetTempPath());
+            // install.py waits for the end of this process to delete its file: when it ends first, it did not work
+            if (Run(python, "\"" + script + "\" --app --uninstall --after " + Process.GetCurrentProcess().Id + (quiet ? "" : " --tell"), Path.GetTempPath()).WaitForExit(1000))
+                throw new InvalidOperationException(python);
+            Unregister();  // here, not in install.py: a Python from the Microsoft Store sees a private copy of the registry
             return 0;
         }
-        catch (Exception)  // Python or the hub is gone: what can be removed from here
+        catch (Exception)  // Python or install.py is gone: all of it from here (the next installation deletes BlenderHub.tmp)
         {
             try
             {
                 File.Delete(Path.Combine(Here, "launcher.json"));
-                File.Delete(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), "Blender Hub.lnk"));
-                Registry.CurrentUser.DeleteSubKeyTree(KeyName(), false);
+                RemoveIcon();
+                Unregister();
             }
             catch (Exception e) { if (!quiet) Say(e.Message, e.Message, MessageBoxIcon.Error); return 1; }
-            if (!quiet) Say("Blender Hub was removed. You can delete this folder now:\n" + Path.GetDirectoryName(Here),
-                            "O Blender Hub foi removido. Agora você pode apagar esta pasta:\n" + Path.GetDirectoryName(Here), MessageBoxIcon.Information);
+            if (!quiet) Say("Blender Hub was removed.\n\nThe hub itself goes on working from this folder: delete it only if no agent uses it any more.\n" + Path.GetDirectoryName(Here)
+                                + "\n\nIf you chose to work without windows (-Background), run there, with the name of your client: install.ps1 -ClaudeDesktop -FollowApp -NoApp",
+                            "O Blender Hub foi removido.\n\nO hub em si continua funcionando nesta pasta: só a apague se nenhum agente o usa mais.\n" + Path.GetDirectoryName(Here)
+                                + "\n\nSe você escolheu trabalhar sem janelas (-Background), rode nela, com o nome do seu cliente: install.ps1 -ClaudeDesktop -FollowApp -NoApp", MessageBoxIcon.Information);
             return 0;
         }
     }

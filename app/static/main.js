@@ -51,7 +51,7 @@ function state(j) {
 const running = j => j.state === 'on' && (j.labels.length > 0 || j.busy);
 const empty = j => !running(j) && !j.mseq && !j.history.length && !j.agents.length;
 const step = j => { const a = j.agents[0]; return a && a.step ? a.step : ''; };
-const tris = j => models.get(j.id)?.tris ?? (j.live ? j.live.tris : j.tris);
+const tris = j => models.get(j.id)?.tris ?? j.live?.tris ?? j.tris;
 const many = (n, k) => `${num(n)} ${t(n === 1 ? k + '1' : k)}`;
 // how long agents worked on the model in all, running while one does; it never goes back, not even when Blender crashes
 const best = new Map();
@@ -67,7 +67,7 @@ const facts = (j, all) => [tris(j) != null && many(tris(j), 'tris'), j.objects &
 // ---- bench
 function bench() {
   const root = $('#bench'), list = [...S.jobs.filter(j => running(j) && !empty(j)), ...S.recent], groups = [['running', list.filter(j => !saved(j))], ['recent', S.recent]];
-  if (!list.length) { cards.clear(); root.replaceChildren(el('div', { className: 'empty' }, el('b', { textContent: t('empty') }), el('p', { textContent: t('emptyHint') }))); return; }
+  if (!list.length) { cards.clear(); onbench.disconnect(); root.replaceChildren(el('div', { className: 'empty' }, el('b', { textContent: t('empty') }), el('p', { textContent: t('emptyHint') }))); return; }
   const want = [];
   for (const [name, js] of groups) {
     if (!js.length) continue;
@@ -79,7 +79,7 @@ function bench() {
     want.push(h, g);
   }
   if (want.length !== root.children.length || want.some((n, i) => root.children[i] !== n)) root.replaceChildren(...want);
-  for (const id of cards.keys()) if (!list.some(j => j.id === id)) cards.delete(id);
+  for (const [id, c] of cards) if (!list.some(j => j.id === id)) { onbench.unobserve(c.root); cards.delete(id); }
 }
 
 function card(j) {
@@ -114,16 +114,16 @@ function keepsake(j, into) {
     const root = el('div', { className: 'card', tabIndex: 0 }, el('div', { className: 'shot' }, cv, none, pic, st, neu, x), el('div', { className: 'info' }, b, p, s, f));
     root.setAttribute('role', 'button'); root.dataset.m = j.id;
     root.onclick = () => open(recs.get(j.id)?.job || j.id); root.onkeydown = e => { if (e.target === root && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); root.click(); } };
-    c = { root, cv, none, pic, st, neu, x, b, p, s, f, drawn: null, near: into === cards }; into.set(j.id, c); if (into === hcards) nearby.observe(root); thumbs();
+    c = { root, cv, none, pic, st, neu, x, b, p, s, f, drawn: null, near: false }; into.set(j.id, c); (into === cards ? onbench : nearby).observe(root); thumbs();
   }
-  const list = into === cards, m = models.get(j.id), [cls, txt] = j.job ? ['busy', t('livenow')] : state(j);
+  const list = into === cards, m = models.get(j.id), live = j.job && S.jobs.find(x => x.id === j.job), [cls, txt] = j.job ? ['busy', t('livenow')] : state(j);
   c.st.hidden = !list && !j.job; if (c.st.className !== 'state ' + cls) c.st.className = 'state ' + cls; put(c.st, txt);
   c.neu.hidden = !j.new || !!j.job; put(c.neu, t('new')); c.x.hidden = !list; put(c.x, t('forget'));
   put(c.b, title(j)); c.b.title = title(j);
   put(c.p, j.agents.length ? t('by', { a: j.agents.join(', ') + (j.more ? ` +${j.more}` : '') }) : '\u00a0');
   put(c.s, list ? ago(j.last, now()) : moment(j.last)); c.s.title = moment(j.last);
-  const fs = facts(j); if (c.f.childElementCount !== fs.length) c.f.replaceChildren(...fs.map(() => el('span'))); fs.forEach((x, i) => put(c.f.children[i], x));
-  const geo = j.mseq && !(m && !m.nodes.some(n => n.g));
+  const fs = facts(live ? { tris: j.tris, ...live } : j); if (c.f.childElementCount !== fs.length) c.f.replaceChildren(...fs.map(() => el('span'))); fs.forEach((x, i) => put(c.f.children[i], x));
+  const geo = j.mseq && !spoiled(j.id) && !(m && !m.nodes.some(n => n.g));
   if (!geo && j.photo && !c.asked) { c.asked = true; api('sheet/' + j.id).then(r => r.blob()).then(b => { c.pic.src = URL.createObjectURL(b); c.pic.onload = () => URL.revokeObjectURL(c.pic.src); c.pic.hidden = false; }).catch(() => {}); }
   c.none.hidden = geo ? !!c.shown : false; if (!c.none.hidden) put(c.none, t(geo ? 'loading' : 'no3d'));
   return c.root;
@@ -131,10 +131,11 @@ function keepsake(j, into) {
 
 // ---- every model ever made
 const hcards = new Map(), H = { q: '', items: [], total: 0, more: false, gen: 0, busy: false, at: 0, rev: -1 };
-const nearby = new IntersectionObserver(es => { // only what is on screen, or almost, holds a 3D model
-  for (const e of es) { const id = e.target.dataset.m, c = hcards.get(id); if (!c) continue; c.near = e.isIntersecting; if (!c.near && c.drawn) { c.cv.width = c.cv.width; c.drawn = c.shown = null; c.none.hidden = false; } }
+const observer = (map, root) => new IntersectionObserver(es => { // only what is on screen, or almost, holds a 3D model
+  for (const e of es) { const c = map.get(e.target.dataset.m); if (c?.root !== e.target) continue; c.near = e.isIntersecting; if (!c.near && c.drawn && !root.hidden) { c.cv.width = c.cv.width; c.drawn = c.shown = null; c.none.hidden = false; } }
   sync(); thumbs(); tidy();
-}, { root: $('#history'), rootMargin: '500px' });
+}, { root, rootMargin: '500px' });
+const onbench = observer(cards, $('#bench')), nearby = observer(hcards, $('#history'));
 async function fetchHistory(more) {
   if (more && (H.busy || !H.more)) return;
   const my = more ? H.gen : ++H.gen, last = more && H.items.at(-1); H.busy = true;
@@ -183,7 +184,7 @@ function drawThumbs() {
   tidy();
 }
 // video memory: old versions of what changed are freed a moment after the new one is on screen
-const wanted = id => id === S.open || S.jobs.some(j => j.id === id) || (S.view === 'history' ? !!hcards.get(id)?.near : S.recent.some(c => c.id === id));
+const wanted = id => id === S.open || S.jobs.some(j => j.id === id) || !!(S.view === 'history' ? hcards : cards).get(id)?.near;
 let tidyTimer = 0;
 function tidy() {
   if (tidyTimer) return;
@@ -256,7 +257,7 @@ function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel
 function hint() {
   const m = models.get(S.open), j = jobOf(S.open);
   $('#gl').style.opacity = m ? '' : 0;  // the canvas still holds what was drawn last: another model
-  put($('#hint'), !m ? (saved(j) ? t(j.mseq ? 'loading' : 'no3d') : j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
+  put($('#hint'), !m ? (saved(j) ? t(j.mseq && !spoiled(j.id) ? 'loading' : 'no3d') : j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
   if (!m) { put($('#note'), ''); $('#note').dataset.k = ''; return; }
   const used = new Set(m.nodes.flatMap(n => n.mats)), bad = Object.entries(m.mats).filter(([k, x]) => used.has(k) && x.approx), list = [...new Set(bad.flatMap(([, x]) => x.approx))].slice(0, 4);
   let why = list.join(', ');
@@ -351,9 +352,10 @@ function render() {
 }
 
 // ---- models: manifest in, difference out
-const loading = new Set(), misses = new Map();
+const loading = new Set(), misses = new Map(), damaged = new Set(); // damaged: 3D copies that the app could not read, three times
+const spoiled = id => damaged.has(id) && !models.has(id);
 async function sync() {
-  const ids = S.open ? [S.open] : S.view === 'history' ? [...hcards].filter(([, c]) => c.near).map(([id]) => id) : [...S.jobs.filter(j => running(j) && !empty(j)), ...S.recent].map(j => j.id);
+  const ids = S.open ? [S.open] : S.view === 'history' ? [...hcards].filter(([, c]) => c.near).map(([id]) => id) : [...S.jobs.filter(j => running(j) && !empty(j)), ...S.recent.filter(j => cards.get(j.id)?.near)].map(j => j.id);
   for (const id of ids) {
     const j = jobOf(id), m = models.get(id); if (!j || !j.mseq || m && m.mseq === j.mseq || loading.has(id)) continue;
     loading.add(id);
@@ -371,7 +373,7 @@ async function sync() {
       }
       if (!wanted(id)) return;
       models.set(id, next); render(); thumbs(); redraw();
-    }).then(() => misses.delete(id), () => misses.set(id, (misses.get(id) || 0) + 1)).finally(() => { loading.delete(id); const j = jobOf(id); if (j && j.mseq > (models.get(id)?.mseq ?? 0)) setTimeout(sync, Math.min(400 * 3 ** (misses.get(id) || 0), 15000)); });
+    }).then(() => { misses.delete(id); damaged.delete(id); }, e => { const n = (misses.get(id) || 0) + 1; misses.set(id, n); if (n > 2 && / 404$/.test(e.message)) damaged.add(id); }).finally(() => { loading.delete(id); const j = jobOf(id); if (j && j.mseq > (models.get(id)?.mseq ?? 0)) setTimeout(sync, Math.min(400 * 3 ** (misses.get(id) || 0), 15000)); });
   }
 }
 const hash = s => { let a = 0xdeadbeef, b = 0x41c6ce57; for (let i = 0; i < s.length; i++) { const c = s.charCodeAt(i); a = Math.imul(a ^ c, 2654435761); b = Math.imul(b ^ c, 1597334677); } return (a >>> 0).toString(36) + (b >>> 0).toString(36); };
@@ -406,7 +408,7 @@ $('#back').onclick = () => S.open ? close() : go('bench');
 $('#tohistory').onclick = () => go('history');
 let typing_ = 0; $('#hfind').oninput = e => { H.q = e.target.value; clearTimeout(typing_); typing_ = setTimeout(() => { H.keep = false; $('#history').scrollTop = 0; fetchHistory(); }, 180); };
 $('#history').onscroll = () => { if (H.more && !H.busy && $('#hend').getBoundingClientRect().top < innerHeight + 700) fetchHistory(true); };
-$('#lang').onclick = () => { setLang(getLang() === 'pt' ? 'en' : 'pt'); cards.clear(); for (const c of hcards.values()) nearby.unobserve(c.root); hcards.clear(); partsKey = actKey = photoKey = null; $('#note').dataset.k = ''; delete $('#focus').dataset.seq; if (S.open) modes(); render(); thumbs(); };
+$('#lang').onclick = () => { setLang(getLang() === 'pt' ? 'en' : 'pt'); cards.clear(); onbench.disconnect(); hcards.clear(); nearby.disconnect(); partsKey = actKey = photoKey = null; $('#note').dataset.k = ''; delete $('#focus').dataset.seq; if (S.open) modes(); render(); thumbs(); };
 $('#find').oninput = e => { S.find = e.target.value; partsKey = null; render(); };
 $('#showall').onclick = () => { S.hidden.clear(); S.only = null; upd(); };
 $('#big').onclick = () => $('#big').close();

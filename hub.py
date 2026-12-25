@@ -17,12 +17,14 @@ import json
 import time
 import base64
 import glob
+import hashlib
 import shutil
 import socket
 import secrets
 import tempfile
 import subprocess
 import threading
+import zlib
 import contextlib
 
 from history import is_generic as _is_generic, work_name as _work_name
@@ -114,6 +116,10 @@ def _no_room(gui=False):
                 "free for other programs. " + ("Pass gui=false: a Blender without a window fits" if gui and free - 300 >= MIN_FREE_MB else
                                                "Close finished work (hub_release done=true) or wait"))
     return None
+
+
+def _is_full(e):
+    return isinstance(e, MemoryError) or "worker limit of" in str(e)
 
 
 _FALSE = ("0", "false", "no", "off", "")
@@ -545,9 +551,11 @@ def _tell_launcher():
     real = os.path.dirname(os.path.realpath(REGISTRY))  # a file: a folder alone may resolve to the public path
     if os.path.normcase(real).startswith(os.path.normcase(os.path.realpath(tempfile.gettempdir()))):
         return  # tests and the installer's smoke test: not the user's hub
-    if os.path.isfile(REGISTRY) and os.path.isfile(APP_SERVER) and cur.get("state") != real:
+    if not os.path.isfile(cur.get("python") or ""):  # not there, or a Python that was removed or updated: BlenderHub.exe could not start
         w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-        _write_json(path, {"python": w if os.path.isfile(w) else sys.executable, **cur, "state": real})
+        cur.update(python=w if os.path.isfile(w) else sys.executable, state=None)
+    if os.path.isfile(REGISTRY) and os.path.isfile(APP_SERVER) and cur.get("state") != real:
+        _write_json(path, {**cur, "state": real})
 
 
 def open_app():
@@ -598,9 +606,18 @@ class Hub:
     def _w(self, name):
         w = self.workers().get(name)
         if not w:
-            raise KeyError(f"{name} is closed, its work is saved: hub_restart_worker(name={name!r})"
-                           if _blends(os.path.join(STATE_DIR, "autosave", str(name))) else f"worker does not exist: {name}")
+            if _blends(os.path.join(STATE_DIR, "autosave", str(name))):
+                raise KeyError(f"{name} is closed, its work is saved: hub_acquire with the same label, or hub_restart_worker(name={name!r})")
+            rec = next((r for r in reversed(_read_recycled()) if r["name"] == name), None)
+            raise KeyError(f"{name} is closed, its work is saved: hub_acquire with the same label, or hub_restore_archive(archive={rec['archived']!r})" if rec
+                           else f"worker does not exist: {name}")
         return w
+
+    def _gone(self, name, w):
+        """No answer: when its Blender closed meanwhile, say so and how to go on, not what the socket says."""
+        if w.get("pid") and not _is_our_worker(w):
+            self.workers(clean=True)
+            self._w(name)
 
     def status(self, name, timeout=3):
         """Answered on the worker's network thread: does not wait for long-running work."""
@@ -798,6 +815,8 @@ class Hub:
         auto = files[-1] if files else None
         prev = (w or {}).get("recycled_from")
         self.workers(clean=True)
+        if not w and not auto and any(r["name"] == name for r in _read_recycled()):
+            self._w(name)  # its work is in an archive: say which instead of opening an empty one
         if gui is None:
             gui = (w or {}).get("gui")
         if gui is None:
@@ -880,8 +899,8 @@ class Hub:
                                  "or pass gui=false to work in the background"
                                + " (the cap can be exceeded by one when two sessions open windows at the same instant)")
 
-    def acquire(self, mode="exclusive", label=None, blend=None, ttl=900, gui=False):
-        """Pool: takes a free worker (no lease) or boots a new one, and leases it."""
+    def acquire(self, mode="exclusive", label=None, blend=None, ttl=900, gui=False, skip=None):
+        """Pool: takes a free worker (no lease) or boots a new one, and leases it. skip: a name that something closed still has."""
         # no label: the worker names the lease after its first agent
         reg = self.workers(clean=True)
         for name in sorted(reg):
@@ -897,7 +916,7 @@ class Hub:
                 continue
             if not blend and st.get("file"):
                 continue
-            r = self.call(name, "lease", mode=mode, label=label, ttl=ttl)
+            r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
             if r.get("ok"):
                 return dict(r["result"], reused=True)
         if gui:  # before the pool-full branch: recycling may boot the replacement as a window
@@ -906,7 +925,7 @@ class Hub:
         if len(reg) >= MAX_WORKERS or full:  # an idle one is saved and makes room
             rec = self._recycle_one(reg, blend, gui=gui, short=max(0, MIN_FREE_MB + WINDOW_START_MB - free_mb()) if full and gui else 0)
             if rec:
-                r = self.call(rec["name"], "lease", mode=mode, label=label, ttl=ttl)
+                r = self.call(rec["name"], "lease", mode=mode, label=label, ttl=ttl, blend=blend)
                 if r.get("ok"):
                     return dict(r["result"], reused=False, recycled=rec)
             why = getattr(self, "_last_recycle_error", None)
@@ -920,33 +939,34 @@ class Hub:
             if len(reg) >= MAX_WORKERS:
                 raise RuntimeError(f"worker limit of {MAX_WORKERS} reached; free one (hub_release/hub_stop_worker)"
                                    + self._windows_hint())
-            if name not in reg:
+            if name not in reg and name != skip:
                 try:
                     self.start_worker(name, blend=blend, limit=MAX_WORKERS, gui=gui)
                 except RuntimeError as e:
                     if "was just created" in str(e) or "pending archive" in str(e):
                         continue
                     raise
-                r = self.call(name, "lease", mode=mode, label=label, ttl=ttl)
+                r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
                 if not r.get("ok"):
                     raise RuntimeError(r.get("error"))
                 return dict(r["result"], reused=False)
         raise RuntimeError("no free name")
 
-    def resume(self, label=None, blend=None, mode="exclusive", ttl=900, window=False):
+    def resume(self, label=None, blend=None, mode="exclusive", ttl=900, window=False, waited=False):
         """The next review of the same work goes on in the Blender where it is: free, with the same file, or the same label
         (review numbers do not count), also when that Blender was closed less than a day ago.
         Returns (lease or None, {free worker with work: its label}).
         window: it is reopened as a window when it is not one ("default", e.g. after the app was removed: if there is room for one).
-        {None: name} in the dictionary: it is there, but in use; {"closed": how to open it}: it was closed longer ago."""
-        want, found, free = "" if _is_generic(label) else _work_name(label), [], {}  # "model", "test"...: whose?
+        {None: name} in the dictionary: it is there, but in use; {"closed": (its name, how to open it)}: it was closed longer ago."""
+        want, found, free, booting = "" if _is_generic(label) else _work_name(label)[:150], [], {}, set()  # "model", "test"...: whose?
 
-        def is_same(labels, st):
-            return _as_opened(st, blend) if blend else bool(want) and want in map(_work_name, labels)
+        def is_same(labels, st):  # a worker keeps the first 200 letters of a label
+            return _as_opened(st, blend) if blend else bool(want) and want in (_work_name(x)[:150] for x in labels)
         for name in sorted(self.workers(clean=True)):
             try:
                 st = self.status(name)
             except Exception:
+                booting.add(name)
                 continue
             if not (st.get("owners") or st.get("saved")):
                 continue
@@ -969,34 +989,50 @@ class Hub:
                         self.restart_worker(name, gui=False)
                 except PermissionError:  # somebody came in, or it could not be saved: it stays as it is
                     pass
-            r = self.call(name, "lease", mode=mode, label=label, ttl=ttl)
+            r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
             if not r.get("ok"):  # another session was faster
                 free.pop(name, None)
                 free[None] = name
             else:
                 return dict(r["result"], reused=True, continues={
                     "label": free[name], "agents": sorted(set((st.get("owners") or {}).values())), "objects": st.get("objects")}), free
-        closed = None if None in free else self._closed(is_same)
-        if closed:
-            at, name, archive, last = closed
-            how = f"hub_restore_archive(archive={archive!r})" if archive else f"hub_restart_worker(name={name!r})"
-            if time.time() - at < 86400:
+        closed = None if None in free else self._closed(is_same, booting)
+        if not closed:
+            return None, free
+        at, name, archive, last = closed
+        if time.time() - at < 86400 and not waited:  # one at a time: two sessions that want the same work must not open it twice
+            with _file_lock(os.path.join(STATE_DIR, "opening", f"{zlib.crc32(os.path.basename(archive or name).encode()) % 64}.lock"), 150):
+                return self.resume(label, blend, mode, ttl, window, waited=True)
+        how = f"hub_restore_archive(archive={archive!r})" if archive else f"hub_restart_worker(name={name!r})"
+        if time.time() - at < 86400:
+            gui, room, new = self._window_fits(window), 3, None
+            while not new:
                 try:
-                    gui = self._window_fits(window)
                     if archive:
-                        reg = self.workers(clean=True)
-                        name = self.restore_archive(archive, next(n for n in (f"w{i}" for i in range(10 ** 6)) if n not in reg), gui=gui)["name"]
+                        reg = self.workers(clean=True)  # a name without work of its own
+                        to = next(n for n in (f"w{i}" for i in range(10 ** 6)) if n not in reg and not _blends(os.path.join(STATE_DIR, "autosave", n))
+                                  and not os.path.exists(os.path.join(STATE_DIR, "keys", f"{n}.json")))
+                        new = self.restore_archive(archive, to, gui=gui)["name"]
                     else:
-                        self.restart_worker(name, gui=gui)
-                    r = self.call(name, "lease", mode=mode, label=label, ttl=ttl)
-                    if r.get("ok"):
-                        st = self.status(name)
-                        return dict(r["result"], reused=True, continues={
-                            "label": last, "agents": sorted(set((st.get("owners") or {}).values())), "objects": st.get("objects"), "reopened": True}), free
-                    how = f"hub_lease(worker={name!r})"
+                        new = self.restart_worker(name, gui=gui)["name"]
                 except (OSError, RuntimeError, ValueError, MemoryError) as e:
-                    how += f" ({str(e)[:160]})"
-            free["closed"] = f"{last!r}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(at))}: {how}"
+                    if _is_full(e):
+                        room -= 1  # an idle one is saved and makes room
+                        if room < 0 or not self._recycle_one(self.workers(clean=True), boot=False):
+                            raise RuntimeError(f"{last!r} is saved but cannot be opened now: {str(e)[:300]}. Then the same label opens it") from e
+                    elif gui:
+                        gui = False  # no window: its work must not stay closed because of that
+                    else:
+                        free["closed"] = (name, f"{last!r}: {how} ({str(e)[:160]})")
+                        return None, free
+            r = self.call(new, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
+            if r.get("ok"):
+                st = self.status(new)
+                return dict(r["result"], reused=True, continues={
+                    "label": last, "agents": sorted(set((st.get("owners") or {}).values())), "objects": st.get("objects"), "reopened": True}), free
+            free[None] = new  # somebody took it at once
+            return None, free
+        free["closed"] = (name, f"{last!r}, {time.strftime('%Y-%m-%d %H:%M', time.localtime(at))}: {how}")
         return None, free
 
     def _window_fits(self, window):
@@ -1013,13 +1049,14 @@ class Hub:
             return False
         return True
 
-    def _closed(self, is_same):
-        """The newest closed Blender with this work: (when, worker, its archive or None, last label), or None."""
+    def _closed(self, is_same, booting=()):
+        """The newest closed Blender with this work: (when, worker, its archive or None, last label), or None. booting: names that
+        do not answer yet; somebody may be opening this very work there. An archive that was opened again is older than what it became."""
         alive, recs, found = self.workers(), {os.path.normcase(os.path.abspath(r["archived"])): r for r in _read_recycled()}, []
         with contextlib.suppress(OSError):
             for d in os.scandir(os.path.join(STATE_DIR, "autosave")):
                 rec = recs.get(os.path.normcase(os.path.abspath(d.path)))
-                if d.name in alive or rec and rec.get("restored_as"):  # restored: it goes on there
+                if d.name in alive and d.name not in booting:
                     continue
                 with contextlib.suppress(OSError, ValueError, AttributeError):
                     with open(os.path.join(d.path, "keys.json") if rec else os.path.join(STATE_DIR, "keys", f"{d.name}.json"), encoding="utf-8") as f:
@@ -1034,16 +1071,28 @@ class Hub:
         """The work is approved: saves and closes its Blender, unless somebody else still works there."""
         def close(**kw):
             r = self.stop_worker(name, **kw)
-            return {"released": True, "closed": True, **{k: r[k] for k in ("saved", "not_in") if k in r}}
+            return {"released": True, "closed": True, **{k: r[k] for k in ("saved", "not_in") if k in r}, **self._put_away(name, r.get("saved"))}
+
+        def closed_before():
+            """Its Blender closed by itself, and perhaps another job has its name now."""
+            was, path = self._work_of(token)
+            if was in self.workers():
+                return {"released": True, "closed": False, "why": f"it had closed by itself and was opened again as {was}"}
+            return path and {"released": True, "closed": True, "saved": path, "note": "it had closed by itself", **self._put_away(was, path)}
         try:
+            if name not in self.workers(clean=True):
+                return closed_before() or self._w(name)
             return close(token=token)
         except PermissionError as e:
             why = str(e)
             if "lease expired" in why or "requires a valid lease token" in why:  # approved after the lease ended: closed unless others went on in it
+                if "labels" not in self.status(name):
+                    return {"released": True, "closed": False, "why": f"started by an older hub: hub_stop_worker(name={name!r}) if nobody needs it"}
                 try:
                     return close(after=token)
                 except PermissionError as e:
-                    return {"released": True, "closed": False, "why": str(e).split("PermissionError: ", 1)[-1]}
+                    why = str(e).split("PermissionError: ", 1)[-1]
+                    return "not a lease of" in why and closed_before() or {"released": True, "closed": False, "why": why}
             if "other live leases" not in why:
                 raise
             r = self.call(name, "release", token=token)
@@ -1051,10 +1100,37 @@ class Hub:
                 raise RuntimeError(r.get("error"))
             return {"released": True, "closed": False, "why": why.split("PermissionError: ", 1)[-1]}
 
-    def _recycle_one(self, reg, blend=None, gui=False, short=0):
+    def _put_away(self, name, saved):
+        """Approved work moves to its archive at once: the path the agent gets stays good when the next job takes the name."""
+        arch = os.path.join(STATE_DIR, "autosave", f"{name}-{time.strftime('%Y%m%d-%H%M%S')}")
+        if not saved or name in self.workers() or os.path.exists(os.path.join(STATE_DIR, "autosave", name, "keys.json")):  # or it is an archive already
+            return {}
+        try:
+            files = _archive_worker_files(name, arch)
+        except OSError:  # somebody reads it: it goes when the name is used again
+            return {}
+        _add_recycled({"name": name, "archived": arch, "at": time.strftime("%Y-%m-%d %H:%M:%S"), "saved": files, "agents": [], "file": None, "idle_s": None,
+                       "reason": "approved"})
+        return {"saved": os.path.join(arch, os.path.basename(saved))}
+
+    def _work_of(self, token):
+        """The Blender that gave this token (its name now, its last autosave), or (None, None)."""
+        h, found = hashlib.blake2b(str(token).encode(), digest_size=16).hexdigest(), []
+        for keys in glob.glob(os.path.join(STATE_DIR, "autosave", "*", "keys.json")) + glob.glob(os.path.join(STATE_DIR, "keys", "*.json")):
+            with contextlib.suppress(OSError, ValueError, AttributeError):
+                with open(keys, encoding="utf-8") as f:
+                    if h not in (json.load(f).get("granted") or {}):
+                        continue
+                d = os.path.dirname(keys) if keys.endswith("keys.json") else os.path.join(STATE_DIR, "autosave", os.path.basename(keys)[:-5])
+                found += [(os.path.getmtime(os.path.join(d, f)), os.path.join(d, f)) for f in _blends(d)[-1:]]
+        path = max(found)[1] if found else None
+        return path and os.path.basename(os.path.dirname(path)), path
+
+    def _recycle_one(self, reg, blend=None, gui=False, short=0, boot=True):
         """Limit reached: the unleased worker idle for the longest is stopped (autosave) and booted clean.
 
         The work it held is archived in autosave/<name>-<date>/ (keys included). short: RAM (MB) that closing it must give back.
+        boot=False: only make room.
         """
         free = []
         for name in reg:
@@ -1091,6 +1167,8 @@ class Hub:
                    "agents": sorted({o for o in (before.get("owners") or {}).values() if o}),
                    "file": before.get("file"), "idle_s": before.get("idle_s")}
             _add_recycled(rec)  # whoever comes back is told and finds the archive
+            if not boot:
+                return rec
             try:
                 self.start_worker(name, blend=blend, limit=MAX_WORKERS, gui=gui)
             except RuntimeError as e:
@@ -1249,6 +1327,7 @@ class Hub:
                 if c is conn:  # close only the connection that failed (another thread may have opened a new one)
                     self._conns.pop(name)
             conn.close()
+            self._gone(name, w)
             raise
 
 
@@ -1278,11 +1357,11 @@ TOOLS = [
     ("hub_screenshot", "The scene as the user sees it, longest side `size` px (default 1024). full=true: a whole Blender window; shading: solid/material/rendered/wireframe; image: Render Result, an image name or file. Prefer hub_turntable.",
      {"worker": S, "token": TOKEN, "size": {"type": "integer"}, "full": {"type": "boolean"}, "shading": S, "image": S}, ["worker", "token"]),
     ("hub_stop_worker", "Stop a worker (refused while another session holds a lease).", {"name": S, "token": TOKEN}, ["name"]),
-    ("hub_restart_worker", "Boot a dead/closed worker from its newest autosave (same mode unless gui is given).",
+    ("hub_restart_worker", "Boot a dead/closed worker from its newest autosave.",
      {"name": S, "gui": {"type": "boolean"}}, ["name"]),
     ("hub_agent_key", "New agent_key for an agent your token still uses (the old one stops working). No such token: an exclusive lease reissues it.",
      {"worker": S, "token": TOKEN, "agent": S}, ["worker", "token", "agent"]),
-    ("hub_list_archives", "Work archived when a worker was recycled or its name reused.", {"name": S}, []),
+    ("hub_list_archives", "Work archived when it was approved, recycled or its name reused.", {"name": S}, []),
     ("hub_restore_archive", "Boot a new worker from an archive (newest autosave + keys); then hub_lease (shared) and pass your agent_key.",
      {"archive": S, "name": S, "gui": {"type": "boolean"}}, ["archive"]),
     ("hub_kill_worker", "Kill a hung worker and boot it from autosave (sole lease holder, or its job is past timeout + grace).",
@@ -1384,12 +1463,13 @@ def _tool_call(hub, name, args):
         g, mode, ttl = _gui_arg(args), args.get("mode", "exclusive"), args.get("ttl", 900)
         out, free = hub.resume(args.get("label"), args.get("blend"), mode, ttl, window=g and ("asked" if args.get("gui") is not None else "default"))
         if not out:
-            out = hub.acquire(mode, args.get("label"), args.get("blend"), ttl, gui=g)
+            closed = free.pop("closed", (None, None))
+            out = hub.acquire(mode, args.get("label"), args.get("blend"), ttl, gui=g, skip=closed[0])
             free.pop(out["worker"], None)
             if None in free:
                 out["same_work_open_in"] = free.pop(None)  # its holder can hand worker + token over instead
-            if "closed" in free:
-                out["same_work_closed"] = free.pop("closed")
+            if closed[1]:
+                out["same_work_closed"] = closed[1]
             if free:
                 out["free_with_work"] = free
         return _working(hub, out["worker"], out), None

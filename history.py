@@ -76,6 +76,12 @@ def related(a, b):
     return bool(a and b) and (a <= b or b <= a) and not any(re.fullmatch(r"v?\d+", w) for w in a ^ b)
 
 
+def versions(a, b):
+    """File names of the same work: "castle", "castle_v2", "Castle final 3"."""
+    a, b = ({w for w in work_name(x).split() if not re.fullmatch(r"v?\d+", w)} for x in (a, b))
+    return a <= b or b <= a
+
+
 def is_generic(label):
     words = [w for w in work_name(label).split() if not w.isdigit()]
     return len("".join(words)) < 3 or all(w in GENERIC for w in words)
@@ -85,6 +91,13 @@ def own_names(names):
     """Object names that say something: no Cube.001."""
     out = {re.sub(r"\.\d{3,}$", "", str(n)).strip().lower() for n in names or ()}
     return {n for n in out if n and n not in DEFAULTS}
+
+
+def same_parts(new, old):
+    """The same thing built again: at least half of the new objects have the names of before (two or more, or all of them)."""
+    new, old = own_names(new), own_names(old)
+    both = new & old
+    return len(both) >= 2 and len(both) * 2 >= len(new) or bool(both) and new == old
 
 
 # ---------------------------------------------------------------- files
@@ -238,6 +251,7 @@ class Track:
         self.id = self.label = self.lease_at = self.number = self.cut = None
         self.others, self.saved_at, self.dirty, self.fresh, self.touched, self.changed = [], 0.0, False, 0, False, False
         self.gone = {}  # ids that turned out to be another model's
+        self.left = None  # the model that was here before: its id and its files
         self._clean(now)
 
     def _clean(self, now):
@@ -247,12 +261,13 @@ class Track:
         self.s0, self.n, self.armed, self.stopped, self.changers, self.look = 0.0, 0, False, None, [], None
         self.title, self.labels, self.agents, self.files, self.names, self.events, self.parts = None, [], {}, [], [], [], {}
         self.objects = self.tris = self.picture = self.forked_from = self.agent = None
-        self.others, self.written = [], False
+        self.others, self.written, self.pics = [], False, []
         self._remember()
 
     def _remember(self):
         """How it was when this lease began, in case the lease turns out to be about another model."""
-        self.was = {"n": self.n, "armed": self.armed, "stopped": self.stopped, "changers": list(self.changers), "labels": list(self.labels), "title": self.title}
+        self.was = {"n": self.n, "armed": self.armed, "stopped": self.stopped, "changers": list(self.changers), "labels": list(self.labels), "title": self.title,
+                    "objects": self.objects, "tris": self.tris, "names": self.names, "agents": set(self.agents)}
 
     # ---- which model
     def adopt(self, mid, s=0.0, n=0, born=None):
@@ -266,10 +281,14 @@ class Track:
                     return self.join(mid, s, n, born)  # begun a moment ago under the same name: that was already work on it
                 self.leave(self.cut)
             self._hold(mid, s, n, born)
+            if self.label and not self.fits(self.label):  # opened under the name of other work
+                self.labels, self.number = [x for x in self.labels if x != self.label], None
 
     def join(self, mid, s=0.0, n=0, born=None):
         """What was begun as a new model is `mid`, built again: all of this session belongs to it."""
         with self.lock:
+            for part in [p for p in self.parts if self._claim(p) == self.id]:
+                self._claim(part, mid)
             d, self.gone[self.id] = folder(self.state, self.id), mid
             with contextlib.suppress(OSError):
                 os.remove(os.path.join(d, self.file))
@@ -297,20 +316,29 @@ class Track:
         self.was = dict(self.was, title=self.title)
         self.dirty = True
 
-    def leave(self, since=None):
-        """This Blender goes on to something else. The record of the model ends at `since`; the time after it is the next one's."""
+    def leave(self, since=None, shape=None, title=None, built=False):
+        """This Blender goes on to something else. The record of the model ends at `since`; the time after it is the next one's.
+        shape: what it was like then; title: a better one; built: the work since then was already on the next one."""
         with self.lock:
             since = self.last if since is None else since
+            self.left, pics = (self.id, self.known()), self.pics
             spans, was, label = self.spans, self.was, self.label
             keep = self.lease_at, self.open, self.running, self.agent, self.last, self.cut, self.touched
             self.spans = [[a, min(b, since)] for a, b in spans if a < since]
             whole_lease = self.lease_at is not None and since <= self.lease_at  # nothing of this lease was about it
-            changed = self.touched if whole_lease else self.changed and self.cut is not None  # what goes on to the next one
+            changed = built or (self.touched if whole_lease else self.changed and self.cut is not None)  # what goes on to the next one
             changers = [a for a in self.changers if whole_lease and a not in was["changers"] or a == self.agent] if changed else []
             if whole_lease:
                 self.n, self.armed, self.stopped, self.changers, self.labels, self.title = (was[k] for k in ("n", "armed", "stopped", "changers", "labels", "title"))
+                self.agents = {k: v for k, v in self.agents.items() if k in was["agents"]}  # who only emptied it did not work on it
             elif self.open:
                 self.stopped = {"at": min(self.last, since), "agents": [self.agent] if self.agent else [], "why": "released"}
+            shape = shape or (was if whole_lease and was["names"] else None)
+            if shape:
+                self.objects, self.tris, self.names = shape["objects"], shape["tris"], shape["names"]
+            self.title = title or self.title
+            self.picture = next((p for p in reversed(pics) if p["at"] < since), None)
+            self.events = [e for e in self.events if (e.get("at") or 0) < since]
             if self.spans:
                 self.last, self.dirty = max(b for _, b in self.spans), True
                 self.save(self.last, force=True)
@@ -322,6 +350,8 @@ class Track:
             self.changers, self.armed, self.number = changers, bool(changers), review_number(label) or None
             self.spans = [[max(a, since), b] for a, b in spans if b > since] or ([[self.last, self.last]] if self.open else [])
             self.id, self.fresh = None, 0
+            self.pics = [p for p in pics if p["at"] >= since]
+            self.picture = self.pics[-1] if self.pics else None
             if label:
                 self.labels = [label]
                 self.title = None if is_generic(label) else title_of(label)
@@ -341,6 +371,24 @@ class Track:
             self.begin_model(now)
             self.forked_from, self.fresh = old, 0
 
+    def split(self, now, since, file, shape):
+        """Models made one after the other under one label, each with a file: `file` holds another one, begun at `since`."""
+        with self.lock:
+            first = os.path.splitext(self.files[0])[0]
+            self.leave(since, shape, None if self.title and related(self.title, first) else title_of(first.replace("_", " ")).capitalize(), True)
+            self.begin_model(now)
+            self.labels = [x for x in self.labels if not related(x, first)]
+            self.title, self.fresh = title_of(os.path.splitext(file)[0].replace("_", " ")).capitalize(), 0
+
+    def known(self):
+        """The names of the files this model was opened from or saved to."""
+        return {x.lower() for x in [*self.files, *(x for p in self.others for x in p.get("files") or ())]}
+
+    def fits(self, label):
+        """Can work with this label be about this model, as far as its earlier sessions tell?"""
+        have = [x for p in self.others if not p.get("part") for x in (p.get("title"), *(p.get("labels") or ())) if x and not is_generic(x)]
+        return not have or is_generic(label) or any(related(x, label) for x in have)
+
     def elsewhere(self, label, before=False):
         """Is this label the name of other work? before: of a lease that has not begun."""
         if not self.id or not label or is_generic(label):
@@ -353,8 +401,7 @@ class Track:
         """A copy that became another model: its label and its file name agree on a name that is not this model's, and it is not a
         file this model was saved to."""
         name = os.path.basename(file or "")
-        known = {x.lower() for x in [*self.files, *(x for p in self.others for x in p.get("files") or ())]}
-        return self.elsewhere(label, before) and name.lower() not in known and related(label, os.path.splitext(name)[0])
+        return self.elsewhere(label, before) and name.lower() not in self.known() and related(label, os.path.splitext(name)[0])
 
     def is_mine(self, mid, label):
         """Is the model `mid` of a part that came in the very work of this lease (and not just something put into it)?"""
@@ -362,16 +409,30 @@ class Track:
         return not label or is_generic(label) or work_name(label) in names
 
     def put_in(self, now, mid, s=0.0, n=0, born=None):
-        """A part made elsewhere came into this model. It counts when it was made for it: its name says so, or it was begun within the last day."""
+        """A part made elsewhere came into this model. It counts when it was made for it: its name says so, or it was begun
+        within the last day and no other model had it first (a kit)."""
         with self.lock:
             theirs = sessions(self.state, mid)
             names = [x for p in theirs for x in (p.get("title"), *(p.get("labels") or ())) if x]
             born = born or (theirs[0].get("born") or theirs[0]["first"] if theirs else now)
-            if mid == self.id or not (now - born < 86400 or self.title and any(related(x, self.title) for x in names)):
+            named = bool(self.title) and any(related(x, self.title) for x in names)
+            if mid == self.id or not named and now - born >= 86400 or self._claim(mid) != self.id and not named:
                 return
             self.parts[mid] = [now, s, born]
             own = [p for p in self.others if not p.get("part")]
             self.others, self.dirty = own + _parts(self.state, [*own, {"parts": self.parts}], (self.id,)), True
+
+    def _claim(self, part, to=None):
+        """Whose part is it? The first model that takes it keeps it. to: that one turned out to be this model."""
+        p = os.path.join(folder(self.state, part), "used_by")
+        with contextlib.suppress(OSError):
+            with open(p, "w" if to else "x") as f:
+                f.write(to or self.id)
+        with contextlib.suppress(OSError, ValueError):
+            with open(p) as f:
+                who = f.read().strip()
+            return self.gone.get(who, who) or self.id
+        return self.id
 
     def same_as(self, now):
         """The same work done again in a new Blender (its build script ran again): same label, and mostly the same parts, or
@@ -388,8 +449,7 @@ class Track:
                     if not ps:
                         continue
                     p = max(ps, key=lambda p: p.get("last") or 0)
-                    both = mine & own_names(p.get("names"))
-                    same = len(both) >= 2 and len(both) * 2 >= len(mine)
+                    same = same_parts(mine, p.get("names"))
                     if not same:
                         same = self.agent in {a["name"] for a in p.get("agents") or ()} and now - p["last"] < 86400 and not (mine and own_names(p.get("names")))
                     if same and (best is None or p["last"] > best[0]):
