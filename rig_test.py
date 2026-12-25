@@ -1608,7 +1608,9 @@ class Judge:
             q = self.m.parts[x[0]].home[self.m.parts[x[0]].isl_verts[x[1]]]
             axes = np.linalg.svd(q - q.mean(0), full_matrices=False)[2] if len(q) < 5000 else np.eye(3)
             self.samples["thick", x] = min(float(np.ptp(q, axis=0).min()), float(np.ptp(q @ axes.T, axis=0).min()))
-        return shift >= 0.9 * self.samples["thick", x] and (F2 is None or self._sunk(x, F2, o, True) < 0.25)
+        if ("rest", x, o) not in self.samples:  # a head may lie on the other part from the start
+            self.samples["rest", x, o] = self._sunk(x, [np.eye(4)] * len(self.m.parts), o, True)
+        return shift >= 0.9 * self.samples["thick", x] and (F2 is None or self._sunk(x, F2, o, True) - self.samples["rest", x, o] < 0.5)
 
     def _turned(self, i, j, F, M):
         """(the same pose without the shift of their joint, how long that shift is)"""

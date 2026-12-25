@@ -234,13 +234,13 @@ def _image_id(im, known, blobs):
                 if tid not in known and tid not in blobs:
                     blobs[tid] = bytes(data)
                 return tid
-            key, stamp = "packed:" + tid, im.colorspace_settings.name
+            key, stamp = f"packed:{tid}:{im.colorspace_settings.name}", None
         elif im.source == "FILE" and im.filepath:
             path = bpy.path.abspath(im.filepath, library=im.library)
             try:
                 st = os.stat(path)
-                stamp = (path, st.st_mtime_ns, st.st_size, im.colorspace_settings.name)
-                hit = _IMG.get(path)
+                key, stamp = (path, im.colorspace_settings.name), (st.st_mtime_ns, st.st_size)  # one file can be colour in one image and data in another
+                hit = _IMG.get(key)
                 if hit and hit[0] == stamp and (hit[1] in known or hit[1] in blobs):
                     return hit[1]
                 with open(path, "rb") as f:
@@ -249,9 +249,8 @@ def _image_id(im, known, blobs):
                     tid = _id("t_", data)
                     if tid not in known and tid not in blobs:
                         blobs[tid] = data
-                    _IMG[path] = (stamp, tid)
+                    _IMG[key] = (stamp, tid)
                     return tid
-                key = path
             except OSError:
                 return None
         if key:  # another file type

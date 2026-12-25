@@ -6,7 +6,7 @@ Modeling without Blender's window, followed in one light app.
 - **Background is the new default** of `hub_acquire` / `hub_start_worker`. A job takes ~230 MB of RAM and no video memory instead of ~2.4 GB + ~1.2 GB VRAM. Windows: `gui=true`, `install.ps1 -Windows` or `BLENDER_HUB_GUI_DEFAULT=1`. Entries with `BLENDER_HUB_GUI_DEFAULT=1` keep their windows; workers restarted from a 0.14 autosave do not.
 - The installer keeps the variables you added to an existing entry (API keys, modules), and uninstalling removes the shortcut and the app.
 - **Shared render worker:** background sheets and screenshots are rendered by one extra Blender from a temporary copy, pixel-identical, so memory grows once instead of once per job. It leaves after 3 min; if it dies, another one or the job's own Blender finishes the sheet.
-- **Rigs tested in motion without a script:** `hub_measure(moves=["Arm x-30..60", "Drill spin", "Walk"])` poses the model in Blender and answers only what breaks: parts through each other (with depth, pose and place), ground, neighbours that come apart, skin, weights, and the clear range of every move. `sheet=true` adds one small image. The scene comes back exactly as it was, and the user sees the poses live in the app.
+- **Rigs tested in motion without a script (experimental: unusual shapes can still be judged wrong):** `hub_measure(moves=["Arm x-30..60", "Drill spin", "Walk"])` poses the model in Blender and answers only what breaks: parts through each other (with depth, pose and place), ground, neighbours that come apart, skin, weights, and the clear range of every move. `sheet=true` adds one small image. The scene comes back exactly as it was, and the user sees the poses live in the app.
 - `hub_screenshot` and `hub_view` work without a window.
 - `hub_turntable(timeline=N)` looks from the side where the motion shows and fills the picture (same tokens).
 - Pictures are taken in a temporary scene that holds only what should be seen, so the job's scene, collections and selection are not touched. Fixed with it: hidden targets, instances of hidden objects and collections (nested ones, curves and text too), hidden sources drawn in their own place, boolean cutters inside a kit. `hub_turntable` and `hub_view` accept models built only from instances. Wireframe of 10,000 instances in ~2 s. `isolate=false` shows the rest of the scene as it is seen (closed eyes stay closed).
@@ -15,7 +15,7 @@ Modeling without Blender's window, followed in one light app.
 - Background Blender no longer crashes on sculpt operators that need the undo stack (`sculpt.mesh_filter`, `sculpt.symmetrize`).
 - Autosaves ~5 s after a change in the background too (20 kept), and they now include **images painted or generated in memory**, which a `.blend` alone does not store (each version is stored once). An autosave that fails is reported to the agent.
 - Background workers exit after 2 h idle (was 30 min).
-- Status replies, tool definitions and a typical session stay within the 0.14 token budget (~11,760 vs ~11,770).
+- Status replies, tool definitions and a typical session stay at the 0.14 token budget (~11,780 vs ~11,770).
 - Tests: `tests/test_app.py`; `tests/test_suite.py --part` runs independent parts side by side.
 
 ## 0.14.1 — 2026-12-10

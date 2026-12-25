@@ -1096,7 +1096,7 @@ TOOLS = [
     ("hub_note", "Declare your task (shown live; at start and when it changes). Returns agent_key on a new agent's first call.",
      {"worker": S, "token": TOKEN, "agent": S, "agent_key": KEY, "task": S}, ["worker", "token", "agent", "task"]),
     ("hub_measure", "Distance and penetration between objects a and b (world space). Move b by -delta_a_to_b to make it touch a (null if they penetrate). "
-     "Or moves=[...]: test a rig in motion without a script; answers only what breaks (parts through each other, ground, skin, weights). One test per item: "
+     "Or moves=[...] (experimental: check a surprise with sheet): test a rig in motion without a script; answers only what breaks (parts through each other, ground, skin, weights). One test per item: "
      "\"Arm x-30..60\" (degrees, world axes at rest), \"Arm z40, Elbow x90\", \"Slide mz.5\" (shift), \"Drill spin\" (turns during all the others), \"Walk\" (action); "
      "[] repeats the last ones or plays every action. sheet=true: image of the worst.",
      {"worker": S, "token": TOKEN, "a": S, "b": S, "tol": {"type": "number"},

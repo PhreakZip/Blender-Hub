@@ -11,7 +11,7 @@ Built for Claude (Desktop / Code) and any MCP client. Windows only. No dependenc
 | Identity | None | Lease token per session + `agent_key` per agent |
 | Review renders | One viewport capture per call | `hub_turntable`: 12 views + one contact sheet in ~1 s, in solid, x-ray, wireframe, EEVEE or Cycles, from the orbit or the scene camera, or as an animation strip, all at the same token cost |
 | Fitting parts together | Guess coordinates | `hub_measure`: distance, intersection, penetration and the exact move to make them touch |
-| Testing a rig in motion | Every agent writes its own script, and re-sends it at each version | `hub_measure(moves=["Arm x-30..60", "Drill spin"])`: Blender poses the model, the answer lists only what breaks |
+| Testing a rig in motion | Every agent writes its own script, and re-sends it at each version | `hub_measure(moves=["Arm x-30..60", "Drill spin"])`: Blender poses the model, the answer lists only what breaks (experimental) |
 | Crash / forgotten agent | Work lost | Rotating autosaves, archives, `hub_restart_worker`, `hub_restore_archive` |
 | Watch live | Yes (one window) | Yes: the [Blender Hub app](#the-app-blenderhubexe) shows all jobs at once, updated right after each command, at ~275 MB in total instead of ~2.4 GB per Blender window |
 | Shared helper code | Pasted into every call | `BLENDER_HUB_MODULES`: your kit is preloaded in every `hub_exec` and reloaded when the file changes |
@@ -165,7 +165,7 @@ hub_release(worker, token)   # when you are done
 - **Exclusive** = you alone (the `"base"` objects from an opened `.blend` are yours too). **Shared** = several leases; nobody can upgrade to exclusive while others are inside.
 - **Timeouts:** `hub_exec` has `timeout` (default 120 s, max 1800). Long C-level calls cannot be interrupted; if a worker is stuck, use `hub_kill_worker` (allowed only for the sole lease holder or after the job's own deadline + 60 s).
 - **Reviewing your work:** `hub_turntable(worker, token, agent="<you>", collection="Agent_<you>", views=12)` returns one contact-sheet image with 12 angles (low to high). Use it instead of many single captures. An animation is reviewed the same way, no video needed: `timeline=12` puts 12 frames in one image, from the side where the motion shows. Add `shading="rendered"` when materials, emissive or lighting matter (EEVEE, the hub's fixed lights): same image size, so same tokens, just slower to render.
-- **Testing a rig:** do not write a posing script. `hub_measure(worker, token, moves=[...])` poses the model (constraints, IK and drivers included), refines where things move fast, finds the exact limit of each range and puts the scene back exactly as it was. One test per item:
+- **Testing a rig (experimental):** for a model that will be animated, use this instead of a posing script of your own: it costs far fewer tokens. It can be wrong in unusual shapes: look at `sheet=true` before you change a model because of a surprising answer. `hub_measure(worker, token, moves=[...])` poses the model (constraints, IK and drivers included), refines where things move fast, finds the exact limit of each range and puts the scene back exactly as it was. One test per item:
   - `"Arm x-30..60"`: turn a bone (or an object, e.g. an Empty) about the **world** axis X as seen at rest, in degrees; `"Arm z40, Elbow x90"`: one pose of two bones; `"Slide mz0..0.5"`: shift; `"Walk"`: every key and in-between of an action.
   - `"Drill spin"`: a full turn inside every other pose, tested at the angles where something can touch; `"Drill spin(0,0,1)"` when the axis cannot be told from the shape. Gears that turn together: animate them and test the action.
   - `[]`: the same moves again after a fix (or every action, the first time). `sheet=true` adds one small image of the worst moments, the two parts in orange and blue.
@@ -223,7 +223,7 @@ Quality is not affected: it is the same Blender. Sheets rendered by the shared r
 | one idle job | 2.4 GB RAM, 1.26 GB VRAM | 0.23 GB RAM, 0 VRAM |
 | 5 jobs after rendering, app included | ~12 GB RAM, ~6.3 GB VRAM (5 × one window) | **3.4 GB RAM, 1.2 GB VRAM** (~1.4 GB RAM once the render worker leaves) |
 | time to start | 7.6 s | 4.9 s |
-| typical session | ~11,770 tokens | ~11,760 tokens (with the new motion test in the definitions) |
+| typical session | ~11,770 tokens | ~11,780 tokens (with the new motion test in the definitions) |
 | motion test of a 30-bone robot, 110 poses | a script of ~3,600 tokens per model | **~480 tokens** (call + answer), ~20 s |
 
 ## Window mode (optional)
