@@ -89,6 +89,7 @@ ARGS = _args()
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import history as _history
+    import track as _track
 finally:
     sys.path.pop(0)
 LOCK = threading.RLock()       # PARTS/AGENTS/KEYS/NOTICES/PENDING/STATUS between network and main thread
@@ -111,7 +112,7 @@ MODULES = {}                   # name -> {"path", "mtime", "ns" (dict) or None, 
 HISTORY = collections.deque(maxlen=80)   # what each command did (the app's activity list)
 RENDER_JOBS = {}               # id -> turntable/screenshot being rendered by the shared render worker
 RENDER_JOB_S = 2400            # a picture that has not come back by then is forgotten
-TRACK = None                   # history.Track: time, reviews and record of the model in this Blender (not in the render worker)
+TRACK = None                   # track.Track: which model, time, reviews and record of the model in this Blender (not in the render worker)
 KEEP = {"known": set(), "dirty": False, "at": 0.0, "cost": 0.0, "thread": None}   # its 3D copy for the history
 CANCELED = set()               # render worker: jobs whose owner stopped waiting
 VIEW = {}                      # background workers: where hub_view points (hub_screenshot and the app use it)
@@ -132,15 +133,14 @@ def _load_keys():
             if isinstance(data, dict) and "keys" in data:
                 KEYS.update(data.get("keys") or {})
                 REISSUES.update(data.get("reissues") or {})
-                STATUS["labels"] = [str(x) for x in data.get("labels") or ()][-8:]
-                STATUS["before"] = {str(k): float(v) for k, v in (data.get("saved") or {}).items()}
+                STATUS["log"] = data.get("log")
                 GRANTED.update({str(k): int(v) for k, v in (data.get("granted") or {}).items()})
                 STATUS.update({k: data[k] for k in KEPT if data.get(k) is not None})
             else:  # older format: just the key dictionary
                 KEYS.update(data)
 
 
-KEPT = ("changer", "changer_label", "changed_at", "last_file", "last_file_at")  # of STATUS, across a restart
+KEPT = ("changer", "changer_label")  # of STATUS, across a restart
 
 
 def _save_keys():
@@ -150,8 +150,8 @@ def _save_keys():
         os.makedirs(os.path.dirname(ARGS["keys"]), exist_ok=True)
         tmp = ARGS["keys"] + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"keys": KEYS, "reissues": REISSUES, "labels": STATUS["labels"], "saved": dict(list(STATUS["saved"].items())[-20:]),
-                       "granted": dict(list(GRANTED.items())[-40:]), **{k: STATUS.get(k) for k in KEPT}}, f)
+            json.dump({"keys": KEYS, "reissues": REISSUES, "labels": STATUS["labels"], "log": TRACK.dump() if TRACK else STATUS.get("log"),
+                       **{k: dict(list((STATUS.get(k) or {}).items())[-20:]) for k in ("saved", "vouched")}, "granted": dict(list(GRANTED.items())[-40:]), **{k: STATUS.get(k) for k in KEPT}}, f)
         os.replace(tmp, ARGS["keys"])
 
 
@@ -1037,44 +1037,30 @@ def cmd_lease(req):
     label, after = full[:60] or "unnamed", req.get("after") and _khash(req["after"])
     with LOCK:
         live = list(PARTS.values())
+        if after and after not in GRANTED:  # first of all: whoever works here now has nothing to do with it
+            raise PermissionError(f"not a lease of this Blender (it holds {STATUS['labels'][-1][:60] if STATUS['labels'] else 'nothing'!r})")
         if mode == "exclusive" and live:
             raise PermissionError(f"worker in use by {len(live)} lease(s): {[p['label'] for p in live]}")
         if mode == "shared" and any(p["mode"] == "exclusive" for p in live):
             raise PermissionError("worker reserved in exclusive mode")
-        if after and after not in GRANTED:
-            raise PermissionError(f"not a lease of this Blender (it holds {STATUS['labels'][-1][:60] if STATUS['labels'] else 'nothing'!r})")
         if after and GRANTED.get(STATUS.get("changer"), 0) > GRANTED[after]:  # closing with a token that is over
             raise PermissionError(f"{STATUS.get('changer_label') or 'another session'!r} changed this scene after you: if it is done too, hub_stop_worker(name) closes it")
         tok = secrets.token_hex(12)
-        PARTS[tok] = {"label": label, "full": full, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label,
-                      "file": os.path.basename(str(req.get("blend") or ""))}
+        PARTS[tok] = {"label": label, "full": full, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label}
         if label != "stop":
             GRANTED[_khash(tok)] = max(GRANTED.values(), default=0) + 1
-            STATUS["hands"] = STATUS.get("hands", 0) + 1 if live else 1  # leases since somebody began to work here
-            _save_keys()
-            if not len(bpy.data.objects) and not bpy.data.filepath and STATUS["labels"]:
-                STATUS["labels"] = []  # nothing is left here of what they were about
     if TRACK:
         if not live:  # the one before left a moment ago
             TRACK.stop(_now(), (STATUS["ended"] or {}).get("why"))
-        own = None if auto_label or label == "stop" else full
-        if own and not TRACK.spans and bpy.data.filepath and not _in_autosave() and TRACK.variant(own, bpy.data.filepath, True):
-            _fork_model(opened=True)
-        TRACK.lease(_now(), own)
-    if bpy.data.filepath and not STATUS["labels"] and label != "stop":
-        _note_label(tok)
-    return {"token": tok, "mode": mode, "ttl": ttl, "worker": ARGS["name"]}
-
-
-def _note_label(tok):
-    """What was worked on here: the next review of the same work comes back to this Blender, also after a restart."""
-    with LOCK:
-        p = PARTS.get(tok)
-        if TRACK and TRACK.id and p and p["full"] not in TRACK.labels:
-            return  # the lease was about the model before this one
-        if p and p.get("full") and _own_label(p) and STATUS["labels"][-1:] != [p["full"]]:
-            STATUS["labels"] = [x for x in STATUS["labels"] if x != p["full"]][-7:] + [p["full"]]
+        if label != "stop":
+            _by_hand()
+            blend = req.get("blend") and os.path.abspath(str(req["blend"]))
+            n = TRACK.lease(_now(), None if auto_label else full, blend, [p["n"] for p in live if p.get("n") is not None])
+            with LOCK:
+                PARTS[tok]["n"] = n
+            _told()
             _save_keys()
+    return {"token": tok, "mode": mode, "ttl": ttl, "worker": ARGS["name"]}
 
 
 def cmd_renew(req):
@@ -2191,12 +2177,71 @@ def _images_beside(path, names=None):
     return out
 
 
+UNSEEN = {"sig": None, "by": None, "last": None, "images": None}
+
+
+def _unseen_sig():
+    """What Blender reports to nobody when it changes: pixels, keys of an action that is not playing, points of what is hidden."""
+    out, budget = {}, 40_000_000
+    known = UNSEEN["images"]  # an autosave just looked at them
+    if known is None:
+        known = {im.name_full: _image_key(im)[1] for im in _memory_images()} if np is not None else {}
+    out.update({("i", k): v for k, v in known.items()})
+    for im in bpy.data.images:
+        if im.packed_file is not None:
+            out["p", im.name_full] = (im.packed_file.size, hashlib.blake2b(im.packed_file.data, digest_size=16).hexdigest() if im.packed_file.size < 64_000_000 else 0)
+    for a in bpy.data.actions:
+        h = hashlib.blake2b(digest_size=16)
+        for fc in _fcurves(a):
+            co = np.empty(2 * len(fc.keyframe_points), dtype=np.float32)
+            fc.keyframe_points.foreach_get("co", co)
+            h.update(co.tobytes())
+        out["a", a.name_full] = h.hexdigest()
+    objs = [o for o in bpy.data.objects if o.type == "MESH" and o.data.library is None]
+    for me in {o.data for o in objs if not o.visible_get()} - {o.data for o in objs if o.visible_get()}:
+        budget -= 3 * len(me.vertices)
+        if budget < 0:
+            break
+        co = np.empty(3 * len(me.vertices), dtype=np.float32)
+        me.vertices.foreach_get("co", co)
+        out["m", me.name_full] = hashlib.blake2b(co.tobytes(), digest_size=16).hexdigest()
+    return out
+
+
+def _settle(who=None):
+    """Main thread. Did the last command that seemed to change nothing change something unseen? It costs too much to ask after
+    every command: before somebody else works here or looks at it, before a save, and with every autosave.
+    who: (token, agent) of the command that comes now; nothing to ask while the same one goes on."""
+    by = UNSEEN["by"]
+    if who and (by and (by["token"], by["agent"]) == who or not by and (UNSEEN["sig"] is not None or UNSEEN["last"] == who)):
+        return
+    if by or UNSEEN["sig"] is None:
+        now, before = _unseen_sig(), UNSEEN["sig"]
+        UNSEEN.update(sig=now, by=None)
+        if by and before is not None and any(now.get(k) != before.get(k) for k in now.keys() | before.keys() if k[0] != "m" or k in now and k in before):
+            STATUS.update(changer=_khash(by["token"]), changer_label=by["label"])
+            if TRACK:
+                TRACK.late(by["at"], _things(), by, len(bpy.data.objects), _tris())
+                _told()
+
+
+def _image_key(im):
+    """(its pixels as they are in memory, their name)"""
+    px = np.empty(im.size[0] * im.size[1] * im.channels, dtype=np.float32)
+    im.pixels.foreach_get(px)
+    if not im.is_float:
+        px = np.rint(px * 255.0).clip(0, 255).astype(np.uint8)
+    return px, hashlib.blake2b(px.tobytes(), digest_size=16, person=b"f32" if im.is_float else b"u8").hexdigest() + ".npy"
+
+
 def _save_images(blend, store=None, sub="images", names=None):
     """Writes the pixels only this process has, exactly as they are in memory. Each version is stored once, named by its
     content, in <folder>/images; <file>.images.json says which ones the .blend needs. Call it BEFORE saving the
     .blend: a .blend on disk then always has its images. names: only these images of this file.
     -> (file names used, images that could not be written)"""
     imgs = [im for im in _memory_images() if names is None or im.name in names and im.library is None] if np is not None else []
+    if store:
+        UNSEEN["images"] = {}
     if not imgs:
         with contextlib.suppress(FileNotFoundError):
             os.remove(_images_index(blend))  # of an older version of the same file
@@ -2206,11 +2251,9 @@ def _save_images(blend, store=None, sub="images", names=None):
     index, lost = [], []
     for im in imgs:
         w, h = im.size
-        px = np.empty(w * h * im.channels, dtype=np.float32)
-        im.pixels.foreach_get(px)
-        if not im.is_float:
-            px = np.rint(px * 255.0).clip(0, 255).astype(np.uint8)
-        name = hashlib.blake2b(px.tobytes(), digest_size=16, person=b"f32" if im.is_float else b"u8").hexdigest() + ".npy"
+        px, name = _image_key(im)
+        if store:
+            UNSEEN["images"][im.name_full] = name
         path = os.path.join(folder, name)
         if not os.path.exists(path):
             try:
@@ -3837,9 +3880,12 @@ def cmd_export_collection(req):
     path = os.path.abspath(req["path"])
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # Never write a Scene datablock (crashed Blender 5.2.3); write the collection only.
-    if TRACK and TRACK.id:
+    if TRACK:
         with contextlib.suppress(Exception):
-            coll["hub_model"] = _mark()  # the file holds no scene to carry it
+            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True)
+            if mark:
+                coll["hub_model"] = mark  # the file holds no scene to carry it
+            _told()
     try:
         bpy.data.libraries.write(path, {coll}, fake_user=True, path_remap="ABSOLUTE")
     finally:
@@ -3887,15 +3933,6 @@ def cmd_save(req):
     return dict({"path": path}, **kept)
 
 
-def _note_file(path):
-    """The files this scene was opened from or saved to, as they were then."""
-    with contextlib.suppress(OSError):
-        STATUS["saved"] = {**{k: v for k, v in STATUS["saved"].items() if k != os.path.normcase(path)}, os.path.normcase(path): os.path.getmtime(path)}
-        if not _in_autosave(path):  # the hub's own files mean nothing to an agent
-            STATUS.update(last_file=path, last_file_at=time.time())
-        _save_keys()
-
-
 def cmd_quit(req):
     global RUNNING
     with LOCK:
@@ -3907,8 +3944,8 @@ def cmd_quit(req):
         raise PermissionError(f"not closed, to keep the work: {STATUS['save_error']}")
     RUNNING = False
     _leave()
-    newer = STATUS.get("last_file") and STATUS.get("changed_at", 0) > STATUS["last_file_at"]
-    return {"bye": True, "saved": STATUS["autosave_path"], **({"not_in": STATUS["last_file"]} if newer else {})}
+    newer = STATUS.get("not_in")  # the file of this work that does not have its last changes
+    return {"bye": True, "saved": STATUS["autosave_path"], **({"not_in": newer} if newer else {})}
 
 
 CMDS = {k[4:]: v for k, v in list(globals().items()) if k.startswith("cmd_")}
@@ -3939,6 +3976,9 @@ def dispatch(req):
                 extra["agent_key"] = key
             if warn:
                 extra["warning"] = warn
+    if ARGS["role"] != "render" and cmd in ("exec", "claim", "merge", "assets", "lease", "quit", "save", "turntable", "render_begin", "screenshot", "export_collection"):
+        with contextlib.suppress(Exception):
+            _settle((token, req.get("_agent")) if cmd in TOUCHES_SCENE else None)
     with LOCK:
         exclusive = PARTS.get(token, {}).get("mode") == "exclusive"
     touches = cmd in TOUCHES_SCENE and not (cmd == "assets" and str(req.get("action") or "search") != "import")
@@ -3949,12 +3989,11 @@ def dispatch(req):
     if cmd == "exec":  # (re)load modules BEFORE the ownership snapshot: their import is nobody's change
         _load_modules(req.get("_agent"))
     before = _snapshot(req.get("_agent"), exclusive) if touches else None
-    uids = _uids() if touches else None
     if touches:  # what was still waiting there is not of this command, nor is the collection the hub makes for the agent
         if cmd in ("exec", "claim"):
             _agent_coll(req["_agent"])
         bpy.context.view_layer.update()
-        STATUS["touched"] = False
+        STATUS.update(touched=False, settled=False, objects_before=_uids())
     own_before = None
     if cmd in ("exec", "claim"):
         try:
@@ -3982,11 +4021,15 @@ def dispatch(req):
             _deliver(viol, req.get("_agent"))
             extra["violations"] = viol
         STATUS["dirty"] = True
-        if STATUS.get("just_changed") or viol or _uids() != uids:
+        if _uids() != STATUS["objects_before"] or not STATUS.get("settled") and (STATUS.get("just_changed") or viol):
             STATUS["touched"] = True
+        if STATUS["touched"] or STATUS.get("built") or STATUS.get("loaded"):
+            STATUS.update(changer=_khash(token), changer_label=PARTS.get(token, {}).get("label"))
+        UNSEEN["last"] = (token, req.get("_agent"))
         if STATUS["touched"]:
-            STATUS.update(changer=_khash(token), changer_label=PARTS.get(token, {}).get("label"), changed_at=time.time())
-            _note_label(token)
+            UNSEEN.update(sig=None, by=None)  # whatever else it changed is the same change
+        elif UNSEEN["by"] is None:
+            UNSEEN["by"] = {"token": token, "agent": req.get("_agent"), "label": PARTS.get(token, {}).get("label"), "lease": _lease_n(token), "at": time.time()}
     if cmd == "lease":
         token = result["token"]
         STATUS["ended"] = None
@@ -3996,37 +4039,34 @@ def dispatch(req):
 # ---------------------------------------------------------------- the history of every model (history.py)
 # The model is what the user knows, not this process: its id travels in the .blend (a property of the scene), with the time and
 # the reviews so far, so a model that comes back, from an autosave, a saved or a renamed file, goes on counting.
-def _mark():
-    return json.dumps({"id": TRACK.id, "s": round(TRACK.seconds()), "n": TRACK.n, "born": round(TRACK.born or TRACK.first)})
+def _lease_n(token=None):
+    """The number that track.py knows the lease of the present command by."""
+    with LOCK:
+        return (PARTS.get(token or STATUS.get("busy_token")) or {}).get("n")
 
 
 def _stamp(autosaves=None):
     """Main thread, before an autosave is written."""
     if TRACK:
         with contextlib.suppress(Exception):
-            _identify()  # the user may have opened another file in this window
-            _write_mark(autosaves)
+            _by_hand()
+            _write_mark(TRACK.mark())
+            if autosaves and TRACK.id and STATUS.get("model_json") != TRACK.id:
+                _history.store(os.path.join(autosaves, "model.json"), {"id": TRACK.id})
+                STATUS["model_json"] = TRACK.id
 
 
-def _write_mark(autosaves=None):
-    if TRACK.id:
-        mark = _mark()
-        for sc in bpy.data.scenes:
-            if sc.library is None and sc.get("hub_model") != mark:
+def _write_mark(mark):
+    for sc in bpy.data.scenes:
+        if sc.library is None and sc.get("hub_model") != mark:
+            if mark:
                 sc["hub_model"] = mark
-        if autosaves and STATUS.get("model_json") != TRACK.id:
-            _history.store(os.path.join(autosaves, "model.json"), {"id": TRACK.id})
-            STATUS["model_json"] = TRACK.id
+            elif "hub_model" in sc:
+                del sc["hub_model"]
 
 
 def _read_mark(block):
-    with contextlib.suppress(Exception):
-        d = json.loads(block.get("hub_model") or "null")
-        if d and _history.ID_RE.fullmatch(str(d["id"])):
-            born = float(d.get("born") or 0)
-            return {"mid": TRACK.gone.get(d["id"], d["id"]), "s": min(max(float(d.get("s") or 0), 0.0), 1e8),
-                    "n": min(max(int(d.get("n") or 0), 0), 9999), "born": born if 0 < born < time.time() + 86400 else None}
-    return None
+    return TRACK.read(block.get("hub_model"))
 
 
 def _in_autosave(path=None):
@@ -4040,97 +4080,85 @@ def _new_shape(known=False):
     KEEP.update(dirty=True, late=0, **({"known": set()} if known else {}))
 
 
-def _other_model(opened=False):
-    """What was noted about the model before must not lead anybody to this one: files, labels, photo.
-    opened: it came with the file that is open now; otherwise that file still is the one before."""
-    _new_shape(True)
-    here = os.path.normcase(os.path.abspath(bpy.data.filepath)) if opened and bpy.data.filepath else None
-    STATUS["saved"] = {k: v for k, v in STATUS["saved"].items() if k == here}
-    if os.path.normcase(STATUS.get("last_file") or "") != here:
-        STATUS["last_file"] = None
-    STATUS.update(at_save=None, gone_at=None)
-    if ((STATUS.get("picture") or {}).get("at") or 0) < (TRACK.spans[0][0] if TRACK.spans else time.time()):
-        STATUS["picture"] = None
-    label = _label_now()
-    STATUS["labels"] = [x for x in (label if label in TRACK.labels else TRACK.title,) if x]
-    _save_keys()
+STUDIO = {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"}
 
 
-def _label_now():
-    """What the session at work calls it."""
-    with LOCK:
-        p = PARTS.get(STATUS.get("busy_token"))
-        return (_own_label(p) and p["full"]) if p else TRACK.label
+def _things():
+    """{uid: name} of what the model is made of. Cameras and lights stay between two models: they count when nothing else is there."""
+    own = [o for o in bpy.data.objects if o.library is None]
+    return {o.session_uid: o.name for o in own if o.type not in STUDIO} or {o.session_uid: o.name for o in own}
 
 
-def _fork_model(since=None, opened=False):
-    old = TRACK.id
-    TRACK.fork(time.time(), since)
-    print(f"[hub-worker] {old} was copied: this is now {TRACK.id}", flush=True)
-    _write_mark()  # or its scene would still say that it is the other one
-    _other_model(opened)
+def _tris():
+    return sum((i.get("stats") or {}).get("faces") or 0 for i in AGENT_INFO.values()) or None
 
 
-def _next_work(since):
-    """This Blender was emptied and goes on to other work: the time since then is not the old model's."""
-    for sc in bpy.data.scenes:
-        if sc.library is None and "hub_model" in sc:
-            del sc["hub_model"]
-    TRACK.leave(since)
-    _other_model()
+def _observe(now, lease, agent):
+    """Main thread, after something changed: what is here now? identity.py says what that means."""
+    objs, m = _things(), _read_mark(bpy.context.scene)
+    if not (m and TRACK.undone(now, m["mid"], objs, lease)):
+        TRACK.seen(now, objs, lease, agent, len(bpy.data.objects), _tris())
+    for c in [c for c in bpy.data.collections if c.library is None and "hub_model" in c]:  # exported by an agent, brought in here
+        m = _read_mark(c)
+        if m:
+            TRACK.part(now, m, TRACK.log.label(lease))
+        del c["hub_model"]
 
 
-def _names():
-    return [o.name for o in list(bpy.data.objects)[:200]]
+def _by_hand():
+    TRACK.by_hand(time.time(), _things(), len(bpy.data.objects))
+    _told()
 
 
-def _own_file():
-    """Was this scene, or this lease, opened from a file of the model itself? Then what is built here is that model."""
-    with LOCK:
-        asked = (PARTS.get(STATUS.get("busy_token")) or {}).get("file") or ""
-    return bool({asked.lower(), "" if _in_autosave() else os.path.basename(bpy.data.filepath).lower()} & TRACK.known())
+def _told():
+    """What may lead hub_acquire to this Blender now, and what the app shows of its model."""
+    h = TRACK.log.holds()
+    told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[-8:], "not_in": h.not_in}
+    mid, was = TRACK.id, STATUS.get("model_id")
+    if mid != was:
+        STATUS["model_id"] = mid
+        _new_shape(True)
+        if ((STATUS.get("picture") or {}).get("at") or 0) < TRACK.since:
+            STATUS["picture"] = None
+        m = _read_mark(bpy.context.scene)
+        if (m and m["mid"]) != mid:
+            _write_mark(TRACK.mark())  # or its scene would still say that it is the other one
+    if mid != was or any(STATUS.get(k) != v for k, v in told.items()):
+        with LOCK:
+            STATUS.update(told)
+        _save_keys()
 
 
 def _saving(path):
     """A script, hub_save or the user is about to write this scene to `path`: which model is that? Its mark goes into the file."""
-    STATUS["not_ours"] = False
-    now, cmd, name = time.time(), STATUS["busy"], os.path.basename(path)
-    if cmd in TOUCHES_SCENE:  # built and saved in one command
-        have, before = _uids(), STATUS.get("objects_before") or set()
-        if STATUS.get("touched") or have != before:
-            TRACK.agent = STATUS.get("busy_agent") or TRACK.agent
-            _which_model(now, True, before)
-            STATUS.update(objects_before=have, built=True)
+    now, lease = time.time(), _lease_n()
+    with contextlib.suppress(Exception):
+        bpy.context.view_layer.update()  # what was changed before it is in the file
+    if STATUS["busy"] in TOUCHES_SCENE:  # built and saved in one command
+        if STATUS.get("touched") or _uids() != STATUS.get("objects_before"):
+            STATUS["built"] = True
+            _observe(now, lease, STATUS.get("busy_agent"))
     else:
-        _identify()
-    if TRACK.id and name.lower() not in TRACK.known():
-        at, gone = STATUS.get("at_save"), STATUS.get("gone_at")
-        if TRACK.left and not TRACK.files and not TRACK.others and not TRACK.forked_from and name.lower() in TRACK.left[1]:
-            TRACK.join(TRACK.left[0])  # built anew and saved to the file of the model that was here: it is that one
-        elif TRACK.variant(_label_now(), path):
-            if STATUS.get("hands", 1) > 1:  # others work on the model that is here: only the copy is another one
-                STATUS["not_ours"], TRACK.labels = True, [x for x in TRACK.labels if x != _label_now()]
-            else:
-                _fork_model(TRACK.lease_at)
-        elif gone and at and TRACK.files and not _history.same_parts(_names(), at["names"]) and not any(_history.versions(name, f) for f in _stems()):
-            TRACK.split(now, gone, name, at)
-            _other_model()
-    _write_mark()
-
-
-def _stems():
-    return [os.path.splitext(f)[0] for f in TRACK.known()]
+        _by_hand()
+    _write_mark(TRACK.saving(now, path, lease, STATUS.get("busy_agent")))
 
 
 def _saved(path):
-    if STATUS.pop("not_ours", False) or not TRACK.id:
-        return
-    name = os.path.basename(path)
-    TRACK.files, TRACK.dirty, TRACK.saved_at = [x for x in TRACK.files if x != name] + [name], True, 0.0
-    TRACK.names, TRACK.objects = _names(), len(bpy.data.objects)
-    STATUS.update(at_save={"uids": _uids(), "names": TRACK.names, "objects": TRACK.objects, "tris": TRACK.tris}, gone_at=None, saved_at=time.time())
-    STATUS["last_autosave"] = 0  # soon: whoever opens the last autosave must not find less than the file has
-    _note_file(path)
+    now = time.time()
+    TRACK.saved(now, path, os.path.getmtime(path))
+    _write_mark(TRACK.mark())  # the file may have got that of another model: a copy
+    STATUS.update(dirty=True, soon=True, saved_at=now)  # whoever opens the last autosave must not find less than the file has
+    _settled()
+    if not STATUS["busy"]:
+        STATUS["hand_at"] = now
+    _told()
+
+
+def _settled():
+    """From here on a command changes something only when it does so after this."""
+    with contextlib.suppress(Exception):
+        bpy.context.view_layer.update()
+    STATUS.update(touched=False, settled=True, objects_before=_uids())
 
 
 @bpy.app.handlers.persistent
@@ -4151,92 +4179,47 @@ def _save_post(path, *_a):
 
 @bpy.app.handlers.persistent
 def _load_post(*_a):
-    STATUS["loaded"] = "agent" if STATUS["busy"] else "user"
+    if TRACK and bpy.data.filepath and not STATUS.get("saving"):  # without a file it is an empty scene: what an agent builds in it is seen later
+        try:
+            path = os.path.abspath(bpy.data.filepath)
+            TRACK.opened(time.time(), path, os.path.getmtime(path), _read_mark(bpy.context.scene), _things(), _lease_n(), not STATUS["busy"], _in_autosave())
+            STATUS["loaded"] = True
+            _settled()
+            _told()
+        except Exception as e:
+            print(f"[hub-worker] history: {type(e).__name__}: {e}", flush=True)
+
+
+def _quiet_exporter(cls):
+    """These two pose and evaluate the scene and put it back: writing a file is no change of the model."""
+    run = getattr(cls, "execute", None)
+    if not run:
+        return
+
+    def execute(self, context):
+        bpy.context.view_layer.update()  # what was changed before it counts
+        STATUS["exporting"] = True
+        try:
+            return run(self, context)
+        finally:
+            with contextlib.suppress(Exception):
+                bpy.context.view_layer.update()
+            STATUS["exporting"] = False
+    cls.execute = execute
 
 
 @bpy.app.handlers.persistent
 def _touched(scene, depsgraph):
     """Did this command change anything? Also points, colours, weights and keys, which no object list shows."""
-    if STATUS["busy"] in TOUCHES_SCENE and not STATUS.get("touched") and not LIVE["rendering"]:
+    if STATUS["busy"] in TOUCHES_SCENE and not STATUS.get("touched") and not STATUS.get("exporting") and not LIVE["rendering"]:
         for u in depsgraph.updates:
             if u.is_updated_geometry or u.is_updated_transform or not isinstance(u.id, (bpy.types.Scene, bpy.types.Object, bpy.types.Collection)):
                 STATUS["touched"] = True
                 return
 
 
-def _identify():
-    """Which model is in this scene? Its file says so. True: another one than before; "same": opened again."""
-    m = _read_mark(bpy.context.scene)
-    loaded, STATUS["loaded"] = STATUS.get("loaded"), False
-    if loaded and bpy.data.filepath:  # what was saved before is not what is here now
-        STATUS.update(saved={}, at_save=None, gone_at=None)
-        _note_file(os.path.abspath(bpy.data.filepath))
-    if m is None and loaded == "user" and TRACK.id and len(bpy.data.objects):  # a file that no agent ever worked on
-        TRACK.leave()
-        TRACK.label, TRACK.labels, TRACK.title = None, [], _history.title_of(os.path.splitext(os.path.basename(bpy.data.filepath))[0].replace("_", " ")) or None
-        _other_model(True)
-    opened, STATUS["path_seen"] = bpy.data.filepath != STATUS.get("path_seen"), bpy.data.filepath
-    if m is None and not TRACK.id and opened and _in_autosave():  # an autosave of an older version
-        with contextlib.suppress(OSError):
-            d = os.path.dirname(bpy.data.filepath)
-            mid = (_history.load(os.path.join(d, "model.json")) or {}).get("id") or _history.old_id(d)
-            m = {"mid": mid} if mid else None
-    if not m or m["mid"] == TRACK.id:
-        return "same" if m and loaded else False
-    was = TRACK.id
-    TRACK.adopt(**m)
-    if was and TRACK.gone.get(was) != TRACK.id:
-        _other_model(True)
-    else:
-        _new_shape(True)
-    return True
-
-
 def _uids():
     return {o.session_uid for o in bpy.data.objects if o.library is None}
-
-
-def _which_model(now, changed, before):
-    """After a command that may have changed the scene."""
-    came = [(c, _read_mark(c)) for c in bpy.data.collections if c.library is None and "hub_model" in c]  # exported by an agent, brought in here
-    parts = {m["mid"]: m for _, m in came if m}
-    if not _identify() and changed:
-        have, at = _uids(), STATUS.get("at_save")
-        if not before & have and before:
-            STATUS.update(emptied=TRACK.cut, stash=STATUS["saved"], saved={})  # an empty scene is not what those files hold
-        if at and STATUS.get("gone_at") is None and not at["uids"] & have:
-            STATUS["gone_at"] = TRACK.cut or now
-        if TRACK.id and have and not before & have:  # everything here is new: the same work built again, or other work?
-            again = _history.same_parts(_names(), TRACK.names) or _own_file()
-            if not again and TRACK.elsewhere(TRACK.label):
-                _next_work(STATUS.get("emptied") or TRACK.cut)
-            elif again:
-                STATUS.update(saved={**(STATUS.get("stash") or {}), **STATUS["saved"]}, gone_at=None, at_save=at and dict(at, uids=have))
-            else:  # the files hold what was here before
-                STATUS["last_file"] = None
-            _save_keys()
-        if have:
-            STATUS.update(emptied=None, stash=None)
-        if not TRACK.id and have:
-            only = next(iter(parts)) if len(parts) == 1 else None
-            if only and TRACK.is_mine(only, TRACK.label):
-                TRACK.adopt(**parts[only])
-            else:
-                TRACK.begin_model(now)
-            _new_shape(True)
-    if TRACK.fresh:
-        TRACK.fresh -= 1
-        TRACK.names = _names() or TRACK.names
-        old = TRACK.same_as(now)
-        if old:
-            TRACK.join(old)
-            _write_mark()
-            _new_shape(True)
-    if TRACK.id:
-        for m in parts.values():
-            TRACK.put_in(now, **m)
-        for c, _ in came:
-            del c["hub_model"]
 
 
 def _track_ticks():
@@ -4255,43 +4238,31 @@ def _track_begin(req):
     with LOCK:
         if req.get("token") not in PARTS:
             return False
-    STATUS["objects_before"] = _uids() if cmd in TOUCHES_SCENE else set()
+    if cmd in TOUCHES_SCENE:
+        STATUS["objects_before"] = _uids()
     TRACK.begin(time.time(), bridge=cmd == "render_commit")
     return True
 
 
 def _track_end(req, resp):
     cmd, agent, now = req.get("cmd"), req.get("_agent") or req.get("agent"), time.time()
-    before = STATUS.pop("objects_before", None) or set()
-    changed = cmd in TOUCHES_SCENE and bool(STATUS.get("touched") or STATUS.pop("built", None))
+    changed = cmd in TOUCHES_SCENE and bool(STATUS.get("touched") or STATUS.get("built"))
     photo = cmd in ("turntable", "render_commit", "screenshot") and bool(resp.get("ok"))
-    TRACK.end(now, agent if isinstance(agent, str) else None, changed, photo)
-    if cmd in TOUCHES_SCENE:
-        _new_shape()
-        _which_model(now, changed, before)
-    TRACK.cut = None  # between commands
-    if not TRACK.id:
-        return
-    if cmd in TOUCHES_SCENE:
-        TRACK.names = _names() or TRACK.names  # an emptied scene: what is built next is compared with what was here
-        TRACK.objects = len(bpy.data.objects)
-        TRACK.tris = sum((i.get("stats") or {}).get("faces") or 0 for i in AGENT_INFO.values()) or TRACK.tris
+    agent, lease = agent if isinstance(agent, str) else None, _lease_n(req.get("token"))
     with LOCK:
-        since = TRACK.spans[0][0] if TRACK.spans else now  # what was before belongs to the model that was here then
-        TRACK.events = [e for e in HISTORY if (e.get("at") or 0) >= since]
-        for a, i in AGENT_INFO.items():
-            if AGENT_LAST.get(a, 0) >= since:
-                TRACK.agents[a] = {"task": i.get("task"), "step": i.get("step")}
-        if isinstance(agent, str) and agent:
-            TRACK.agents[agent] = TRACK.agents.pop(agent, {})  # the last one to work comes last
-    if not TRACK.title:
-        TRACK.title = _history.title_of(next((v["task"] for v in TRACK.agents.values() if v.get("task")), None)) or None
+        TRACK.events = list(HISTORY)
+        TRACK.tasks = {a: {"task": i.get("task"), "step": i.get("step")} for a, i in AGENT_INFO.items()}
+    if cmd in TOUCHES_SCENE and STATUS.get("touched"):
+        _observe(now, lease, agent)
     pic, base = STATUS.get("picture"), os.path.join(os.path.abspath(ARGS["state"]), "renders") + os.sep
     if pic and os.path.normcase(os.path.abspath(pic["file"])).startswith(os.path.normcase(base)):
         pic = {"at": pic["at"], "file": os.path.abspath(pic["file"])[len(base):].replace("\\", "/")}
-        if pic != TRACK.picture:  # photos are rare: on disk at once
-            TRACK.picture, TRACK.saved_at = pic, 0.0
-            TRACK.pics = TRACK.pics[-19:] + [pic]
+        if pic not in TRACK.pics[-1:]:  # photos are rare: on disk at once
+            TRACK.pics, TRACK.saved_at = TRACK.pics[-59:] + [pic], 0.0
+    TRACK.end(now, agent, changed, photo, lease)
+    if cmd in TOUCHES_SCENE:
+        _new_shape()
+        _told()
 
 
 def _leave():
@@ -4299,7 +4270,8 @@ def _leave():
     if TRACK:
         with contextlib.suppress(Exception):
             TRACK.stop(time.time(), "closed")
-            _keep_model(True, leaving=True)
+            if TRACK.sure or not os.path.exists(os.path.join(_history.folder(ARGS["state"], TRACK.id or "-"), "model.zip")):  # what may be another model leaves it alone
+                _keep_model(True, leaving=True)
             TRACK.save(time.time(), force=True, patient=True)
 
 
@@ -4311,9 +4283,9 @@ def _keep_model(nobody, leaving=False):
     now, busy = time.time(), KEEP["thread"] is not None and KEEP["thread"].is_alive()
     if not leaving:
         pic = (STATUS.get("picture") or {}).get("at") or 0
-        due = STATUS.get("saved_at", 0) > KEEP["at"] and now - KEEP["at"] > 20 * KEEP["cost"]
-        due = due or pic > KEEP["at"] and now - KEEP["at"] > max(120.0, 20 * KEEP["cost"]) and not STATUS.get("gone_at")  # perhaps the next model already
-        if busy or not (nobody or due) or now < KEEP.get("again", 0):
+        due = STATUS.get("saved_at", 0) > KEEP["at"] and (now - KEEP["at"] > 20 * KEEP["cost"] or KEEP.get("id") != TRACK.id)
+        due = due or pic > KEEP["at"] and now - KEEP["at"] > max(120.0, 20 * KEEP["cost"])
+        if busy or not (nobody or due) or not TRACK.sure or now < KEEP.get("again", 0):
             return
         if LIVE["rendering"] or LIVE["loading"]:
             return
@@ -4355,9 +4327,9 @@ def _keep_model(nobody, leaving=False):
                 KEEP["dirty"] = KEEP["late"] < 2
             return
         ids = mod.blob_ids(manifest)
-        TRACK.tris, TRACK.objects = manifest["tris"], len(manifest["nodes"])
-        KEEP.update(dirty=False, at=now, cost=time.perf_counter() - t0)
-        TRACK.dirty = True
+        TRACK.log.now.tris, TRACK.log.now.count = manifest["tris"], len(manifest["nodes"])
+        KEEP.update(dirty=False, at=now, cost=time.perf_counter() - t0, id=TRACK.id)
+        TRACK.changed()
         KEEP["thread"] = threading.Thread(target=_write_model, args=(TRACK.id, manifest, ids, got), daemon=True)
         KEEP["thread"].start()
         if leaving:
@@ -4519,8 +4491,12 @@ def _autosave(force=False):
         os.makedirs(d, exist_ok=True)
         try:
             lost = _save_images(path)[1]  # first: see its docstring
+            with contextlib.suppress(Exception):
+                _settle()
         except Exception as e:
             lost = [f"{type(e).__name__}: {e}"]
+        finally:
+            UNSEEN["images"] = None
         if lost:
             error = "painted images are not in the autosave: " + "; ".join(lost[:4])
         _stamp(d)
@@ -4537,7 +4513,7 @@ def _autosave(force=False):
             with contextlib.suppress(OSError):
                 os.remove(f)
     finally:
-        STATUS.update(saving=False, last_autosave=time.time(), last_save_s=time.perf_counter() - t_save)
+        STATUS.update(saving=False, soon=False, last_autosave=time.time(), last_save_s=time.perf_counter() - t_save)
     if error:  # a full disk: try again later and later, never in a loop
         STATUS["save_wait"] = min(max(30.0, 2 * STATUS.get("save_wait", 0.0)), 600.0)
         print(f"[hub-worker] {error}", flush=True)
@@ -4604,14 +4580,14 @@ def _status(app=False):
                     "progress": LIVE.get("progress"), "agent_last": dict(AGENT_LAST), "started": STATUS["started"],
                     "last_activity": STATUS["last_activity"]}
             if TRACK and TRACK.id:
-                more["model"] = {"id": TRACK.id, "title": TRACK.title, "n": TRACK.n, "born": TRACK.born or TRACK.first, "work": TRACK.work(STATUS["busy_deadline"])}
+                more["model"] = {"id": TRACK.id, "title": TRACK.title, "n": TRACK.n, "born": TRACK.born, "work": TRACK.work(STATUS["busy_deadline"])}
     return {**more, "name": ARGS["name"], "pid": os.getpid(), "port": ARGS["port"], "worker": VERSION,
             "file": STATUS["file"], "gui": STATUS["gui"], "rss_mb": rss, "peak_mb": peak, "busy": STATUS["busy"],
             "busy_s": round(time.time() - STATUS["busy_since"], 1) if STATUS["busy_since"] else None,
             "busy_overdue_s": round(time.time() - STATUS["busy_deadline"], 1) if STATUS["busy"] and STATUS["busy_deadline"] else None,
             "queue": JOBS.qsize(), "participants": parts, "agents": agents, "owners": owners, "key_reissues": reissues,
             "modules": _modules_view(),
-            "agents_info": _agents_info_view(), "labels": STATUS["labels"], "saved": STATUS["saved"],
+            "agents_info": _agents_info_view(), "labels": STATUS["labels"], **{k: STATUS.get(k) or {} for k in ("saved", "vouched", "maybe")},
             "overlay": _overlay_lines(),
             "commands": STATUS["commands"], "objects": STATUS["objects"], "autosave": STATUS["autosave_path"],
             "live_redraws": LIVE["count"], "live_ops_hooked": bool(LIVE.get("ops_hooked")),
@@ -4704,6 +4680,19 @@ def _serve(sock):
         threading.Thread(target=_client, args=(conn,), daemon=True).start()
 
 
+def _booted(path):
+    """Opened with a file: one of an agent, or an autosave of the Blender that this one goes on from."""
+    at, inner, m, objs = os.path.getmtime(path), _in_autosave(path), _read_mark(bpy.context.scene), _things()
+    if m is None and inner:  # an autosave of an older version
+        d = os.path.dirname(path)
+        mid = (_history.load(os.path.join(d, "model.json")) or {}).get("id") or _history.old_id(d)
+        m = {"mid": mid, "s": 0.0, "n": 0, "born": None} if mid else None
+    log = STATUS.pop("log", None)
+    if not (inner and log and TRACK.load(log, m, objs, at)):
+        TRACK.opened(time.time(), path, at, m, objs, None, False, inner)
+    _told()
+
+
 def main():
     global RUNNING
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -4719,13 +4708,6 @@ def main():
     threading.Thread(target=_watchdog, daemon=True).start()
     _load_keys()  # before anything writes that file again
     STATUS["file"] = bpy.data.filepath or None
-    if bpy.data.filepath:
-        with contextlib.suppress(OSError):  # a restart: files saved before this autosave was made hold no more than it does
-            at = os.path.getmtime(bpy.data.filepath)
-            STATUS["saved"] = {k: v for k, v in (STATUS.pop("before", None) or {}).items() if v <= at}
-            if os.path.normcase(STATUS.get("last_file") or "") not in STATUS["saved"]:
-                STATUS["last_file"] = None
-        _note_file(os.path.abspath(bpy.data.filepath))
     if not bpy.data.filepath:  # no .blend: empty scene (the factory Cube/Camera/Light would become "base")
         for coll in (bpy.data.objects, bpy.data.meshes, bpy.data.cameras, bpy.data.lights):
             for idb in list(coll):
@@ -4741,11 +4723,15 @@ def main():
     if ARGS["role"] != "render":
         global TRACK
         with contextlib.suppress(Exception):
-            TRACK = _history.Track(ARGS["state"], ARGS["name"], os.getpid(), time.time())
-            _identify()
+            TRACK = _track.Track(ARGS["state"], ARGS["name"], os.getpid(), time.time())
+            if bpy.data.filepath:
+                _booted(os.path.abspath(bpy.data.filepath))
             threading.Thread(target=_track_ticks, daemon=True).start()
         for name, h in (("save_pre", _save_pre), ("save_post", _save_post), ("load_post", _load_post), ("depsgraph_update_post", _touched)):
             getattr(bpy.app.handlers, name).append(h)
+        for op in ("EXPORT_SCENE_OT_fbx", "EXPORT_SCENE_OT_gltf"):
+            _quiet_exporter(getattr(bpy.types, op, None))
+    STATUS["objects"] = len(bpy.data.objects)
     BOOT_HANDLERS.update(id(h) for h in _handlers())
     if bpy.app.background and ARGS["role"] != "render":
         # Blender creates its undo stack only with a window, and sculpt operators crash without one
@@ -4926,6 +4912,8 @@ def _gui_start(sock):
                 if (u.is_updated_geometry or u.is_updated_transform
                         or isinstance(u.id, (bpy.types.Material, bpy.types.Collection))):
                     STATUS["dirty"] = True
+                    if not STATUS["busy"]:
+                        STATUS["hand_at"] = time.time()
                     return
         bpy.app.handlers.depsgraph_update_post.append(_user_edit)
 
@@ -4981,7 +4969,7 @@ def _gui_start(sock):
         except Exception:
             traceback.print_exc()
         gap = max(GUI_AUTOSAVE_S, 5.0 * STATUS.get("last_save_s", 0.0), STATUS.get("save_wait", 0.0))  # heavy scene: save less often
-        if ARGS["autosave"] > 0 and STATUS["dirty"] and time.time() - (STATUS["last_autosave"] or 0) > gap:
+        if ARGS["autosave"] > 0 and STATUS["dirty"] and (STATUS.get("soon") or time.time() - (STATUS["last_autosave"] or 0) > gap):
             with contextlib.suppress(Exception):
                 _autosave()
         if OVERLAY and time.time() - STATUS.get("overlay_drawn", 0) > 1.0:  # clocks in the panel tick once a second
@@ -5030,7 +5018,7 @@ def _loop_once(block=True):
         now = time.time()
         _publish()
         gap = max(ARGS["autosave"], 5.0 * STATUS.get("last_save_s", 0.0), STATUS.get("save_wait", 0.0))  # heavy scene: save less often
-        if ARGS["autosave"] > 0 and STATUS["dirty"] and now - (STATUS["last_autosave"] or 0) > gap:
+        if ARGS["autosave"] > 0 and STATUS["dirty"] and (STATUS.get("soon") or now - (STATUS["last_autosave"] or 0) > gap):
             _autosave()
         _gc_leases()
         with LOCK:
@@ -5048,8 +5036,7 @@ def _loop_once(block=True):
         if ARGS["role"] == "render" and _rss_mb()[0] > RENDER_MAX_MB:  # nothing queued: give the memory back
             RUNNING = False
             return
-        # the last autosave tells when the user last changed something by hand in a window
-        used = max(STATUS["last_activity"], STATUS["last_autosave"] or 0)
+        used = max(STATUS["last_activity"], STATUS.get("hand_at") or 0)
         if ARGS["idle"] > 0 and nobody and now - used > ARGS["idle"] and not (STATUS["gui"] and _in_front()):
             print(f"[hub-worker] {ARGS['name']} idle for {ARGS['idle']}s: saving and exiting", flush=True)
             _autosave(force=True)  # also when nothing changed: it was opened from somewhere else, or a file is newer
@@ -5062,7 +5049,7 @@ def _loop_once(block=True):
     t0 = time.perf_counter()
     token = req.get("token")
     STATUS.update(busy=req.get("cmd"), busy_since=time.time(), busy_token=token, last_activity=time.time())
-    STATUS.update(just_changed=None, touched=False, built=None)
+    STATUS.update(just_changed=None, touched=False, built=None, loaded=None, settled=False)
     tracked = False
     with contextlib.suppress(Exception):
         tracked = _track_begin(req)

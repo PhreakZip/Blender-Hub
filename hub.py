@@ -142,11 +142,13 @@ def gui_default():
     return GUI_DEFAULT not in _FALSE if GUI_DEFAULT else not app_installed()
 
 
-def _as_opened(st, blend):
-    """Is this file still the one this worker opened or saved? One that somebody wrote since then is not what is open there."""
+def _as_opened(st, blend, named=False, where=None):
+    """Is this file still the one this worker opened or saved? One that somebody wrote since then is not what is open there.
+    named: the label is the one of that work too, so what was built anew after the save and is not saved yet counts as well."""
     with contextlib.suppress(OSError):
         path = os.path.abspath(blend)
-        return abs(os.path.getmtime(path) - (st.get("saved") or {}).get(os.path.normcase(path), 0)) < 0.01
+        have = (st.get(where) or {}) if where else {**(st.get("saved") or {}), **((st.get("vouched") or {}) if named else {})}
+        return abs(os.path.getmtime(path) - have.get(os.path.normcase(path), 0)) < 0.01
     return False
 
 
@@ -608,10 +610,18 @@ class Hub:
         if not w:
             if _blends(os.path.join(STATE_DIR, "autosave", str(name))):
                 raise KeyError(f"{name} is closed, its work is saved: hub_acquire with the same label, or hub_restart_worker(name={name!r})")
+            if self._ended_empty(name):  # what is in the archives under this name is the work of others
+                raise KeyError(f"the Blender of {name} ended before anything was saved: hub_acquire again")
             rec = next((r for r in reversed(_read_recycled()) if r["name"] == name), None)
             raise KeyError(f"{name} is closed, its work is saved: hub_acquire with the same label, or hub_restore_archive(archive={rec['archived']!r})" if rec
                            else f"worker does not exist: {name}")
         return w
+
+    @staticmethod
+    def _ended_empty(name):
+        """The last Blender with this name left no autosave. Its folder is made when it starts, and moves away with its work."""
+        d = os.path.join(STATE_DIR, "autosave", str(name))
+        return os.path.exists(_meta_path(d)) and not _blends(d)
 
     def _gone(self, name, w):
         """No answer: when its Blender closed meanwhile, say so and how to go on, not what the socket says."""
@@ -815,7 +825,7 @@ class Hub:
         auto = files[-1] if files else None
         prev = (w or {}).get("recycled_from")
         self.workers(clean=True)
-        if not w and not auto and any(r["name"] == name for r in _read_recycled()):
+        if not w and not auto and not self._ended_empty(name) and any(r["name"] == name for r in _read_recycled()):
             self._w(name)  # its work is in an archive: say which instead of opening an empty one
         if gui is None:
             gui = (w or {}).get("gui")
@@ -910,12 +920,8 @@ class Hub:
                 continue
             if bool(st.get("gui")) != bool(gui):
                 continue  # asked for a window and this one is background (or vice versa)
-            if st.get("participants") or st.get("owners"):
-                continue  # busy, or someone's work is in the scene ("dirty" worker): do not hand it out
-            if blend and (os.path.normcase(st.get("file") or "") != os.path.normcase(os.path.abspath(blend)) or not _as_opened(st, blend)):
-                continue
-            if not blend and st.get("file"):
-                continue
+            if blend or st.get("participants") or st.get("objects") or st.get("file"):
+                continue  # busy, or something is in it: only resume() may say whose that is
             r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
             if r.get("ok"):
                 return dict(r["result"], reused=True)
@@ -948,6 +954,8 @@ class Hub:
                     raise
                 r = self.call(name, "lease", mode=mode, label=label, ttl=ttl, blend=blend)
                 if not r.get("ok"):
+                    if "worker in use" in str(r.get("error")) or "exclusive mode" in str(r.get("error")):
+                        continue  # another session saw it a moment before
                     raise RuntimeError(r.get("error"))
                 return dict(r["result"], reused=False)
         raise RuntimeError("no free name")
@@ -961,14 +969,15 @@ class Hub:
         want, found, free, booting = "" if _is_generic(label) else _work_name(label)[:150], [], {}, set()  # "model", "test"...: whose?
 
         def is_same(labels, st):  # a worker keeps the first 200 letters of a label
-            return _as_opened(st, blend) if blend else bool(want) and want in (_work_name(x)[:150] for x in labels)
+            named = bool(want) and want in (_work_name(x)[:150] for x in labels)
+            return _as_opened(st, blend, named) if blend else named
         for name in sorted(self.workers(clean=True)):
             try:
                 st = self.status(name)
             except Exception:
                 booting.add(name)
                 continue
-            if not (st.get("owners") or st.get("saved")):
+            if not (st.get("saved") or st.get("objects")):
                 continue
             labels = st.get("labels") or []
             same = is_same(labels, st)
@@ -976,7 +985,9 @@ class Hub:
                 if same:
                     free[None] = name
                 continue
-            free[name] = labels[-1][:60] if labels else ", ".join(sorted(set((st.get("owners") or {}).values()))) or "no label"
+            free[name] = labels[-1][:60] if labels else os.path.basename(list(st.get("saved") or [""])[-1]) or ", ".join(sorted(set((st.get("owners") or {}).values()))) or "no label"
+            if blend and not same and _as_opened(st, blend, where="maybe"):
+                free[name] += f" (may be newer than {os.path.basename(blend)})"
             if same:
                 found.append((st.get("idle_s") or 0, name, st))
         for _, name, st in sorted(found, key=lambda f: f[:2]):
@@ -1311,11 +1322,17 @@ class Hub:
         try:
             r = conn.call(req)
             err = r.get("error") or ""
-            if not r.get("ok") and "requires a valid lease token" in err and w.get("recycled_from"):
-                # unknown token on the REPLACEMENT of a recycled worker: it probably belonged to the old process
+            if not r.get("ok") and "requires a valid lease token" in err:
+                # a token this Blender never gave: whose is it, and where is that work now?
+                was, path = self._work_of(req.get("token")) if req.get("token") else (None, None)
+                at = os.path.dirname(path) if path and was != name else w.get("recycled_from")
                 rec = next((x for x in reversed(_read_recycled())
-                            if os.path.normcase(x["archived"]) == os.path.normcase(w["recycled_from"])), None)
-                if rec:
+                            if at and os.path.normcase(x["archived"]) == os.path.normcase(at)), None)
+                if was and was != name and (was in self.workers() or not rec or rec.get("reason")):
+                    where = (f"is open again as {was}" if was in self.workers() else
+                             f"is saved in {at}: hub_acquire with the same label opens it" + (f", or hub_restore_archive({at!r})" if rec else ""))
+                    r["error"] = err + f" | your Blender was closed and {name} belongs to other work now; yours {where}"
+                elif rec:
                     r["recycled"] = rec
                     r["error"] = (err + f" | worker {name} was RECYCLED at {rec['at']} (pool full) and the work of "
                                   f"{rec['agents']} was archived in {rec['archived']}: use hub_restore_archive"

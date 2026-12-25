@@ -1,0 +1,442 @@
+"""Which model is in a Blender, and what may be handed out. Pure: no bpy, no clock, no disk (a `book` answers what the history knows).
+
+Facts go in (lease, seen, opened, saving, saved, part); two questions come out:
+    who()    whose time is each chapter?          an unsure link counts as THE SAME model
+    holds()  what may lead somebody to this scene? an unsure link counts as ANOTHER one
+"""
+import os
+import re
+
+import history as H   # clean, work_name, related, is_generic, own_names, title_of, new_id
+
+# Words of a file name that tell a stage or a place, not a model.
+STAGE = set("blockout block blocking blocks wip draft sketch rough scratch final low high lowpoly highpoly game export exports exported out output outputs clean "
+            "cleaned fixed old copy backup bak save saved saves latest current template empty start untitled default file files blend blends blender scene scenes "
+            "base studio starter setup asset assets model models modelo modelos mesh meshes render renders source src work working test teste tests tmp temp desktop documents downloads "
+            "rascunho copia bloco blocagem cena novo new version versao r rev".split())
+STAGE |= set(H.work_name(os.path.basename(os.path.expanduser("~"))).split())      # C:/Users/<name>/model.blend
+TASK = STAGE | set("fix fixes review revisao rebuild redo update improve".split())
+STUDIO = {"CAMERA", "LIGHT", "LIGHT_PROBE", "SPEAKER"}      # the worker leaves these out of `objs` when anything else is there
+
+
+# ------------------------------------------------------------ names
+def words(text, drop=STAGE):
+    return {w for w in H.work_name(text).split() if w not in drop and not re.fullmatch(r"v?\d+", w)}
+
+
+def stem(path):
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def file_name(path):
+    """What a file is called after: its name, or its folder when that says nothing (barn/model.blend). "" = says nothing."""
+    for s in (stem(path), os.path.basename(os.path.dirname(path))):
+        if words(s):
+            return s
+    return ""
+
+
+def same_file_name(a, b):
+    """castle, castle_v2, Castle final 3: one work. A name that says nothing contradicts nothing."""
+    a, b = words(a), words(b)
+    return a <= b or b <= a
+
+
+def siblings(a, b):
+    """house_red, house_blue: variants of one design, each a model."""
+    a, b = words(a), words(b)
+    return bool(a & b) and not (a <= b or b <= a)
+
+
+def elsewhere(label, names):
+    """The label is the name of other work than what these names tell."""
+    names = [n for n in names if n and not H.is_generic(n)]
+    return bool(label) and not H.is_generic(label) and bool(names) and not any(H.related(n, label) for n in names)
+
+
+def names_it(label, name):
+    """The label is the name of this very thing: nothing in it that the name does not say ("golem r2", "golem final" for golem)."""
+    a, b = words(label, TASK), words(name)
+    return bool(a) and bool(b) and a <= b
+
+
+def same_parts(new, old):
+    new, old = H.own_names(new), H.own_names(old)
+    both = new & old
+    if len(both) >= 2 and both in (new, old):                 # all of the smaller one is in the other: more was added, or taken away
+        return True
+    return len(both) >= 3 and len(both) * 2 > max(len(new), len(old)) or bool(both) and new == old   # a floor and a rig in common are not a work
+
+
+# ------------------------------------------------------------ facts
+class Obj:
+    def __init__(self, **k):
+        self.__dict__.update(k)
+
+    def __repr__(self):
+        return str(self.__dict__)
+
+
+class Log:
+    """One Blender. `book`: owner(path) -> id; names(id) -> [titles and labels]; files(id) -> [base names]; real(id) -> id;
+    find(names of the work, parts, agent, now) -> (id or None, sure)."""
+
+    def __init__(self, book):
+        self.book, self.leases, self.chapters = book, [], []
+
+    @property
+    def now(self):
+        return self.chapters[-1] if self.chapters else None
+
+    # ---- facts
+    def lease(self, at, label=None, asked=None, live=()):
+        """live: numbers of the leases that are alive. Returns the number of this one."""
+        n, about = len(self.leases), False
+        if self.now and not self.now.empty and self.now.have:     # it came for what is here
+            about = bool(label) and H.work_name(label) in {H.work_name(x) for x in self.holds().labels}
+        self.leases.append(Obj(at=at, label=label, asked=asked and key(asked), about=about, company=bool(live), names=self.now and list(self.now.names)))
+        for i in live:
+            self.leases[i].company = True
+        if self.now and self.now.lease is None:   # opened for it
+            self.now.lease = n
+        return n
+
+    def chapter(self, start, how, lease, **k):
+        c = Obj(own=H.new_id(), start=start, how=how, lease=lease, by=[], names=[], made=[], gone=[], left=set(), anchor=set(), have={}, last=[], empty=None, empty_by=None, clean=True, files=[],
+                parts={}, mark=None, forked=None, sealed=None, sure=None, guess=None, moved=False, since=None, changed_at=None, id=None, link=None, not_about=set(), kept=False, weak=False)
+        c.__dict__.update(k)
+        self.chapters.append(c)
+        return c
+
+    def seen(self, now, objs, cut, lease, agent=None):
+        """After a command that changed something, and before every save inside one. objs: {uid: name}. cut: where a new chapter
+        would begin: the command, or the last save inside it, or the lease when this is the first thing it does."""
+        c = self.now
+        new = {u: n for u, n in objs.items() if not c or u not in c.anchor}
+        if not objs:
+            if c and c.have:
+                c.empty, c.empty_by = (cut, lease) if c.empty is None else (c.empty, c.empty_by)
+                c.moved, c.changed_at = True, now
+            return self.who()
+        if c and c.empty is not None and set(objs) & c.anchor:   # undone
+            c.empty = None
+        left = {u for u in c.anchor if u in objs} if c else set()
+        if c is None or not c.anchor or c.empty is not None or new and len(left) * 2 <= len(c.anchor):
+            clean = c is None or c.empty is not None or not set(c.have) & set(objs)
+            if c is None or c.empty is not None and c.empty_by != lease:   # who only cleared it away did it for the model that was there
+                start = cut
+            elif c.empty is not None:
+                start = c.empty
+            else:                                                 # replaced at once, or bit by bit since the last save
+                start = cut if clean or c.since is None else c.since
+            old = c
+            c = self.chapter(start, "built", lease, clean=clean, anchor=set(objs), left=left,
+                             gone=[] if old is None else [n for u, n in old.have.items() if u not in objs] or old.names)
+            if old is not None and not old.anchor and not old.files:   # nothing ever was there
+                self.chapters.remove(old)
+        c.have, c.names, c.moved, c.changed_at = dict(objs), list(objs.values()), True, now
+        c.made = [n for u, n in objs.items() if u not in c.left]
+        c.since = cut if c.since is None else c.since
+        if lease is not None:
+            c.by += [lease] if lease not in c.by else []
+        c.sure, c.guess = self.recognize(c, agent, now)
+        return self.who()
+
+    def opened(self, now, path, mtime, mark, objs, cut, lease, user=False, inner=False, agent=None):
+        """load_post, boot. inner: one of the hub's own autosaves. An empty file says nothing about a model."""
+        c = self.chapter(cut, "user" if user else "opened", None if user else lease, mark=self.book.real(mark) if mark and objs else None,
+                         anchor=set(objs), have=dict(objs), names=list(objs.values()))
+        if not inner:
+            c.files = [Obj(path=key(path), full=path, at=now, kind="open", lease=lease, moved=True, mtime=mtime)]
+        return self.who()
+
+    def undone(self, now, mark, objs, cut, lease):
+        """The scene suddenly carries the mark of an earlier chapter (Ctrl+Z over the border)."""
+        self.chapter(cut, "opened", lease, mark=self.book.real(mark), anchor=set(objs), have=dict(objs), names=list(objs.values()))
+        return self.who()
+
+    def part(self, now, mid, mine):
+        """A marked collection came in. mine: the label of the lease is its very name."""
+        c = self.now
+        c.parts[mid] = now
+        if mine and len(c.parts) == 1 and not c.sealed and not c.mark:
+            c.sure = mid
+        return self.who()
+
+    def saving(self, now, path, lease, export=False, agent=None):
+        """save_pre. Returns the id that goes into the file. Everything about models that change hands is here."""
+        c = self.now
+        if c is None or c.empty is not None:                # an empty scene is saved: the file is remembered, no model yet
+            c = self.chapter(now if c is None else c.empty, "built", lease, moved=True)
+        me, k, L = self.leases[lease] if lease is not None else None, key(path), self.label(lease)
+        f = Obj(path=k, full=path, at=now, kind="export" if export else "save", lease=lease, moved=c.moved, mtime=None)
+        if (c.sealed or c.mark or me and c.start < me.at) and not self.knows(c.id, path):   # it was a model before this lease or this save
+            owner = self.book.owner(k)
+            told = self.names(c.id, but=lease)
+            if elsewhere(L, told) and (H.related(L, file_name(path)) or owner and owner != c.id and any(H.related(L, n) for n in self.book.names(owner))):
+                if me.company:                               # others work on what is here: only the file is another model
+                    f.kind, f.as_ = "foreign", owner or H.new_id()
+                    c.files.append(f)
+                    return f.as_
+                if c.start < me.at:                          # the work since this lease began goes along
+                    names, c.names = c.names, me.names or c.names
+                    c = self.chapter(me.at, "fork", lease, anchor=c.anchor, have=c.have, names=names, by=[lease], changed_at=c.changed_at, forked=c.id, clean=False)
+                else:
+                    c.forked, c.mark, c.sealed, c.files, c.how = c.id, None, None, [], "fork"
+                c.sure, c.guess = self.recognize(c, agent, now, [L, file_name(path)])
+        c.files.append(f)
+        if not c.sealed and not c.mark and not c.forked:
+            c.sure, c.guess = self.recognize(c, agent, now)
+        self.who()
+        if c.names:                                          # sealed: from now on this id is in a file
+            c.sealed, c.last = c.id, list(c.names)
+            for x in self.chapters:
+                x.kept = True
+        c.anchor, c.since = set(c.have), None
+        return c.id
+
+    def saved(self, now, mtime):
+        """save_post: it is on disk. Until here nobody may be led to it."""
+        c = self.now
+        f = c.files[-1]
+        f.mtime = mtime
+        if f.kind == "save":
+            c.moved = False
+        return f
+
+    # ---- help
+    def label(self, n):
+        return self.leases[n].label if n is not None else None
+
+    def names(self, mid, but=None, upto=None):
+        """What a model is called: title and labels of its earlier sessions, labels and files of its chapters here (without what the lease `but` said)."""
+        out = list(self.book.names(mid))
+        for c in self.chapters[:upto]:
+            if c.id == mid:
+                out += [self.label(n) for n in dict.fromkeys(([c.lease] if c.lease is not None else []) + c.by) if n != but and self.told(n, c)]
+                out += [file_name(f.full) for f in c.files if f.kind in ("save", "open") and f.lease != but]
+        return [x for x in out if x]
+
+    def told(self, n, c):
+        """Does the label of this lease speak of this chapter? Not when it is the name of what the lease worked on before."""
+        L = self.label(n)
+        return bool(L) and n not in c.not_about
+
+    def knows(self, mid, path):
+        """A file of the model itself."""
+        k = key(path)
+        return self.book.owner(k) == mid or os.path.basename(k) in {x.lower() for x in self.book.files(mid)} and self.book.owner(k) is None \
+            or any(f.path == k and f.kind == "save" for c in self.chapters if c.id == mid for f in c.files)
+
+    def recognize(self, c, agent, now, names=None):
+        names = names or [self.label(n) for n in c.by[-1:] or [c.lease]] + [file_name(f.full) for f in c.files if f.kind != "open"]
+        mid, sure = self.book.find([n for n in names if n and not H.is_generic(n)], c.names, agent, now)
+        return (c.sure or (mid if sure else None)), (None if sure else mid)    # surely recognized once: stays
+
+    # ---- the link between two chapters
+    def line(self, i):
+        """The chapters before i that were one work as far as is known, oldest first."""
+        j = i - 1
+        while j > 0 and self.chapters[j].link != "other":
+            j -= 1
+        return self.chapters[max(j, 0):i]
+
+    def link_of(self, line, b):
+        """same | other | unsure: is chapter b the work of the chapters before it, built again? Only from what happened here."""
+        a, b.weak = line[-1], False
+        L, me = self.label(b.by[-1] if b.by else b.lease), self.leases[b.by[-1] if b.by else b.lease] if (b.by or b.lease is not None) else None
+        if b.how == "user":
+            return "same" if b.mark and b.mark == a.id else "other"
+        if b.how == "fork":
+            return "other"
+        if b.mark:
+            return "same" if b.mark == a.id else "other"
+        told = [self.label(n) for c in line for n in c.by if self.told(n, c) and n != (b.by[-1] if b.by else b.lease)] + self.book.names(a.id)
+        told += [file_name(f.full) for c in line for f in c.files if f.kind != "foreign" and (f.lease is None or f.lease != (b.by[-1] if b.by else b.lease))]
+        olds = [f for c in line for f in c.files if f.kind != "foreign"]
+        news = [f for f in b.files if f.kind != "foreign"]
+        kept = next((c for c in reversed(line) if c.sealed), a)   # what was saved last
+        again = same_parts(b.made or b.names, b.gone or a.names) and (kept is a or same_parts(a.names, kept.last)) or same_parts(b.names, kept.last)
+        # 1. the same file
+        if {f.path for f in news} & {f.path for f in olds if f.kind != "export"}:
+            return "same"
+        if news:
+            new, old = file_name(news[-1].full), [file_name(f.full) for f in olds]
+            # 2. label and file agree on a name that is not this work's
+            if elsewhere(L, told) and H.related(L, new):
+                return "other"
+            if olds and words(new) and any(words(o) for o in old):
+                old = [o for o in old if words(o)]
+                # 3. files of one work, or steps towards the one the label names
+                if any(same_file_name(new, o) for o in old) or H.related(L or "", new) and not any(H.related(L, o) for o in old) and not any(self.leases.index(me) in c.not_about for c in line):
+                    return "same"
+                # 4. another name: another model, unless it is the same thing under a name that has nothing to do with the first
+                return "same" if again and not any(siblings(new, o) for o in old) else "other"
+        # 5. only the label and the parts tell
+        if again:
+            return "same"
+        old = [file_name(f.full) for f in olds]
+        if elsewhere(L, told):
+            about = me and (me.asked in {f.path for f in olds} or any(f.kind == "open" and self.leases.index(me) == f.lease for f in olds))
+            return "other" if b.clean and not about else "unsure"
+        if not olds:
+            return "same" if L and not H.is_generic(L) else "unsure"
+        named = any(names_it(L or "", o) for o in old)
+        b.weak = named and any(c.last or c.how == "opened" for c in line)   # only the label vouches: enough for the time, not for the file alone
+        return "same" if named else "unsure"
+
+    # ---- question 1: whose time is it?
+    def who(self):
+        """Every chapter -> its model. Evaluated again after every fact; a chapter that was saved keeps its id."""
+        for i, b in enumerate(self.chapters):
+            a = self.chapters[i - 1] if i else None
+            if b.kept:                                            # decided for good: something was saved since
+                continue
+            b.link = self.link_of(self.line(i), b) if a is not None else None
+            b.id = b.sealed or self.decide(i, a, b)
+            if a is not None and b.id != a.id:
+                b.link = "other"
+        was = None                                                # the link that b had before it was moved in this pass
+        for i in range(len(self.chapters) - 1, 0, -1):            # tries that were never saved belong to what was saved or opened next ...
+            a, b = self.chapters[i - 1], self.chapters[i]
+            if a.kept:
+                break
+            if a.sealed or a.files or a.how != "built" or b.how == "user":
+                was = None
+                continue
+            line = self.line(i - 1) if i > 1 and a.link != "other" else []
+            saved = next((c for c in reversed(line) if c.sealed), None)
+            again = saved and same_parts(a.names, saved.last) and not same_parts(a.names, b.names)   # ... unless they were the last thing once more
+            if b.mark:                                            # begun by hand under its name, or with its parts
+                mine = same_parts(a.names, b.names) or a.id == a.own and any(H.related(self.label(a.by[-1]) or "", n) for n in self.book.names(b.id))
+            else:
+                mine = not again if b.files or was in ("same", "unsure") else False
+            if not mine:
+                was = None
+                continue
+            was, a.id, a.link, b.link, b.weak = a.link, b.id, a.link and "other", "same", False
+        for i, b in enumerate(self.chapters):                     # a label that names what the lease did before says nothing here
+            a = self.chapters[i - 1] if i else None
+            if b.kept or a is None:
+                continue
+            own = [file_name(f.full) for f in b.files] + self.book.names(b.id)
+            b.not_about = {n for n in {*b.by, b.lease} - {None} if (n in a.not_about or (self.leases[n].at < b.start or self.leases[n].about or self.leases[n].asked in {f.path for f in a.files}) and b.link == "other" and any(H.related(self.label(n) or "", x) for x in [self.title(a.id, i + 1) or "", *(file_name(f.full) for f in a.files)]))
+                           and not any(H.related(self.label(n) or "", x) for x in own if x)}
+        return self.now and self.now.id
+
+    def decide(self, i, a, b):
+        if b.mark:                                                # its file says so ...
+            f = next((f for f in b.files if f.kind == "open"), None)
+            L = self.label(b.lease)
+            if f and L and not self.knows(b.mark, f.full) and elsewhere(L, self.book.names(b.mark)) and H.related(L, file_name(f.full)):
+                b.forked = b.mark                                 # ... but label and file name agree that this copy is something else
+                return self.book.owner(f.path) or b.sure or b.own
+            return b.mark
+        for f in reversed(b.files):                               # a file has one model
+            owner = f.kind != "foreign" and f.kind != "export" and self.book.owner(f.path)
+            if owner and not b.forked and self.connected(owner, f, b):
+                return owner
+        for p in reversed(self.chapters[:i]):                     # made again after something else
+            if not b.forked and p is not a and p.id and not b.files and same_parts(b.made, p.names):
+                return p.id
+        if b.link == "same":
+            return a.id
+        guess = b.guess if not any(p.id == b.guess for p in self.chapters[:i]) else None   # what happened here says more than a guess
+        return b.sure or (a.id if b.link == "unsure" else None) or guess or b.own
+
+    def connected(self, owner, f, b):
+        """The same path is the same model, unless it is a place where everything is saved (out/model.blend)."""
+        L, told = self.label(f.lease), self.book.names(owner)
+        return bool(file_name(f.full)) or not elsewhere(L, told) or same_parts(b.names, self.book.parts(owner)) \
+            or f.kind == "open" or self.leases[f.lease].asked == f.path
+
+    def title(self, mid, upto=None):
+        """The first one stays. A label that several models of this Blender share, and that is not its file's name, is the name of a set."""
+        old = self.book.title(mid)
+        if old:
+            return old
+        mine = [c for c in self.chapters[:upto] if c.id == mid]
+        files = [file_name(f.full) for c in mine for f in c.files if f.kind in ("save", "open") and file_name(f.full)]
+        others = [file_name(f.full) for c in self.chapters[:upto] if c.id != mid for f in c.files if f.kind in ("save", "open")]
+        for c in mine:
+            for n in c.by:
+                L = self.label(n)
+                if H.is_generic(L) or not self.told(n, c) or c.how == "user":
+                    continue
+                shared = any(o.id != mid and any(H.work_name(self.label(m) or "") == H.work_name(L) for m in {*o.by, o.lease} - {None}) for o in self.chapters[:upto])
+                if shared and files and (not any(H.related(L, f) for f in files) or any(H.related(L, f) for f in others)):
+                    continue
+                return H.title_of(L)
+        return H.title_of(files[-1].replace("_", " ")).capitalize() if files else None
+
+    # ---- question 2: what leads to the scene that is here now?
+    def holds(self):
+        """{files, labels} that hub_acquire may answer with this Blender, and the file that done=true compares with."""
+        out, i = Obj(files={}, maybe={}, vouched={}, labels=[], last_file=None, not_in=None, free=True), len(self.chapters) - 1
+        if i < 0:
+            return out
+        line = [self.chapters[i]]
+        while i > 0 and self.chapters[i].link == "same":
+            i -= 1
+            line.insert(0, self.chapters[i])
+        if self.now.empty is not None:                            # emptied: it holds nothing of them
+            line = []
+        for c in line:
+            if c.weak:                                            # "golem r2" with none of the parts of golem.blend: said, not handed out
+                out.maybe.update(out.files)
+                out.vouched, out.files = out.files, {}
+            for f in c.files:
+                if f.kind in ("save", "open") and f.mtime is not None:
+                    if f.kind == "open" and not c.mark and not file_name(f.full) and c.moved:   # template.blend: what was built in it is not it
+                        out.maybe[f.path] = f.mtime
+                        continue
+                    if f.kind == "open" or f.moved:   # what was saved under another name before is on disk as it was
+                        out.files, out.vouched = {}, {}
+                    out.files[f.path] = f.mtime
+            for n in dict.fromkeys(([c.lease] if c.files and c.files[0].kind == "open" and c.lease is not None else []) + c.by):
+                if self.told(n, c):
+                    out.labels = [x for x in out.labels if x != self.label(n)] + [self.label(n)]
+        c, i = self.now, len(self.chapters) - 1
+        while i >= 0 and not out.last_file:                       # the file the agent has in mind: here an unsure link counts
+            out.last_file = next((f for f in reversed(self.chapters[i].files) if f.kind in ("save", "open") and f.mtime is not None), None)
+            if self.chapters[i].link == "other":
+                break
+            i -= 1
+        if out.last_file and c.have and c.empty is None and out.last_file.path not in out.files:   # an unsure link: said, not handed out
+            out.maybe[out.last_file.path] = out.last_file.mtime
+        out.free = not c.have or c.empty is not None
+        if out.last_file and c.moved:
+            out.not_in = os.path.basename(out.last_file.full)
+        return out
+
+
+    # ---- across a restart (keys.json)
+    def dump(self):
+        """The chapter that is here, and the one before it: all that the next process needs. JSON."""
+        i = next((i for i in range(len(self.chapters) - 2, -1, -1) if self.chapters[i].sealed), 0)
+        cs = self.chapters[i:][-8:]
+        used = sorted({n for c in cs for n in (*c.by, c.lease, *(f.lease for f in c.files)) if n is not None})
+        at = {n: i for i, n in enumerate(used)}
+        def flat(c):
+            d = {k: v for k, v in c.__dict__.items() if k not in ("have", "anchor", "left")}
+            return dict(d, by=[at[n] for n in c.by], lease=at.get(c.lease), not_about=[at[n] for n in c.not_about if n in at], files=[dict(f.__dict__, lease=at.get(f.lease)) for f in c.files])
+        return {"leases": [dict(self.leases[n].__dict__, company=False) for n in used], "chapters": [flat(c) for c in cs]}
+
+    def load(self, data, objs, saved_at):
+        """Booted from an autosave made at `saved_at`: what happened after it did not happen, unless a file has it."""
+        self.leases = [Obj(**d) for d in data["leases"]]
+        for d in data["chapters"]:
+            if d["start"] < saved_at:
+                self.chapters.append(Obj(**dict(d, files=[Obj(**f) for f in d["files"]], not_about=set(d["not_about"]), have={}, anchor=set(), left=set())))
+        c = self.now
+        if c is None:
+            return
+        for x in self.chapters:                                   # a file with more than this scene leads to itself, not here
+            x.files = [f for f in x.files if f.mtime is None or f.mtime <= saved_at or (c.changed_at or 0) <= saved_at]
+        c.have, c.anchor, c.names = dict(objs), set(objs), list(objs.values()) or c.names
+        c.changed_at = min(c.changed_at or 0, saved_at)
+        self.who()
+
+
+def key(path):
+    return os.path.normcase(os.path.abspath(path))

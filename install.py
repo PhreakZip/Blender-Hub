@@ -40,6 +40,7 @@ import tempfile
 import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+RUN = f'powershell -ExecutionPolicy Bypass -File "{os.path.join(HERE, "install.ps1")}"'  # works from any folder
 HUB = os.path.join(HERE, "hub.py")
 MIN_BLENDER = (4, 2)
 TESTED_BLENDER = "5.3"
@@ -175,7 +176,7 @@ def keep_env(old, entry, args):
         say("kept from the previous entry: " + ", ".join(kept), "info")
     if env.get("BLENDER_HUB_GUI_DEFAULT") == "1" and not args.windows:
         say("BLENDER_HUB_GUI_DEFAULT=1 is still set: agents open a Blender window each, also with the app. Use "
-            "--follow-app (install.ps1 -FollowApp) to work without windows and watch in the app", "warn")
+            f"--follow-app ({RUN} -FollowApp, with your client) to work without windows and watch in the app", "warn")
     return dict(entry, env=env)
 
 
@@ -433,10 +434,10 @@ def remove_app(after=0, tell=False):
         say("Windows may still list 'Blender Hub' in Settings > Apps (this runs inside a Microsoft Store app): uninstall it there, "
             "Windows then takes it off the list", "info")
     if tell:
-        _tell("Blender Hub was removed.\n\nThe agents go on working, now in Blender windows. To have the app back, run install.ps1 -App in:\n" + HERE
-              + "\n\nIf you chose to work without windows (-Background), run there, with the name of your client: install.ps1 -ClaudeDesktop -FollowApp -NoApp",
-              "O Blender Hub foi removido.\n\nOs agentes continuam trabalhando, agora em janelas do Blender. Para ter o aplicativo de volta, rode install.ps1 -App em:\n" + HERE
-              + "\n\nSe você escolheu trabalhar sem janelas (-Background), rode nela, com o nome do seu cliente: install.ps1 -ClaudeDesktop -FollowApp -NoApp")
+        _tell(f"Blender Hub was removed.\n\nThe agents go on working, now in Blender windows. To have the app back, run:\n{RUN} -App"
+              f"\n\nIf you chose to work without windows (-Background), run this, with the name of your client:\n{RUN} -ClaudeDesktop -FollowApp -NoApp",
+              f"O Blender Hub foi removido.\n\nOs agentes continuam trabalhando, agora em janelas do Blender. Para ter o aplicativo de volta, rode:\n{RUN} -App"
+              f"\n\nSe você escolheu trabalhar sem janelas (-Background), rode isto, com o nome do seu cliente:\n{RUN} -ClaudeDesktop -FollowApp -NoApp")
 
 
 def _state_guess(known=None):
@@ -569,11 +570,11 @@ def main():
         build_app()
     elif did and not args.uninstall and entry["env"].get("BLENDER_HUB_GUI_DEFAULT") == "0":
         say("BLENDER_HUB_GUI_DEFAULT=0: agents work without a window, also without the app. For a window per session without it: "
-            "run this again with --follow-app (install.ps1 -FollowApp)", "warn")
+            "run this again with -FollowApp (install.py: --follow-app)", "warn")
     elif did and not args.uninstall and not args.windows:
         say("the app is still installed from before: agents work without windows. To go back to a Blender window per session: "
-            "install.ps1 -App -Uninstall" if os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe")) else
-            "without the app each session opens a Blender window. To add it later: install.ps1 -App", "info")
+            f"{RUN} -App -Uninstall" if os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe")) else
+            "without the app each session opens a Blender window. To add it later: " + RUN + " -App", "info")
     if args.print_entry or not (did or args.test or args.uninstall):
         print(json.dumps({"mcpServers": {args.name: entry}}, indent=2))
         if not did:

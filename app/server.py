@@ -251,7 +251,7 @@ class Library:
             if spent > 0.5:  # many at once (the first start): the page shows them as they come
                 more = True
                 break
-            t0, x, gone = time.perf_counter(), None, os.path.exists(os.path.join(d, "removed"))
+            t0, x, gone = time.perf_counter(), None, any(os.path.exists(os.path.join(d, f)) for f in ("removed", "is"))
             with contextlib.suppress(Exception):  # damaged: one record must not hide the others
                 x = None if gone else self._read(mid, d)
             spent += time.perf_counter() - t0
@@ -463,7 +463,8 @@ class Bench:
                 j["label"] = next((p["label"] for p in pub["labels"] if p["label"]), None) or j.get("label") or (pub["ended"] or {}).get("label")
                 mid = (pub["model"] or {}).get("id")
                 if mid != j.get("of"):
-                    j["of"], j["earlier"] = mid, []
+                    j["of"], j["earlier"], j["since"] = mid, [], ((pub["model"] or {}).get("work") or {}).get("since") or 0
+                    j["sheet"] = None if "picture" in st else j["sheet"]  # the photo of the model before
                     with contextlib.suppress(Exception):  # a damaged record: the work in this Blender still shows
                         j["earlier"] = [e for e in self.lib.events(mid) if isinstance(e.get("at"), (int, float))] if mid else []
                 pic = st.get("picture")
@@ -584,7 +585,7 @@ class Bench:
         for jid, j in list(self.jobs.items()):
             if not j["pub"]:
                 continue
-            own = j["pub"]["history"]  # and, of a model that was opened again, what was done to it before
+            own = [e for e in j["pub"]["history"] if e["at"] >= j.get("since", 0)]  # not what this Blender did to another model; and, of a model that was opened again, what was done to it before
             here = {e["at"] for e in own}
             before = [e for e in j.get("earlier") or () if e["at"] not in here]
             photo = j["sheet"] or (self.lib.items.get(j.get("of")) or {}).get("picture") or {}

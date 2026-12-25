@@ -24,9 +24,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "record", "history", "models", "files"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "which", "record", "history", "models", "files", "sets"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701, "sets": 14941, "which": 15181}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -55,7 +55,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "which": part_which, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files, "sets": part_sets}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -987,6 +987,16 @@ def part_server(hub, H):
         check("and the last photo, until this Blender takes one", j.get("sheet") == x["sheet"] and a[0] == 200 and a[1] == http_(port, "GET", "/api/sheet/" + x["id"], tok)[1], (j.get("sheet"), x["sheet"], a[0]))
         H.call("s4", "turntable", token=t, agent="Ana", views=2, size=80)
         check("then its own", until(lambda d: d["jobs"] and (d["jobs"][-1]["sheet"] or 0) > x["sheet"]) and http_(port, "GET", f"/api/sheet/{j.get('id')}", tok)[1] not in (a[1], b'{"error":"not found"}'))
+        # the same Blender goes on to another model: its card starts anew
+        for blend in ("chest_r2", "lantern"):
+            if blend == "lantern":
+                check("built again with default names, then saved: still the same model", look()["jobs"][-1]["model"]["id"] == x["id"] and until(lambda d: d["jobs"][-1]["history"][-1]["cmd"] == "save")["jobs"][-1]["model"]["id"] == x["id"])
+                H.call("s4", "exec", token=t, agent="Ana", code="for o in list(bpy.data.objects): bpy.data.objects.remove(o)\nbpy.ops.mesh.primitive_cone_add(); bpy.context.object.name = 'glass'", note="glass")
+            H.call("s4", "save", token=t, path=os.path.join(STATE, blend + ".blend"))
+        d = until(lambda d: d["jobs"] and d["jobs"][-1]["model"] and d["jobs"][-1]["model"]["id"] != x["id"]) or look()
+        j = d["jobs"][-1]
+        check("another model in the same Blender: neither photo nor activity of the one before", j["model"]["id"] != x["id"] and not j["sheet"] and not {"wider lid", "last check"} & {e.get("note") for e in j["history"]}
+              and "glass" in {e.get("note") for e in j["history"]}, j)
         b = server.Bench()
         b.jobs = {"w@1000000": {"pub": {"history": [{"at": i} for i in range(50, 80)]}, "state": "on", "mseq": 0, "sheet": None, "born": 1, "earlier": [{"at": i} for i in range(60)]}}
         check("never more than 60 lines, the newest", b.view()[0]["history"] == [{"at": i} for i in range(20, 80)], b.view())
@@ -2732,10 +2742,10 @@ def part_again(hub, H):
     a = call("hub_acquire", label="pier", gui=True)
     make(a, "Ana", "post")
     call("hub_exec", worker=a["worker"], token=a["token"], agent="Ana", code=f"import os; refresh.__globals__['_in_front'] = lambda: os.path.exists({flag!r})\n"
-         "def move(): bpy.data.objects['post'].location.x += 1\nbpy.app.timers.register(move, first_interval=8)")
+         "def move(): bpy.data.objects['post'].location.x += 1\nbpy.app.timers.register(move, first_interval=4)")
     w = H.workers()[a["worker"]]
     free(a)
-    time.sleep(10)
+    time.sleep(8)
     one = hub._is_our_worker(w)
     open(flag, "w").close()
     time.sleep(12)
@@ -2829,8 +2839,50 @@ def part_closed(hub, H):
     e = call("hub_release", worker=n["worker"], token="made up", done=True)
     check("and nobody is told to stop it", e["closed"] is False and "hub_stop_worker" not in e["why"], e)
 
+    # that job crashes before anything of it is saved: nobody is sent to the work of others
+    q = call("hub_acquire", label="quail", gui=False)
+    make(q, "Ana", "egg")
+    free(q, done=True)
+    z = call("hub_acquire", label="zebra", gui=False)
+    got = []
+    for f in (lambda: call("hub_exec", worker=z["worker"], token=z["token"], agent="Zed", note="x", code="import os; os._exit(9)"),
+              lambda: make(z, "Zed")):
+        try:
+            got.append(str(f()))
+        except (KeyError, RuntimeError, OSError) as x:
+            got.append(str(x))
+    check("a Blender that crashed before its first autosave: said so, and no archive of another job is named", z["worker"] == q["worker"] and "ended before anything was saved" in got[1] and "archive" not in "".join(got), got)
+    z = call("hub_acquire", label="zebra", gui=False)
+    make(z, "Zed", "leg")
+    try:
+        make(q, "Ana")
+        bad = ""
+    except RuntimeError as x:
+        bad = str(x)
+    e = free(q, done=True)
+    check("a token of approved work: a command says where the work is, and approving again too, while the next job is at it", "yours is saved in" in bad and e["closed"] and os.path.exists(e["saved"]) and hub._is_our_worker(H.workers()[z["worker"]]), (bad, e))
+    free(z)
+    y = call("hub_acquire", label="yak", gui=False)
+    make(y, "Ana", "horn")
+    call("hub_exec", worker=y["worker"], token=y["token"], agent="Ana", note="x", code="bpy.ops.wm.read_factory_settings(use_empty=True)\nbpy.ops.mesh.primitive_cube_add(); bpy.context.object.name = 'horn'")
+    free(y)
+    e = call("hub_acquire", label="xerus", gui=False)
+    y2 = call("hub_acquire", label="yak r2", gui=False)
+    check("work without an owner (its script began with an empty file) is no free Blender", e["worker"] != y["worker"] and y2["worker"] == y["worker"] and y2["continues"]["objects"] == 1, (e, y2))
+    free(e)
+    free(y2, done=True)
+
     # everything that counts as a change
-    for what, code in (("points", "for v in bpy.data.objects['tail'].data.vertices: v.co.z *= 2"), ("material", "bpy.data.objects['tail'].data.materials.append(bpy.data.materials.new('red'))"),
+    make(n2 := call("hub_acquire", label="newt", gui=False), "Orc", code="""
+im = bpy.data.images.new("skin", 32, 32); m = bpy.data.materials.new("skin"); m.use_nodes = True
+t = m.node_tree.nodes.new("ShaderNodeTexImage"); t.image = im; m.node_tree.links.new(t.outputs[0], m.node_tree.nodes["Principled BSDF"].inputs[0])
+o = bpy.data.objects["tail"]; o.data.materials.append(m)
+for a in ("Idle", "Walk"):
+    o.animation_data_clear(); o.keyframe_insert("location", frame=1); o.animation_data.action.name = a; o.animation_data.action.use_fake_user = True
+bpy.ops.mesh.primitive_cube_add(); bpy.context.object.name = "cage"; bpy.context.object.hide_viewport = True""")
+    free(n2)
+    for what, code in (("pixels", "bpy.data.images['skin'].pixels[:] = [.5] * 4096"), ("the keys of another action", "a = bpy.data.actions['Idle']; fc = a.layers[0].strips[0].channelbags[0].fcurves[0]; fc.keyframe_points[0].co.y += 1"),
+                       ("a hidden mesh", "bpy.data.objects['cage'].data.vertices[0].co.x = 9"), ("points", "for v in bpy.data.objects['tail'].data.vertices: v.co.z *= 2"), ("material", "bpy.data.objects['tail'].data.materials.append(bpy.data.materials.new('red'))"),
                        ("colour", "bpy.data.materials['red'].diffuse_color = (1, 0, 0, 1)"), ("key", "bpy.data.objects['tail'].keyframe_insert('location', frame=1)"), ("nothing", "bpy.data.objects['tail'].evaluated_get(bpy.context.evaluated_depsgraph_get())")):
         x = call("hub_acquire", label="newt", gui=False)
         free(x)
@@ -2905,9 +2957,29 @@ def part_closed(hub, H):
     check("and later it is there", make(c, "Ana") == ["deck"], c)
 
 
+def part_which(hub, H):
+    """Which model is it? Whole days of work without Blender: the cases of which_model.py, and random ones."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    jobs = [["which_model.py"], ["random_days.py", "40", "1000"], ["random_days.py", "40", "2000", "noise"], ["random_days.py", "40", "3000", "noise", "reopen", "unsaved", "handout"],
+            ["random_days.py", "40", "4000", "crash", "noise", "handout"]]
+    ps = [(j, subprocess.Popen([sys.executable, "-B", os.path.join(here, j[0]), *j[1:]], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace",
+                               env=dict(os.environ, PYTHONIOENCODING="utf8"))) for j in jobs]
+    for j, p in ps:
+        out = p.communicate(timeout=300)[0]
+        check(" ".join(j), p.returncode == 0 and re.search(r"(, |-> )0 wrong", out.strip().splitlines()[-1] if out.strip() else ""), "\n".join(x for x in out.splitlines() if not x.startswith("ok"))[-1500:])
+
+
 def part_record(hub, H):
     import history as hi
+    import identity
+    import track as tr
     S0 = 1_800_000_000.0
+    d = os.path.join(STATE, "autosave", "w77")  # a Blender of this version in which nothing was made
+    os.makedirs(d)
+    open(os.path.join(d, "20261225-101010-000.blend"), "w").close()
+    json.dump({"keys": {"Ana": "k"}, "granted": {}}, open(os.path.join(d, "keys.json"), "w"))
+    check("a Blender where nothing was made is no old model", hi.import_old(STATE) == 0)
+    shutil.rmtree(d)
     # what the hub leaves for BlenderHub.exe
     d = os.path.join(STATE, "launch")
     os.makedirs(os.path.join(d, "app"))
@@ -2924,18 +2996,38 @@ def part_record(hub, H):
     hub.HERE, hub.REGISTRY, hub.tempfile = keep
     check("BlenderHub.exe is told where the state is, and a Python that exists", got == [(False, True, True, True), (True, True, True, True), (False, True, True, None)], got)
 
-    def track(at=0, label="Castle", agent="Ana", pid=1):
-        k = hi.Track(STATE, "w0", pid, S0 + at)
-        k.lease(S0 + at, label)
-        k.begin(S0 + at + 10)
-        k.end(S0 + at + 20, agent, True)
-        k.begin_model(S0 + at + 20)
-        k.agents = {agent: {}}
+    def new(state, worker, pid, at):
+        """A Blender: k.look is its mark, k.names what is in it."""
+        k = tr.Track(state, worker, pid, at)
+        k.lease_n, k.names = None, ["part"]
         return k
 
-    def do(k, at, agent="Ana", changed=True, photo=False, took=10):
+    def lease(k, at, label):
+        k.stop(S0 + at, "released")
+        k.lease_n = k.lease(S0 + at, label)
+
+    def open_(k, at, mid, s=0.0, n=0, born=None, names=("part",)):
+        """A file with this mark is opened."""
+        k.names = list(names)
+        k.opened(S0 + at, "C:/x/a.blend", 1.0, {"mid": mid, "s": s, "n": n, "born": born}, dict(enumerate(k.names, k.uid(100))), k.lease_n)
+
+    def do(k, at, agent="Ana", changed=True, photo=False, took=10, again=False):
+        """again: all of it is built anew."""
         k.begin(S0 + at)
-        k.end(S0 + at + took, agent, changed, photo)
+        if changed:
+            have = k.log.now.have if k.log.now else {}
+            objs = have if have and not again and list(have.values()) == k.names else dict(enumerate(k.names, k.uid(100)))
+            k.seen(S0 + at + took, objs, k.lease_n, agent)
+        k.end(S0 + at + took, agent, changed, photo, k.lease_n)
+
+    tr.Track.uid = lambda self, n, uids=iter(range(1, 10 ** 9)): next(uids) * n
+
+    def track(at=0, label="Castle", agent="Ana", pid=1, names=("part",)):
+        k = new(STATE, "w0", pid, S0 + at)
+        k.names = list(names)
+        lease(k, at, label)
+        do(k, at + 10, agent)
+        return k
     k = track()
     check("the clock starts with the lease", k.seconds() == 20, k.seconds())
     do(k, 260)
@@ -2949,35 +3041,44 @@ def part_record(hub, H):
     k.end(S0 + 4500, "Ana", False)
     k.stop(S0 + 4520, "released")
     check("it stops when the work is released", k.seconds() == 1220 and k.work()["until"] == k.work()["at"], (k.seconds(), k.work()))
-    k.lease(S0 + 9000, "Castle")
+    lease(k, 9000, "Castle")
     do(k, 9030)
     check("and goes on from there with the next lease", k.seconds() == 1260, k.seconds())
     k.save(S0 + 9040, True)
+    p = track(label="Market stalls", pid=9, names=["fish", "ice"])
+    p.saving(S0 + 20, "C:/x/fish_stall.blend", p.lease_n, "Ana")
+    p.saved(S0 + 20, "C:/x/fish_stall.blend", 1.0)
+    fish, p.names = p.id, ["loaf", "oven"]
+    do(p, 200)
+    p.saving(S0 + 210, "C:/x/bread_stall.blend", p.lease_n, "Ana")
+    s = {r["id"]: sum(b - a for a, b in r["spans"]) for r in p._runs()}
+    check("the thinking before a new model is built is that model's time", p.id != fish and [round(s[x]) for x in (fish, p.id)] == [20, 190], s)
 
-    b = hi.Track(STATE, "w1", 2, S0 + 9000)
-    b.adopt(k.id)
-    b.lease(S0 + 9010, "Castle r2")
+    b = new(STATE, "w1", 2, S0 + 9000)
+    open_(b, 9000, k.id)
+    lease(b, 9010, "Castle r2")
     do(b, 9020, "Bia", took=40)
     b.save(S0 + 9060, True)
     x = hi.merged(hi.sessions(STATE, k.id))
     check("two at the same time count once", x["s"] == 1280 and b.seconds() == 1280, (x["s"], b.seconds()))
-    check("both are in one entry", [a["name"] for a in x["agents"]] == ["Ana"] and x["title"] == "Castle" and x["labels"] == ["Castle r2", "Castle"], x)
+    check("both are in one entry", [a["name"] for a in x["agents"]] == ["Bia", "Ana"] and x["title"] == "Castle" and x["labels"] == ["Castle r2", "Castle"], x)
     shutil.rmtree(hi.folder(STATE, k.id))
-    c = hi.Track(STATE, "w2", 3, S0 + 99000)
-    c.adopt(k.id, s=1280, n=2, born=S0)
-    c.lease(S0 + 99000, "Castle")
+    c = new(STATE, "w2", 3, S0 + 99000)
+    open_(c, 99000, k.id, s=1280, n=2, born=S0)
+    lease(c, 99000, "Castle")
     do(c, 99010)
     check("without its old records the time in the .blend is what counts", c.seconds() == 1300 and c.n == 2, (c.seconds(), c.n))
 
     def story(*steps):
         """n after each step. (agent, changed, photo, gap, label or None = the same lease goes on)"""
+        shutil.rmtree(os.path.join(STATE, "history"), ignore_errors=True)
         k, at, out = track(label="Tower"), 30, []
         for agent, changed, photo, gap, label in steps:
             if label is not None:
                 k.stop(S0 + at, "released")
             at += gap
             if label is not None:
-                k.lease(S0 + at, label)
+                k.lease_n = k.lease(S0 + at, label)
             do(k, at + 1, agent, changed, photo)
             at += 11
             out.append(k.n)
@@ -2994,39 +3095,24 @@ def part_record(hub, H):
     check("names that are the same work", all(hi.related(*p) is v and hi.related(*p[::-1]) is v for p, v in names.items()), {p: hi.related(*p) for p in names})
     check("labels that say nothing", [hi.is_generic(x) for x in ("test", "Prop r2", "r3", "review", "a1", "orc", "test castle")] == [True, True, True, True, True, False, False])
     shutil.rmtree(os.path.join(STATE, "history"))
-    a = track(label="Wooden crate", agent="Builder", pid=10)
-    a.names = ["plank_a", "plank_b", "lid", "Cube.001"]
+    a = track(label="Wooden crate", agent="Builder", pid=10, names=["plank_a", "plank_b", "lid", "Cube.001"])
     a.stop(S0 + 40, "closed")
     a.save(S0 + 40, True)
 
     def again(label, agent, names, at):
-        k = track(at, label, agent, 11)
-        k.names = names
-        return k.same_as(S0 + at) == a.id
+        return track(at, label, agent, 11, names).id == a.id
     got = [again("wooden crate r2", "Other", ["plank_a", "plank_b", "nail"], 9e6), again("wooden crate", "Builder", ["x", "y"], 100), again("wooden crate", "Builder", ["Cube", "Cube.001"], 100),
            again("wooden crate", "Builder", ["Cube"], 9e5), again("iron crate", "Builder", ["plank_a", "plank_b"], 100)]
-    check("built again by its script: same label and parts, or the same agent within a day; else another model", got == [True, False, True, False, False], got)
-    t1 = track(label="test", pid=12)
-    t1.names = ["p", "q", "r"]
+    check("built again by its script: same label and parts, or the same agent within a day; else another model", got == [False, False, True, False, False], got)
+    t1 = track(label="test", pid=12, names=["p", "q", "r"])
     t1.save(S0 + 50, True)
-    t2 = track(200, "test", pid=13)
-    t2.names = ["p", "q", "r"]
-    check("a label that says nothing joins nothing", t2.same_as(S0 + 200) is None)
-    one = track(label="Bone club", agent="Builder", pid=15)
-    one.names = ["BoneClub"]
+    check("a label that says nothing joins nothing", track(200, "test", pid=13, names=["p", "q", "r"]).id != t1.id)
+    one = track(label="Bone club", agent="Builder", pid=15, names=["BoneClub"])
     one.save(S0 + 50, True)
-    two = track(9e6, "Bone club r2", "Other", pid=16)
-    two.names = ["BoneClub"]
-    got = [two.same_as(S0 + 9e6) == one.id]
-    two.names = ["BoneClub", "Skull"]
-    got.append(two.same_as(S0 + 9e6) == one.id)
+    got = [track(9e6, "Bone club r2", "Other", 16, x).id == one.id for x in (["BoneClub"], ["BoneClub", "Skull"])]
     check("a model of one piece is known by that piece", got == [True, False], got)
-    k = hi.Track(STATE, "w3", 14, S0 + 5000)
-    k.adopt(a.id)
-    check("a copy is another model only when label and file agree on a new name", [k.variant(*x, True) for x in (("Iron chest", "C:/x/iron_chest.blend"), ("Iron chest", "C:/x/wooden crate 7.blend"),
-          ("fixes", "C:/x/iron_chest.blend"), ("Wooden crate final", "C:/x/wooden_crate_final.blend"), ("wooden crate v2", "C:/x/wooden_crate_v2.blend"))] == [True, False, False, False, True])
 
-    _which_model_it_is(hi, track, do, S0)
+    _time_and_reviews(hi, tr, new, lease, open_, track, do, S0)
     # files
     m = {"nodes": [{"g": "g_" + "1" * 32}], "mats": {}}
     ok = hi.write_model(STATE, a.id, m, {"g_" + "1" * 32}, {"g_" + "1" * 32: b"one"}) and hi.write_model(STATE, a.id, m, {"g_" + "1" * 32, "g_" + "2" * 32}, {"g_" + "2" * 32: b"two"})
@@ -3045,11 +3131,10 @@ def part_record(hub, H):
     stop, broken = [False], []
 
     def write(i):
-        k = hi.Track(STATE, "w", 100 + i, S0)
-        k.adopt(a.id)
+        k = new(STATE, "w", 100 + i, S0)
+        open_(k, 0, a.id)
         for q in range(60):
-            k.begin(S0 + q * 20)
-            k.end(S0 + q * 20 + 5, f"A{i}", True)
+            do(k, q * 20, f"A{i}", took=5)
             k.save(S0 + q * 20, True)
 
     def read():
@@ -3089,12 +3174,10 @@ def part_record(hub, H):
     names = lambda lib: sorted(x["title"] or "" for x in lib.items.values())
     check("the app starts from its list", len(a_.items) >= 60 and names(b_) == names(a_) and took < .5, (len(a_.items), len(b_.items), took))
     x = next(m for m, v in b_.items.items() if v["title"] == "Lamp post ba")
-    k = hi.Track(STATE, "w", 900, S0 + 9e5)
-    k.adopt(x)
-    k.agents = {"Zoe": {}}
-    k.begin(S0 + 9e5)
-    k.end(S0 + 9e5 + 50, "Zoe", True)
-    k.save(S0 + 9e5, True)
+    k = new(STATE, "w", 900, S0 + 9e5)
+    open_(k, 9e5, x)
+    do(k, 9e5, "Zoe", took=50)
+    k.save(S0 + 9e5 + 50, True)
     b_.scan()
     check("and reads what changed since", [q["name"] for q in b_.items[x]["agents"]][0] == "Zoe" and b_.saved(x)["s"] > a_.items[x]["s"], b_.items[x])
     p1, p2 = b_.page("LAMP", None, 25, {}), None
@@ -3138,12 +3221,10 @@ def part_record(hub, H):
     ages = [.01 * i for i in range(20)] + [3 * day, 6 * day, 8 * day, 400 * day]
     made = []
     for i, age in enumerate(ages):
-        k = hi.Track(STATE, "w0", 700 + i, real - age - 20)
-        k.lease(real - age - 20, f"Tent {chr(97 + i)}")
-        k.begin(real - age - 10)
-        k.end(real - age, "Kim" if i == 3 else "Ana", True)
-        k.begin_model(real - age)
-        k.agents, k.files = {"Kim" if i == 3 else "Ana": {}}, ["big_top.blend"] if i == 4 else []
+        k = track(real - age - 20 - S0, f"Tent {chr(97 + i)}", "Kim" if i == 3 else "Ana", 700 + i)
+        if i == 4:
+            k.saving(real - age, "C:/x/big_top.blend", k.lease_n)
+            k.saved(real - age, "C:/x/big_top.blend", 1.0)
         k.stop(real - age, "released")
         k.save(real, True)
         made.append(k.id)
@@ -3161,11 +3242,10 @@ def part_record(hub, H):
     r = L.recent({})
     check("recent: next to them the last twelve that were opened", [c["id"] for c in r if c["new"]] == made[20:22] and [c["id"] for c in r if not c["new"]] == made[:12], [(made.index(c["id"]), c["new"]) for c in r])
     L.dismiss(made[20])
-    k = hi.Track(STATE, "w0", 990, time.time())  # the record of the release comes a second after the click
-    k.adopt(made[20])
-    k.lease(time.time() - 1, "Tent u")
-    k.begin(time.time() - .5)
-    k.end(time.time() - .01, "Ana", False)
+    k = new(STATE, "w0", 990, time.time() - 1)  # the record of the release comes a second after the click
+    open_(k, time.time() - 1 - S0, made[20])
+    lease(k, time.time() - 1 - S0, "Tent u")
+    do(k, time.time() - .5 - S0, changed=False, took=.4)
     k.save(time.time(), True)
     L.scan()
     c = L.card(L.items[made[20]])
@@ -3193,79 +3273,25 @@ def part_record(hub, H):
           and x["picture"]["file"] == "w5/Dora_2_sheet.png", (n, x))
 
 
-def _which_model_it_is(hi, track, do, S0):
-    """One Blender, several models, one after the other; and one model in several places."""
+def _time_and_reviews(hi, tr, new, lease, open_, track, do, S0):
+    """One model in several places, and the clock. Which model it is: which_model.py."""
     entry = lambda m: hi.merged(hi.whole(STATE, m))
     words = {"Goblin R15": ("goblin r15", 0), "NPC R6": ("npc r6", 0), "guard r15": ("guard r15", 0), "Audi R8": ("audi r8", 0), "R2-D2 droid": ("r2 d2 droid", 0), "Round 40 table": ("round 40 table", 0),
              "castle_r1": ("castle", 1), "castle_r12": ("castle", 12), "Castle R2": ("castle", 2), "castle r2: new roof": ("castle", 2), "castle, round 3": ("castle", 3), "Castle (rev. 4)": ("castle", 4)}
     got = {w: (hi.work_name(w), hi.review_number(w)) for w in words}
     check("a review number is told from the name of a rig, a droid or a car", got == words, got)
 
-    # another file is opened a moment after the first model was begun
-    a = track(label="Lighthouse", pid=21)
-    a.names = ["lamp_room"]
-    old = track(-5000, label="Rowing boat", pid=20)
-    old.save(S0 - 4000, True)
-    first = a.id
-    a.begin(S0 + 60)
-    a.end(S0 + 90, "Ana", True)
-    a.adopt(old.id)
-    a.cut = None
-    do(a, 120)
-    a.save(S0 + 200, True)
-    x, y = entry(first), entry(old.id)
-    check("a second file opened at once: the first model stays, each has its own time", x and x["title"] == "Lighthouse" and x["s"] == 60 and y["title"] == "Rowing boat" and y["s"] == 20 + 70, (x, y))
-    a.cut = None
-    a.adopt(first)  # and back again
-    do(a, 400)
-    a.save(S0 + 500, True)
-    check("back to the first in the same Blender: added, not written over", entry(first)["s"] == 60 + 280 and len(hi.sessions(STATE, first)) == 2, entry(first))
-    b = track(label="Lighthouse r2", pid=22)
-    was = b.id
-    b.adopt(first)
-    check("begun under the same name: it was that model from the start", b.gone == {was: first} and not hi.sessions(STATE, was) and b.seconds() >= 90, (b.gone, b.seconds()))
-
-    # saved under another name: another model, with the time since this lease
-    k = track(label="Oak tree", pid=23)
-    k.names, base = ["trunk"], k.id
-    k.stop(S0 + 20, "released")
-    k.files = ["oak_final_b.blend"]
-    check("its own file with another name is no copy", not k.variant("Pine tree", "C:/x/oak_final_b.blend", True) and not k.variant("Oak tree r2", "C:/x/tree.blend", True))
-    k.lease(S0 + 1000, "Pine tree")
-    do(k, 1005, took=95)
-    ok = k.variant("Pine tree", "C:/x/pine_tree.blend")
-    k.fork(S0 + 1100, k.lease_at)
-    do(k, 1110)
-    k.save(S0 + 1200, True)
-    check("a copy saved as another model takes the work since the lease along", ok and entry(base)["s"] == 20 and entry(base)["labels"] == ["Oak tree"] and entry(base)["n"] == 0
-          and entry(k.id)["s"] == 120 and entry(k.id)["title"] == "Pine tree" and k.forked_from == base, (entry(base), entry(k.id)))
-    k = track(label="Well", pid=24)
-    k.stop(S0 + 20, "released")
-    k.lease(S0 + 500, "Windmill")
-    check("a label for other work is told from the next review", k.elsewhere("Windmill") and not k.elsewhere("well r3") and not k.elsewhere("fixes"))
-    k = hi.Track(STATE, "w9", 25, S0)
-    k.lease(S0, "Ship")
-    do(k, 5, changed=False)
-    k.stop(S0 + 20, "released")
-    k.lease(S0 + 100, "Dragon")
-    k.begin(S0 + 110)
-    k.end(S0 + 120, "Dora", True)
-    k.begin_model(S0 + 120)
-    check("a lease that built nothing leaves neither its name nor its time", k.title == "Dragon" and k.labels == ["Dragon"] and k.seconds() == 20, (k.title, k.labels, k.seconds()))
-
     # between two computers, always with what the .blend says
     pcs, mark, shown, keep = [os.path.join(STATE, "pc" + i) for i in "ab"], None, [], None
     for i in range(6):
-        k = hi.Track(pcs[i % 2], "w0", 30 + i, S0 + i * 10000)
+        k = new(pcs[i % 2], "w0", 30 + i, S0 + i * 10000)
         if mark:
-            k.adopt(**mark)
-        k.lease(S0 + i * 10000, "Bridge")
+            open_(k, i * 10000, mark["mid"], *(mark[x] for x in ("s", "n", "born")))
+        lease(k, i * 10000, "Bridge")
         for j in range(12):
             do(k, i * 10000 + j * 300, took=300)
-        if not mark:
-            k.begin_model(S0 + 3600)
         k.save(S0 + i * 10000 + 3600, True)
-        mark = {"mid": k.id, "s": k.seconds(), "n": k.n, "born": k.born or k.first}
+        mark = k.read(k.mark())
         shown.append(round(k.seconds()))
     check("a model that travels between two computers loses no time", shown == [3600 * (i + 1) for i in range(6)], shown)
 
@@ -3276,13 +3302,13 @@ def _which_model_it_is(hi, track, do, S0):
     far = track(-9e5, label="Barrel", agent="Zed", pid=41)
     far.save(S0 - 8e5, True)
     k = track(label="Castle", pid=42)
-    check("only a part with this very name is the model itself", k.is_mine(part.id, "castle gate r2") and k.is_mine(part.id, "fixes") and not k.is_mine(part.id, "Castle"))
+    bring = lambda k, at, p, label: k.part(S0 + at, {"mid": p.id, "s": p.seconds(), "n": p.n, "born": p.born}, label)
     for p in (part, far):
-        k.put_in(S0 + 30, p.id, p.seconds(), p.n, p.first)
+        bring(k, 15, p, "Castle")
     k.save(S0 + 40, True)
     x = entry(k.id)
     check("a model put together counts the work on its parts and their agents; an old kit part is only used", x["s"] == 20 + part.seconds() == k.seconds() and [q["name"] for q in x["agents"]] == ["Ana", "Bia"]
-          and x["first"] == part.first and entry(far.id)["s"] == 20, (x, part.seconds()))
+          and x["first"] == part.born and entry(far.id)["s"] == 20, (x, part.seconds()))
     do(part, 3000, "Bia")
     part.save(S0 + 3100, True)
     check("later work on a part is not work on what it was put into", entry(k.id)["s"] == x["s"], entry(k.id)["s"])
@@ -3295,25 +3321,10 @@ def _which_model_it_is(hi, track, do, S0):
     took = []
     for i, label in enumerate(("Barn", "Stable", "Planks and nails")):
         k = track(i * 100, label=label, pid=44 + i)
-        k.put_in(S0 + i * 100 + 30, kit.id, kit.seconds(), 0, kit.first)
-        k.put_in(S0 + i * 100 + 40, kit.id, kit.seconds(), 0, kit.first)
+        bring(k, i * 100 + 15, kit, label)
+        bring(k, i * 100 + 16, kit, label)
         took.append(k.seconds())
     check("a kit made the same day counts for the first model that takes it, and where the name says so", took == [20 + kit.seconds(), 20, 20 + kit.seconds()], (took, kit.seconds()))
-
-    # models made one after the other under one label
-    k = track(label="Props for the harbour", pid=47)
-    k.names, k.files = ["staves"], ["barrel.blend"]
-    first, shape = k.id, {"names": ["staves"], "objects": 1, "tris": 9}
-    do(k, 100)
-    do(k, 200)
-    k.names, k.pics, k.picture = ["planks"], [{"at": S0 + 50, "file": "a"}, {"at": S0 + 205, "file": "b"}], {"at": S0 + 205, "file": "b"}
-    k.split(S0 + 210, S0 + 100, "crate.blend", shape)
-    do(k, 220)
-    k.save(S0 + 300, True)
-    x, y = entry(first), entry(k.id)
-    check("one label, two files: two models, each with its name, time, photo and shape", (x["title"], x["s"], x["picture"]["file"], x["objects"]) == ("Barrel", 100, "a", 1)
-          and (y["title"], y["s"], y["picture"]["file"], k.armed) == ("Crate", 130, "b", True), (x, y))
-    check("file names of the same work", [hi.versions(*q) for q in (("castle", "castle_v2"), ("castle_final", "castle"), ("barrel", "crate"), ("house_red", "house_blue"))] == [True, True, False, False])
 
     # the clock
     k = track(label="Pier", pid=50)
@@ -3326,7 +3337,7 @@ def _which_model_it_is(hi, track, do, S0):
     check("an hour after the last command, five minutes count", k.seconds() == 320, k.seconds())
     k = track(label="Dock", pid=52)
     k.begin(S0 + 20 + 600, bridge=True)
-    k.end(S0 + 621, "Ana", False, True)
+    k.end(S0 + 621, "Ana", False, True, k.lease_n)
     check("a photo that was rendered elsewhere for ten minutes counts whole", k.seconds() == 621, k.seconds())
     k = track(label="Barge", pid=53)
     for a_, changed, photo in (("Bob", False, True), ("Bob", True, False), ("Eve", False, True), ("Eve", True, False), ("Rev", False, True)):
@@ -3337,18 +3348,19 @@ def _which_model_it_is(hi, track, do, S0):
     k.save(S0 + 30, True)
     for i, (label, n) in enumerate((("buoy", 1), ("buoy", 2))):  # built again by its script, recognized after its first change
         q = track(9000 * (i + 1), label, "Ana", 55 + i)
-        q.adopt(k.id)
         q.stop(S0 + 9000 * (i + 1) + 60, "released")
         q.save(S0 + 9000 * (i + 1) + 60, True)
         check(f"a return that is recognized late is review {n} too", entry(k.id)["n"] == n, entry(k.id)["n"])
-    check("the date of a model is that of its first session", entry(k.id)["first"] == k.first, (entry(k.id)["first"], k.first))
+    check("the date of a model is that of its first session", entry(k.id)["first"] == k.born, (entry(k.id)["first"], k.born))
     hi.delete(STATE, k.id)
-    q = track(50000, "buoy", "Ana", 58)
-    q.adopt(k.id)
+    q = new(STATE, "w0", 58, S0 + 50000)
+    open_(q, 50000, k.id, 20)
+    lease(q, 50000, "buoy")
+    do(q, 50010)
     q.save(S0 + 50100, True)
     check("a deleted model that is worked on again comes back", not os.path.exists(os.path.join(hi.folder(STATE, k.id), "removed")) and entry(k.id), os.listdir(hi.folder(STATE, k.id)))
     k = track(label="Blue tower \ud83c", pid=60)
-    k.agents = {"Ana": {"task": "half an emoji \ud83d"}}
+    k.tasks = {"Ana": {"task": "half an emoji \ud83d"}}
     k.save(S0 + 50, True)
     check("half an emoji in a label is no reason to lose the record", entry(k.id)["title"].startswith("Blue tower"), entry(k.id))
 
@@ -3737,6 +3749,101 @@ for i, f in enumerate((by_hand, move, keep)): bpy.app.timers.register(f, first_i
     x, z = book()[sub], hi.read_manifest(STATE, sub)
     check("a file of the user's own, opened while the agent has its lease, is not the agent's model", r[0] == "my_house.blend" and r[1] != sub and x["title"] == "Submarine" and x["files"] == [] and x["objects"] == 1
           and (not z or [n["name"] for n in z["nodes"]] == ["hull"]), (r, x))
+
+
+def part_sets(hub, H):
+    """Several props in one Blender, saved by their scripts or not at all: what is handed out for which file and label."""
+    call, book, model, work, days_later, CUBE = _history_tools(hub, H)
+    P = lambda n: os.path.join(STATE, *n.split("/")).replace("\\", "/")
+    CLEAR = "for o in list(bpy.data.objects): bpy.data.objects.remove(o)\n"
+    NAMES = "result = sorted(o.name for o in bpy.data.objects)"
+    SAVE = lambda n: f"import os; os.makedirs(os.path.dirname({P(n)!r}), exist_ok=True); bpy.ops.wm.save_as_mainfile(filepath={P(n)!r})\n"
+
+    def ex(g, code, agent="Ana"):
+        r = call("hub_exec", worker=g["worker"], token=g["token"], agent=agent, code=code)["result"]
+        assert "error" not in r, r
+        return r["result"]
+
+    def ask(label, blend=None):
+        """(does it go on in a Blender that is open?, what is in it)"""
+        g = call("hub_acquire", label=label, gui=False, **({"blend": P(blend)} if blend else {}))
+        out = "continues" in g, ex(g, NAMES)
+        call("hub_release", worker=g["worker"], token=g["token"])
+        return out
+
+    def over(g, **k):
+        out = call("hub_release", worker=g["worker"], token=g["token"], **k)
+        time.sleep(0 if k else 1)  # its record is written when Blender has nothing else to do
+        return out
+    files = lambda: {x["title"]: x["files"] for x in book().values() if x}
+    a = work("Market stalls", "Ana", CLEAR + CUBE % "fish" + CUBE % "ice" + SAVE("fish_stall.blend"), done=False)
+    ex(a, CLEAR + CUBE % "loaf" + CUBE % "oven" + SAVE("bread_stall.blend"))
+    ex(a, CLEAR + CUBE % "apple" + CUBE % "crate" + SAVE("fruit_stand.blend"))
+    over(a)
+    got = [ask("Fish r2", "fish_stall.blend"), ask("Fruit r2", "fruit_stand.blend")]
+    b = files()
+    check("props that their scripts save one after the other: a model each", b == {"Fish stall": ["fish_stall.blend"], "Bread stall": ["bread_stall.blend"], "Fruit stand": ["fruit_stand.blend"]}, b)
+    check("the file of the first opens the first, that of the last its Blender", got == [(False, ["fish", "ice"]), (True, ["apple", "crate"])], got)
+    a = work("Garden", "Ana", "".join(CLEAR + CUBE % x + SAVE(f"{x}.blend") for x in ("gnome", "bench")), done=False)
+    r = over(a, done=True)
+    check("two in one command, the last one saved: nothing is missing in its file", {"Gnome", "Bench"} <= set(files()) and "not_in" not in r, (files(), r))
+    a = work("Castle", "Ana", CLEAR + CUBE % "wall" + CUBE % "roof" + SAVE("castle/model.blend"), done=False)
+    over(a)
+    b = {"worker": a["worker"], "token": H.call(a["worker"], "lease", label="Barn")["result"]["token"]}
+    ex(b, CLEAR + CUBE % "planks" + CUBE % "hay" + SAVE("barn/model.blend"))
+    over(b)
+    got = [ask("Taller", "castle/model.blend"), ask("Redder", "barn/model.blend")]
+    check("the same file name in two folders is two models", got == [(False, ["roof", "wall"]), (True, ["hay", "planks"])] and {"Castle", "Barn"} <= set(files()), (got, files()))
+
+    # work that nobody owns, or that is not saved
+    a = work("Dragon", "Ana", "bpy.ops.wm.read_factory_settings(use_empty=True)\n" + CUBE % "wing", done=False)
+    over(a)
+    got = [ask("Ladder"), ask("Dragon r2")]
+    check("a script that begins with factory settings: its Blender is not given to the next job", got == [(False, []), (True, ["wing"])], got)
+    a = work("golem r1", "Ana", CUBE % "body" + CUBE % "head", done=False)
+    call("hub_save", worker=a["worker"], token=a["token"], path=P("golem.blend"))
+    ex(a, CLEAR + "".join(CUBE % x for x in ("body", "head", "eye", "moss", "rune", "belt")))
+    over(a)
+    got = ask("golem r2", "golem.blend")
+    r = over({"worker": a["worker"], "token": H.call(a["worker"], "lease", label="golem r2")["result"]["token"]}, done=True)
+    check("rebuilt with more parts and not saved: its file leads there, and closing it says what the file lacks", got[0] and len(got[1]) == 6 and "golem.blend" in r.get("not_in", ""), (got, r))
+    a = work("Lighthouse", "Ana", CUBE % "block" + SAVE("blockout.blend"), done=False)
+    ex(a, CLEAR + CUBE % "tower" + CUBE % "lamp" + SAVE("lighthouse.blend"))
+    over(a, done=True)
+    check("a blockout and what it became are one model", files().get("Lighthouse") == ["blockout.blend", "lighthouse.blend"], files())
+
+    # Blender dies between two props
+    a = work("Bakery goods", "Ana", CUBE % "crust" + CUBE % "crumb" + SAVE("loaf.blend"), done=False)
+    ex(a, CLEAR + CUBE % "cream" + CUBE % "sponge")
+    for _ in range(60):
+        if not H.status(a["worker"]).get("dirty", True) or H.status(a["worker"])["idle_s"] > 8:
+            break
+        time.sleep(.5)
+    H.kill_worker(a["worker"], a["token"])
+    a = {"worker": a["worker"], "token": H.call(a["worker"], "lease", label="Bakery goods")["result"]["token"]}
+    got = ex(a, NAMES)
+    call("hub_save", worker=a["worker"], token=a["token"], path=P("cake.blend"))
+    over(a)
+    check("a crash between two props: each keeps its own", got == ["cream", "sponge"] and files().get("Loaf") == ["loaf.blend"] and files().get("Cake") == ["cake.blend"] and not any(x["n"] for x in book().values() if x and x["title"] in ("Loaf", "Cake")) and ask("x", "loaf.blend") == (False, ["crumb", "crust"]), (got, files()))
+
+    # Ctrl+Z in a window, over the border between two props
+    a = call("hub_acquire", label="Harbour things", gui=True)
+    ex(a, CLEAR + CUBE % "staves")
+    call("hub_save", worker=a["worker"], token=a["token"], path=P("barrel.blend"))
+    barrel = model(a["worker"])["id"]
+    hand = "def f():\n    with bpy.context.temp_override(window=bpy.context.window_manager.windows[0]): %s\nbpy.app.timers.register(f, first_interval=.5, persistent=True)"
+    ex(a, hand % "bpy.ops.ed.undo_push(message='a')")
+    time.sleep(1.5)
+    ex(a, CLEAR + CUBE % "nails")
+    call("hub_save", worker=a["worker"], token=a["token"], path=P("crate.blend"))
+    crate = model(a["worker"])["id"]
+    for x in ("bpy.ops.ed.undo_push(message='b')", "bpy.ops.ed.undo()"):
+        ex(a, hand % x)
+        time.sleep(1.5)
+    ex(a, "bpy.data.objects[0].location.x += 1")
+    got = ex(a, NAMES), model(a["worker"])["id"]
+    H.stop_worker(a["worker"], a["token"])
+    check("undone over the border between two props: it is the first one again", barrel != crate and got == (["staves"], barrel), (got, barrel, crate))
 
 
 if __name__ == "__main__":

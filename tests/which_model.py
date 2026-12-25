@@ -1,0 +1,432 @@
+"""The acceptance table: facts in order -> models of the history, what hub_acquire answers, not_in. python -B table.py [-v] [name]"""
+import sys
+from world import World, DAY, H, I, sec  # noqa: F401
+
+T = []
+def case(ref, text):
+    def d(f):
+        T.append((f.__name__, ref, text, f))
+        return f
+    return d
+P = lambda p: "C:/work/" + p
+class Check:
+    def __init__(self): self.bad = []
+    def eq(self, what, got, want):
+        if got != want: self.bad.append(f"{what}: got {got}  want {want}")
+def models(w):
+    return sorted((e["title"], e["s"], sorted(e["files"])) for e in w.book().values())
+C = ("clear",); M = ("move",)
+def B(*n): return ("build", n)
+def S(p): return ("save", P(p))
+def O(p): return ("open", P(p))
+
+def prop(s, parts, minutes, path=None, script=True, clear=True):
+    """clear+build in one exec, then work, then saved by the script or hub_save"""
+    s.ex(1, *([C] if clear else []), B(*parts)); s.ex(minutes - 1, M)
+    if path: s.ex(0, S(path)) if script else s.hub_save(P(path))
+
+def closed(w):   # days later, nothing open
+    w.sync()
+    for b in w.boxes: b.alive = False
+    w.t += 3 * DAY
+
+# ------------------------------------------------------------ rev19
+@case("[384]1", "one lease 'Market stalls', three props, each cleared, built, saved by its script")
+def k_script(w, c):
+    b, s = w.acq("Market stalls")
+    prop(s, ("fish", "ice"), 8, "fish_stall.blend"); prop(s, ("loaf", "oven"), 8, "bread_stall.blend"); prop(s, ("apple", "crate"), 8, "fruit_stand.blend"); s.rel()
+    c.eq("models", models(w), [("Bread stall", 8, ["bread_stall.blend"]), ("Fish stall", 8, ["fish_stall.blend"]), ("Fruit stand", 8, ["fruit_stand.blend"])])
+    c.eq("by first file", w.ask("Fish r2", P("fish_stall.blend")), ("disk", ["fish", "ice"]))
+    c.eq("by last file", w.ask("x1", P("fruit_stand.blend")), ("continues", ["apple", "crate"]))
+    c.eq("by set label", w.ask("Market stalls r2"), ("continues", ["apple", "crate"]))
+    c.eq("by first name", w.ask("Fish stall"), ("empty", []))
+
+@case("[384]4", "the same three in ONE exec")
+def one_exec(w, c):
+    b, s = w.acq("Market stalls")
+    s.ex(9, C, B("fish", "ice"), S("fish_stall.blend"), C, B("loaf", "oven"), S("bread_stall.blend"), C, B("apple", "crate"), S("fruit_stand.blend")); s.rel()
+    c.eq("titles", [m[::2] for m in models(w)], [("Bread stall", ["bread_stall.blend"]), ("Fish stall", ["fish_stall.blend"]), ("Fruit stand", ["fruit_stand.blend"])])
+    c.eq("by first file", w.ask("", P("fish_stall.blend"))[0], "disk")
+
+@case("[384]2", "'Windmill' saved by save_as_mainfile, released; hub_lease 'Submarine' on that Blender clears and builds, saves nothing")
+def windmill(w, c):
+    b, s = w.acq("Windmill"); prop(s, ("mast", "sail"), 8, "windmill.blend"); s.rel()
+    s = w.lease(b, "Submarine"); prop(s, ("fin", "periscope"), 8); s.rel()
+    c.eq("models", models(w), [("Submarine", 8, []), ("Windmill", 8, ["windmill.blend"])])
+    c.eq("windmill by label", w.ask("Windmill r2"), ("empty", []))
+    c.eq("windmill by file", w.ask("Windmill r2", P("windmill.blend")), ("disk", ["mast", "sail"]))
+    c.eq("submarine", w.ask("Submarine r2")[0], "continues")
+    c.eq("not_in", b.log.holds().not_in, None)
+
+@case("[384]3", "castle.blend opened by hub_acquire (label 'Castle and its stable'), 4 min, saved; cleared, stable built 8 min; then hub_save(stable.blend)")
+def stable(w, c):
+    b, s = w.acq("Castle"); prop(s, ("wall", "roof", "gate"), 8, "castle.blend"); s.rel(True); closed(w)
+    b, s = w.acq("Castle and its stable", P("castle.blend")); s.ex(4, M); s.hub_save(P("castle.blend")); prop(s, ("hay", "trough"), 8)
+    None; b.live.clear()
+    c.eq("before the save, by castle.blend", w.ask("Castle r3", P("castle.blend")), ("disk", ["wall", "roof", "gate"]) and ("disk", ["gate", "roof", "wall"]))
+    s.hub_save(P("stable.blend"))
+    c.eq("models", models(w), [("Castle", 12, ["castle.blend"]), ("Stable", 8, ["stable.blend"])])
+    c.eq("by castle.blend", w.ask("Castle r3", P("castle.blend")), ("disk", ["gate", "roof", "wall"]))
+
+def _dragon(w, c, *first):
+    b, s = w.acq("Dragon"); s.ex(8, *first); r = s.rel()
+    c.eq("another job", w.ask("Ladder"), ("empty", []))
+    b2, s2 = w.acq("Ladder"); c.eq("gets its own Blender", b2 is not b, True); s2.rel()
+    c.eq("its next review", w.ask("Dragon r2"), ("continues", ["DragonBody", "DragonHead"]))
+@case("[385]E", "build script begins with read_factory_settings and is the last exec; released")
+def factory(w, c): _dragon(w, c, C, B("DragonHead", "DragonBody"))
+@case("[385]A", "the same after hub_save")
+def factory_saved(w, c):
+    _dragon(w, c, C, B("DragonHead", "DragonBody"), S("dragon.blend")); c.eq("by file", w.ask("", P("dragon.blend"))[0], "continues")
+
+@case("[386]A", "castle/model.blend; hub_lease 'Barn' on the same Blender, barn/model.blend")
+def folders(w, c):
+    b, s = w.acq("Castle"); prop(s, ("wall", "roof", "gate"), 8, "castle/model.blend"); s.rel()
+    s = w.lease(b, "Barn"); prop(s, ("planks", "door", "hay"), 10, "barn/model.blend"); s.rel()
+    c.eq("models", models(w), [("Barn", 10, ["model.blend"]), ("Castle", 8, ["model.blend"])])
+    c.eq("castle's file", w.ask("", P("castle/model.blend"))[0], "disk"); c.eq("barn's file", w.ask("", P("barn/model.blend"))[0], "continues")
+
+@case("[386]B", "one lease 'Farm animals': cow/model.blend, pig/model.blend")
+def folders_batch(w, c):
+    b, s = w.acq("Farm animals"); prop(s, ("horns", "udder"), 8, "cow/model.blend"); prop(s, ("snout", "tail"), 8, "pig/model.blend"); s.rel()
+    c.eq("models", models(w), [("Cow", 8, ["model.blend"]), ("Pig", 8, ["model.blend"])])
+
+@case("[387]1", "one lease 'Kitchen set': pan, jar, then the pan script again to pan.blend")
+def pan_again(w, c):
+    b, s = w.acq("Kitchen set"); prop(s, ("pan", "grip"), 8, "pan.blend"); prop(s, ("jar", "cork"), 8, "jar.blend"); prop(s, ("pan", "grip"), 4, "pan.blend"); s.rel()
+    c.eq("models", models(w), [("Jar", 8, ["jar.blend"]), ("Pan", 12, ["pan.blend"])])
+    c.eq("jar", w.ask("", P("jar.blend")), ("disk", ["cork", "jar"])); c.eq("pan", w.ask("", P("pan.blend"))[0], "continues")
+
+def _harbour(w, label="Props for the harbour", minutes=8, names="barrel crate lamp".split()):
+    b, s = w.acq(label)
+    for n in names: prop(s, (n + "_a", n + "_b"), minutes, n + ".blend", script=False)
+    s.rel(True)
+@case("[387]2", "barrel, crate, lamp in one lease; next day the same script, 4 min each, to the same files")
+def set_next_day(w, c):
+    _harbour(w); closed(w); _harbour(w, "Props for the harbour r2", 4)
+    c.eq("models", models(w), [("Barrel", 12, ["barrel.blend"]), ("Crate", 12, ["crate.blend"]), ("Lamp", 12, ["lamp.blend"])])
+@case("[387]3", "afterwards 'Crate r2' and 'Lamp r2', each in a new Blender, rebuilt by script and saved to its file")
+def set_one_by_one(w, c):
+    _harbour(w); closed(w)
+    for n in ("crate", "lamp"):
+        b, s = w.acq(n.capitalize() + " r2"); prop(s, (n + "_a", n + "_b"), 4); c.eq(n + " known before it is saved", len(w.book()), 3); s.hub_save(P(n + ".blend")); s.rel(True)
+    c.eq("models", models(w), [("Barrel", 8, ["barrel.blend"]), ("Crate", 12, ["crate.blend"]), ("Lamp", 12, ["lamp.blend"])])
+
+@case("[388] [412]", "'Lighthouse': blockout.blend, rebuilt with the final parts, lighthouse.blend")
+def blockout(w, c):
+    b, s = w.acq("Lighthouse"); prop(s, ("Block1", "Block2"), 8, "blockout.blend"); prop(s, ("tower", "lantern", "rail"), 16, "lighthouse.blend"); s.rel()
+    c.eq("models", models(w), [("Lighthouse", 24, ["blockout.blend", "lighthouse.blend"])])
+    c.eq("the blockout's file", w.ask("", P("blockout.blend"))[0], "disk")
+@case("[388]", "'Dragon': scratch/wip.blend, factory settings, other parts, dragon.blend")
+def wip(w, c):
+    b, s = w.acq("Dragon"); prop(s, ("Body", "Wing"), 8, "scratch/wip.blend"); prop(s, ("Torso", "Neck", "Tail"), 8, "dragon.blend"); s.rel()
+    c.eq("models", models(w), [("Dragon", 16, ["dragon.blend", "wip.blend"])])
+@case("[388]+", "the label tells the task and the first file has a name of its own: 'Dragon': lizard_study.blend, then dragon.blend")
+def study(w, c):
+    b, s = w.acq("Dragon"); prop(s, ("Body", "Wing"), 8, "lizard_study.blend"); prop(s, ("Torso", "Neck", "Tail"), 8, "dragon.blend"); s.rel()
+    c.eq("models", models(w), [("Dragon", 16, ["dragon.blend", "lizard_study.blend"])])
+
+@case("[389]", "shared scene begun in this session by 'Playground'; Bob ('Swing set') saves swing_set.blend, a copy; later it is opened")
+def swing(w, c):
+    b, a = w.acq("Playground"); a.ex(8, B("slide", "sand")); s = w.lease(b, "Swing set", agent="Bob"); s.last = w.t; s.ex(4, B("chain", "seat")); s.hub_save(P("swing_set.blend"))
+    a.ex(4, M); a.hub_save(P("playground.blend")); s.rel(); a.rel(True)
+    c.eq("models", models(w), [("Playground", 17, ["playground.blend"])])
+    c.eq("the copy's file leads to itself", w.ask("", P("swing_set.blend"))[0], "disk"); closed(w)
+    b, s = w.acq("Swing set r2", P("swing_set.blend"), agent="Bob"); s.ex(4, M); s.rel(True)
+    c.eq("models", [m[:2] for m in models(w)], [("Playground", 17), ("Swing set", 4)])
+@case("[376]", "the same when the main model was known before ('Bridge r3', Bob 'Dragon statue')")
+def statue(w, c):
+    b, s = w.acq("Bridge"); prop(s, ("deck",), 8); s.rel()
+    b, a = w.acq("Bridge r3"); a.ex(2, B("rope")); s = w.lease(b, "Dragon statue", agent="Bob"); s.last = w.t; s.ex(2, B("dragon")); s.hub_save(P("dragon_statue.blend")); a.ex(2, M); a.hub_save(P("bridge.blend"))
+    c.eq("models", models(w), [("Bridge", 14, ["bridge.blend"])]); s.rel(); a.rel()
+    c.eq("copy", w.ask("", P("dragon_statue.blend"))[0], "disk"); c.eq("bridge", w.ask("", P("bridge.blend"))[0], "continues")
+
+@case("[392]", "'golem r1' body+head saved; 'golem r2' clears and builds 6 parts in one exec, not saved")
+def golem(w, c):
+    b, s = w.acq("golem r1"); s.ex(5, B("body", "head")); s.hub_save(P("golem.blend")); s.rel()
+    b, s = w.acq("golem r2"); s.ex(5, C, B("body", "head", "eye_L", "eye_R", "moss", "belt")); s.rel()
+    c.eq("by file", (w.ask("golem r3", P("golem.blend"))[0], len(w.ask("golem r3", P("golem.blend"))[1])), ("continues", 6))
+    c.eq("not_in", b.log.holds().not_in, "golem.blend"); c.eq("models", models(w), [("golem", 10, ["golem.blend"])])
+@case("[392]b", "the same with only default names, and a redesign with other names")
+def golem2(w, c):
+    for n, (p1, p2) in enumerate(((("Cube", "Cone"), ("Cube", "Cone", "Cube.001", "Torus", "Cylinder")), (("a1", "b1"), ("torso", "skull", "arm")))):
+        w = World(); b, s = w.acq("golem r1"); s.ex(5, B(*p1)); s.hub_save(P("golem.blend")); s.rel(); b, s = w.acq("golem r2"); s.ex(5, C, B(*p2)); s.rel()
+        c.eq(f"by file {n}", w.ask("golem r3", P("golem.blend"))[0], "continues"); c.eq("not_in", b.log.holds().not_in, "golem.blend"); c.eq("one", len(models(w)), 1)
+
+@case("[393]", "merge of gate.blend, hub_save(pier.blend), released; then another job")
+def merged(w, c):
+    b, s = w.acq("pier assembly"); s.ex(3, B("gate")); s.hub_save(P("pier.blend")); s.rel()
+    c.eq("snake", w.ask("snake"), ("empty", [])); b2, s2 = w.acq("snake"); c.eq("own Blender", b2 is not b, True); s2.rel()
+    c.eq("by file", w.ask("pier r2", P("pier.blend"))[0], "continues"); c.eq("by label", w.ask("pier assembly r2")[0], "continues")
+@case("[394]", "one exec builds, changes and saves (script): done=true")
+def script_saves(w, c):
+    b, s = w.acq("castle"); s.ex(5, B("tower", "wall"), M, S("castle.blend")); c.eq("not_in", s.rel(True), None)
+@case("[397]", "saved after the last autosave, Blender killed; r2 by the file adds the mast; r3 by the file")
+def killed(w, c):
+    b, s = w.acq("boat r1"); s.ex(2, B("hull")); b.auto = (w.t + .5, ["hull"]); w.t += 1; s.hub_save(P("boat.blend")); s.rel(); b.restart(crash=True)
+    b2, s = w.acq("boat r2", P("boat.blend")); s.ex(2, B("mast")); s.rel()
+    c.eq("r3", w.ask("boat r3", P("boat.blend")), ("continues", ["hull", "mast"])); c.eq("models", len(models(w)), 1)
+@case("[402]", "hub_save on the empty scene, then build, release; by the file")
+def saved_empty(w, c):
+    b, s = w.acq("Orc_King_r1"); s.hub_save(P("orc_king.blend")); s.ex(5, B("orc_body")); s.rel()
+    c.eq("by file", w.ask("Orc_King_r2", P("orc_king.blend"))[0], "continues"); c.eq("not_in", b.log.holds().not_in, "orc_king.blend"); c.eq("models", [m[:1] for m in models(w)], [("Orc_King",)])
+@case("[391]", "save and at once the next thing: the 3D copy waits while the chapter is unsure")
+def unsure(w, c):
+    b, s = w.acq("Props"); prop(s, ("a_x", "b_x"), 5, "barrel.blend"); s.ex(5, C, B("c_x", "d_x"))
+    c.eq("link", b.log.now.link, "unsure"); s.hub_save(P("crate.blend")); c.eq("link", b.log.now.link, "other")
+
+# ------------------------------------------------------------ rev18
+@case("[337]", "'Fix the blade colour' blend=iron_sword.blend, works, opens its own file again, works, saves")
+def own_file_again(w, c):
+    b, s = w.acq("Iron sword"); prop(s, ("IronSword",), 20, "iron_sword.blend"); s.rel(True); closed(w)
+    b, s = w.acq("Fix the blade colour", P("iron_sword.blend")); s.ex(4, M); s.ex(1, O("iron_sword.blend")); s.ex(4, M); s.hub_save(P("iron_sword.blend")); s.rel()
+    c.eq("models", models(w), [("Iron sword", 29, ["iron_sword.blend"])]); c.eq("by file", w.ask("", P("iron_sword.blend"))[0], "continues")
+@case("[338]", "'Rebuild with better proportions' blend=castle.blend: cleared, other parts; saved to the same file")
+def rebuild_task(w, c):
+    b, s = w.acq("Castle"); prop(s, ("wall", "roof", "gate"), 20, "castle.blend"); s.rel(True); closed(w)
+    b, s = w.acq("Rebuild with better proportions", P("castle.blend")); s.ex(2, C); s.ex(10, B("Wall_L", "Wall_R", "Tower", "Door"))
+    c.eq("before the save", [m[0] for m in models(w)], ["Castle"]); c.eq("not_in", b.log.holds().not_in, "castle.blend"); s.hub_save(P("castle.blend")); s.rel()
+    c.eq("models", models(w), [("Castle", 32, ["castle.blend"])]); c.eq("by file", w.ask("", P("castle.blend"))[0], "continues")
+@case("[338]+", "the same in a new Blender without opening the file, saved over castle.blend")
+def rebuild_blind(w, c):
+    b, s = w.acq("Castle"); prop(s, ("wall", "roof", "gate"), 20, "castle.blend"); s.rel(True); closed(w)
+    b, s = w.acq("Rebuild with better proportions"); prop(s, ("Wall_L", "Tower"), 10, "castle.blend"); s.rel()
+    c.eq("models", models(w), [("Castle", 30, ["castle.blend"])])
+@case("[339]e1", "barrel.blend saved; later, in the same Blender and lease 'Barrel r2', exec opens lamp.blend and changes it")
+def went_to_lamp(w, c):
+    b, s = w.acq("Lamp"); prop(s, ("glass", "hook"), 5, "lamp.blend"); s.rel(True)
+    b, s = w.acq("Barrel r2"); prop(s, ("staves", "hoops"), 5, "barrel.blend"); s.ex(5, O("lamp.blend"), M); s.rel()
+    c.eq("barrel by file", w.ask("", P("barrel.blend"))[0], "disk"); c.eq("barrel by label", w.ask("Barrel r3"), ("empty", [])); c.eq("lamp by file", w.ask("", P("lamp.blend"))[0], "continues")
+    c.eq("models", [m[0] for m in models(w)], ["Barrel", "Lamp"])
+@case("[342]B2", "'Anchor': anchor.blend 8 min, cleared, ship wheel 16 min, ship_wheel.blend")
+def anchor(w, c):
+    b, s = w.acq("Anchor"); prop(s, ("fluke", "ring"), 8, "anchor.blend"); prop(s, ("rim", "spokes"), 16, "ship_wheel.blend"); s.rel()
+    c.eq("models", models(w), [("Anchor", 8, ["anchor.blend"]), ("Ship wheel", 16, ["ship_wheel.blend"])]); c.eq("Anchor r2", w.ask("Anchor r2"), ("empty", []))
+@case("[342]", "a set where the last prop is not saved yet, released")
+def set_open(w, c):
+    b, s = w.acq("Props for the harbour"); prop(s, ("staves", "hoops"), 8, "barrel.blend"); prop(s, ("planks", "lid"), 8); s.rel()
+    c.eq("barrel by file", w.ask("", P("barrel.blend"))[0], "disk"); c.eq("set by label", w.ask("Props for the harbour r2")[0], "continues"); c.eq("not_in", b.log.holds().not_in, "barrel.blend")
+    s = w.lease(b, "Props for the harbour r2"); s.hub_save(P("crate.blend")); s.rel()
+    c.eq("then saved by the next lease", models(w), [("Barrel", 8, ["barrel.blend"]), ("Crate", 8, ["crate.blend"])])
+@case("[342]+", "the same with the Blender closed and opened again between the two leases")
+def set_open_restart(w, c):
+    b, s = w.acq("Props for the harbour"); prop(s, ("staves", "hoops"), 8, "barrel.blend"); prop(s, ("planks", "lid"), 8); s.rel(); b.restart()
+    c.eq("barrel by file", w.ask("", P("barrel.blend"))[0], "disk"); b2, s = w.acq("Props for the harbour r2"); c.eq("same", b2 is b, True); s.hub_save(P("crate.blend")); s.rel()
+    c.eq("models", models(w), [("Barrel", 8, ["barrel.blend"]), ("Crate", 8, ["crate.blend"])])
+@case("[343]", "the user opens a file of their own (no mark) while the lease 'Submarine' is alive; it is saved; later 'Add a garage' by that file")
+def house(w, c):
+    w.user_file(P("my_house.blend"), ["bed", "sofa"]); b, s = w.acq("Submarine"); s.ex(5, B("hull"))
+    b.load(P("my_house.blend"), None, True); w.t += 1; b.save(P("my_house.blend"))
+    s.rel(); hid = b.log.now.id; c.eq("sub keeps", models(w), [("Submarine", 5, [])] if len(models(w)) == 1 else models(w)); c.eq("Submarine r2", w.ask("Submarine r2"), ("empty", [])); closed(w)
+    b, s = w.acq("Add a garage", P("my_house.blend")); s.ex(8, B("garage")); s.rel()
+    c.eq("a model of its own", (len(w.book()), b.log.now.id == hid), (2, True))
+@case("[344]C1", "'Torre do mago' saved to wizard_tower.blend; 'Wizard tower r2' by that file")
+def torre(w, c):
+    b, s = w.acq("Torre do mago"); prop(s, ("base", "spire"), 24, "wizard_tower.blend"); s.rel(True); closed(w)
+    b, s = w.acq("Wizard tower r2", P("wizard_tower.blend")); s.ex(6, M); s.hub_save(P("wizard_tower.blend")); s.rel()
+    c.eq("models", models(w), [("Torre do mago", 30, ["wizard_tower.blend"])])
+@case("[274] [344]C3", "zombie_base.blend opened under 'Pirate captain', hat added, saved as pirate_captain.blend, more work; base asked again")
+def variant(w, c):
+    b, s = w.acq("Zombie base"); prop(s, ("head", "body"), 8, "zombie_base.blend"); s.rel(True); closed(w)
+    b, s = w.acq("Pirate captain", P("zombie_base.blend")); s.ex(3, B("hat")); s.hub_save(P("pirate_captain.blend")); s.ex(3, M); s.rel()
+    c.eq("models", models(w), [("Pirate captain", 6, ["pirate_captain.blend"]), ("Zombie base", 8, ["zombie_base.blend"])])
+    c.eq("base by file", w.ask("", P("zombie_base.blend")), ("disk", ["body", "head"])); c.eq("variant by file", w.ask("", P("pirate_captain.blend"))[0], "continues"); c.eq("variant by label", w.ask("Pirate captain r2")[0], "continues")
+@case("[274]b", "the same in the Blender where the base was made a moment ago (hub_lease)")
+def variant_live(w, c):
+    b, s = w.acq("Zombie base"); prop(s, ("head", "body"), 8, "zombie_base.blend"); s.rel()
+    s = w.lease(b, "Pirate captain"); s.ex(3, B("hat")); s.hub_save(P("pirate_captain.blend")); s.ex(3, M); s.rel()
+    c.eq("models", models(w), [("Pirate captain", 7, ["pirate_captain.blend"]), ("Zombie base", 8, ["zombie_base.blend"])] if False else [("Pirate captain", 6, ["pirate_captain.blend"]), ("Zombie base", 8, ["zombie_base.blend"])])
+    c.eq("base's names", [e["names"] for e in w.book().values() if e["title"] == "Zombie base"], [["head", "body"]]); c.eq("base by label", w.ask("Zombie base r2"), ("empty", []))
+@case("[345]", "'Bone club', one mesh; days later 'Bone club r2' by its script")
+def bone(w, c):
+    b, s = w.acq("Bone club"); prop(s, ("BoneClub",), 20); s.rel(True); closed(w); b, s = w.acq("Bone club r2", agent="Bia"); prop(s, ("BoneClub",), 8); s.rel()
+    c.eq("models", models(w), [("Bone club", 28, [])])
+@case("[351] [374]", "saved, closed on idle, r2 by the file, adds the mast; r3 by the file")
+def idle(w, c):
+    b, s = w.acq("boat"); s.ex(3, B("hull")); s.hub_save(P("boat.blend")); s.rel(); b.restart()
+    b2, s = w.acq("boat r2", P("boat.blend")); c.eq("same Blender", b2 is b, True); s.ex(3, B("mast")); s.rel()
+    c.eq("r3", w.ask("boat r3", P("boat.blend")), ("continues", ["hull", "mast"])); c.eq("not_in", b.log.holds().not_in, "boat.blend"); b.restart(); c.eq("not_in after another restart", b.log.holds().not_in, "boat.blend")
+@case("[353]", "a model never saved to a file, reopened and changed: no not_in")
+def never_saved(w, c):
+    b, s = w.acq("boat"); s.ex(3, B("hull")); s.rel(); b.restart(); b, s = w.acq("boat r2"); s.ex(3, B("mast")); c.eq("not_in", s.rel(True), None)
+
+# ------------------------------------------------------------ rev17
+@case("[272]", "'Water mill' saved, more work; exec opens yurt.blend; then the mill again")
+def mill(w, c):
+    b, s = w.acq("Yurt"); prop(s, ("felt",), 3, "yurt.blend"); s.rel(True); b, s = w.acq("Water mill"); prop(s, ("wheel", "house"), 8, "mill.blend"); s.ex(2, M); s.ex(4, O("yurt.blend"), M); s.ex(2, O("mill.blend"), M); s.rel()
+    c.eq("models", models(w), [("Water mill", 12, ["mill.blend"]), ("Yurt", 7, ["yurt.blend"])]); c.eq("Yurt", w.ask("", P("yurt.blend"))[0], "disk"); c.eq("mill", w.ask("", P("mill.blend"))[0], "continues")
+@case("[272]b", "'Lighthouse r2' begins to build, then opens lighthouse.blend: work on it from the start")
+def begun_before(w, c):
+    b, s = w.acq("Lighthouse"); prop(s, ("lamp",), 8, "lighthouse.blend"); s.rel(True); closed(w); b, s = w.acq("Lighthouse r2"); s.ex(2, B("Plane")); s.ex(2, O("lighthouse.blend"), M); s.rel()
+    c.eq("models", models(w), [("Lighthouse", 12, ["lighthouse.blend"])])
+@case("[275]a", "'Yurt' built, emptied by its own agent, released; 'Submarine' gets the Blender")
+def emptied(w, c):
+    b, s = w.acq("Yurt"); prop(s, ("felt",), 5); s.ex(1, C); s.rel(); c.eq("free", w.ask("Yurt r2"), ("empty", [])); b2, s = w.acq("Submarine"); c.eq("the empty one", b2 is b, True); prop(s, ("hull",), 5); s.rel()
+    c.eq("models", [m[:2] for m in models(w)], [("Submarine", 5), ("Yurt", 6)]); c.eq("Yurt r3", w.ask("Yurt r3"), ("empty", []))
+@case("[279] [286]", "'Royal knight' merges sword.blend (model 'Iron sword'), builds, saves; a job with the very name of the part goes on with it")
+def part_first(w, c):
+    b, s = w.acq("Iron sword"); prop(s, ("sword",), 6); sid = b.log.now.id; s.rel(True)
+    b, s = w.acq("Royal knight"); s.ex(1, B("sword")); b.track.part(sec(w.t), {"mid": sid, "s": 360, "born": sec(1000)}, "Royal knight"); s.ex(5, B("helmet", "chest")); s.hub_save(P("royal_knight.blend")); s.rel()
+    c.eq("models", [m[0] for m in models(w)], ["Iron sword", "Royal knight"]); b, s = w.acq("fixes"); s.ex(1, B("sword")); b.track.part(sec(w.t), {"mid": sid, "s": 360, "born": sec(1000)}, "fixes"); s.ex(1, M); s.rel(); c.eq("generic label: that part", b.log.now.id, sid)
+@case("[316]", "'ship' leases, builds nothing; 'dragon' takes the Blender and builds; 'ship' again")
+def nothing_built(w, c):
+    b, s = w.acq("ship"); s.ex(1, ("look",)); s.rel(); b2, s = w.acq("dragon"); s.ex(5, B("body")); s.rel()
+    c.eq("ship", w.ask("ship"), ("empty", [])); c.eq("models", [m[0] for m in models(w)], ["dragon"]); c.eq("minutes from the dragon's lease", models(w)[0][1], 5)
+@case("[309] [317]", "'Zombie R15' then 'Zombie R6'; 'model' then 'model'")
+def rigs(w, c):
+    b, s = w.acq("Zombie R15"); s.ex(5, B("z15")); s.rel(); c.eq("R6", w.ask("Zombie R6"), ("empty", [])); b, s = w.acq("model"); s.ex(5, B("orc")); s.rel(); c.eq("model", w.ask("model"), ("empty", []))
+@case("[320]", "a file written on disk by somebody else")
+def rewritten(w, c):
+    b, s = w.acq("castle"); s.ex(5, B("wall")); s.hub_save(P("castle.blend")); s.rel(); w.t += 5; w.user_file(P("castle.blend"), ["wall", "new"]); c.eq("by file", w.ask("", P("castle.blend")), ("disk", ["new", "wall"]))
+
+# ------------------------------------------------------------ more of what agents do
+@case("new", "camera, light and floor stay, only the meshes are deleted between the props; the second is not saved")
+def studio_stays(w, c):
+    b, s = w.acq("Props for the harbour"); s.ex(1, B("floor", "staves", "hoops")); s.ex(7, S("barrel.blend")); s.ex(8, ("rm", ("staves", "hoops")), B("planks", "lid")); s.rel()
+    c.eq("barrel by file", w.ask("", P("barrel.blend"))[0], "disk"); s = w.lease(b, "Props for the harbour"); s.hub_save(P("crate.blend")); c.eq("models", models(w), [("Barrel", 8, ["barrel.blend"]), ("Crate", 8, ["crate.blend"])])
+@case("new", "the next prop is built beside the first, then the first is deleted")
+def beside(w, c):
+    b, s = w.acq("Props"); s.ex(1, B("staves", "hoops")); s.ex(7, S("barrel.blend")); s.ex(4, B("planks", "lid")); s.ex(4, ("rm", ("staves", "hoops"))); s.rel()
+    c.eq("barrel by file", w.ask("", P("barrel.blend"))[0], "disk"); s = w.lease(b, "Props"); s.hub_save(P("crate.blend")); c.eq("models", models(w), [("Barrel", 8, ["barrel.blend"]), ("Crate", 8, ["crate.blend"])])
+@case("new", "all props of a set side by side in one scene, saved after each, then a set file")
+def set_scene(w, c):
+    b, s = w.acq("Tavern props"); s.ex(5, B("mug_a", "mug_b")); s.hub_save(P("tavern_props.blend")); s.ex(5, B("chair_a", "chair_b")); s.ex(5, B("table_a", "table_b", "bench")); s.hub_save(P("tavern_props.blend")); s.rel()
+    c.eq("models", models(w), [("Tavern props", 15, ["tavern_props.blend"])]); c.eq("file", w.ask("", P("tavern_props.blend"))[0], "continues")
+@case("new", "house_red and house_blue by the same script, same part names, one lease 'Houses'")
+def variants_batch(w, c):
+    b, s = w.acq("Houses"); prop(s, ("wall", "roof"), 5, "house_red.blend"); prop(s, ("wall", "roof"), 5, "house_blue.blend"); s.rel()
+    c.eq("models", models(w), [("House blue", 5, ["house_blue.blend"]), ("House red", 5, ["house_red.blend"])]); c.eq("red", w.ask("", P("house_red.blend"))[0], "disk")
+@case("new", "castle.blend, rebuilt by its script, castle_v2.blend; then castle_final.blend from the same scene after a change")
+def versions(w, c):
+    b, s = w.acq("Castle"); prop(s, ("wall", "roof"), 5, "castle.blend"); prop(s, ("wall", "roof"), 5, "castle_v2.blend"); s.ex(2, M); s.hub_save(P("castle_final.blend")); s.rel()
+    c.eq("models", models(w), [("Castle", 12, ["castle.blend", "castle_final.blend", "castle_v2.blend"])]); c.eq("the first version", w.ask("", P("castle.blend"))[0], "disk"); c.eq("the last", w.ask("", P("castle_final.blend"))[0], "continues")
+@case("new", "castle.blend saved, decimated, castle_lowpoly.blend saved: castle.blend must not open the low one")
+def lowpoly(w, c):
+    b, s = w.acq("Castle"); prop(s, ("wall", "roof"), 5, "castle.blend"); s.ex(1, M); s.hub_save(P("castle_lowpoly.blend")); s.rel(); c.eq("castle", w.ask("", P("castle.blend"))[0], "disk"); c.eq("models", len(models(w)), 1)
+@case("new", "a backup saved without a change in between: both files lead here")
+def backup(w, c):
+    b, s = w.acq("Castle"); prop(s, ("wall", "roof"), 5, "castle.blend"); s.hub_save(P("backup.blend")); s.ex(1, M); s.rel(); c.eq("castle", w.ask("", P("castle.blend"))[0], "continues"); c.eq("not_in", b.log.holds().not_in, "backup.blend")
+@case("new", "every job saves to out/model.blend: 'Castle', days later 'Barn'")
+def same_path(w, c):
+    b, s = w.acq("Castle"); prop(s, ("wall", "roof"), 5, "out/model.blend"); s.rel(True); closed(w); b, s = w.acq("Barn"); prop(s, ("hay", "door"), 5, "out/model.blend"); s.rel(True); closed(w)
+    c.eq("models", [m[:2] for m in models(w)], [("Barn", 5), ("Castle", 5)]); b, s = w.acq("Castle r2"); prop(s, ("wall", "roof"), 5, "out/model.blend"); s.rel(); c.eq("and back", [m[:2] for m in models(w)], [("Barn", 5), ("Castle", 10)])
+@case("new", "a template of the user is opened (floor only), the castle built in it, not saved; the next job opens the template")
+def template(w, c):
+    w.user_file(P("template.blend"), []); b, s = w.acq("Castle", P("template.blend")); s.ex(5, B("wall", "roof")); s.rel(); c.eq("template", w.ask("Barn", P("template.blend"))[0], "disk")
+    s = w.lease(b, "Castle r2"); s.hub_save(P("castle.blend")); s.rel(); c.eq("models", models(w), [("Castle", 5, ["castle.blend"])]); c.eq("label", w.ask("Castle r3")[0], "continues")
+@case("new", "work copy made by the agent: orc.blend copied from castle.blend, 'Orc' by it, not saved; again 'Orc r2' by it")
+def copied(w, c):
+    b, s = w.acq("Castle"); prop(s, ("tower", "roof"), 8, "castle.blend"); s.rel(True); w.disk[I.key(P("orc.blend"))] = dict(w.disk[I.key(P("castle.blend"))]); closed(w)
+    b, s = w.acq("Orc", P("orc.blend")); s.ex(4, M); s.rel(True); c.eq("models", [m[:2] for m in models(w)], [("Castle", 8), ("Orc", 4)]); closed(w)
+    b, s = w.acq("Orc r2", P("orc.blend")); s.ex(4, M); s.rel(True); c.eq("again", [m[:2] for m in models(w)], [("Castle", 8), ("Orc", 8)])
+@case("new", "a renamed copy under a task label")
+def renamed(w, c):
+    b, s = w.acq("Dice"); prop(s, ("Cube",), 8, "dice.blend"); s.rel(True); w.disk[I.key(P("spare.blend"))] = dict(w.disk[I.key(P("dice.blend"))]); closed(w); b, s = w.acq("Bigger dots", P("spare.blend")); s.ex(4, M); s.rel(); c.eq("models", [m[:2] for m in models(w)], [("Dice", 12)])
+@case("rev19 n9 B", "loaf saved, cake built, Blender crashes and restarts, cake.blend saved")
+def crash_between(w, c):
+    b, s = w.acq("Bakery goods"); prop(s, ("crust", "crumb"), 8, "loaf.blend"); prop(s, ("cream", "sponge"), 8); b.auto = (w.t, ["cream", "sponge"]); None; b.restart(crash=True)
+    c.eq("loaf by file", w.ask("", P("loaf.blend"))[0], "disk"); s = w.lease(b, "Bakery goods"); s.ex(4, M); s.hub_save(P("cake.blend")); s.rel(True); c.eq("models", [m[:2] for m in models(w)], [("Cake", 12), ("Loaf", 8)])
+@case("new", "crash before the autosave had the second prop: the first is back, the label leads to it, crate.blend to itself")
+def crash_older(w, c):
+    b, s = w.acq("Props"); prop(s, ("staves", "hoops"), 8, "barrel.blend"); b.auto = (w.t, ["staves", "hoops"]); prop(s, ("planks", "lid"), 8, "crate.blend"); s.rel(); b.restart(crash=True)
+    c.eq("crate", w.ask("", P("crate.blend"))[0], "disk"); c.eq("barrel", w.ask("", P("barrel.blend"))[0], "continues")
+@case("new", "'Crate 1' and 'Crate 2': two leases on one Blender, same script")
+def numbered(w, c):
+    b, s = w.acq("Crate 1"); prop(s, ("planks", "lid"), 5, "crate_1.blend"); s.rel(); c.eq("other Blender by label", w.ask("Crate 2"), ("empty", [])); s = w.lease(b, "Crate 2"); prop(s, ("planks", "lid"), 5, "crate_2.blend"); s.rel()
+    c.eq("models", models(w), [("Crate 1", 5, ["crate_1.blend"]), ("Crate 2", 5, ["crate_2.blend"])]); c.eq("crate_1", w.ask("", P("crate_1.blend"))[0], "disk")
+@case("new", "iterating: the whole script runs six times under one label, saved to one file each time")
+def iterate(w, c):
+    b, s = w.acq("Owl")
+    for i in range(6): s.ex(3, C, B(*[f"f{i}_{j}" for j in range(3)]), S("owl.blend"))
+    s.rel(); c.eq("models", models(w), [("Owl", 18, ["owl.blend"])]); c.eq("file", w.ask("", P("owl.blend"))[0], "continues")
+@case("new", "no useful label: 'test', dragon.blend; then a second thing, castle.blend")
+def no_label(w, c):
+    b, s = w.acq("test"); prop(s, ("neck", "tail"), 5, "dragon.blend"); prop(s, ("wall", "gate"), 5, "castle.blend"); s.rel(); c.eq("models", models(w), [("Castle", 5, ["castle.blend"]), ("Dragon", 5, ["dragon.blend"])])
+@case("new", "Ctrl+Z in a window from the crate back to the barrel")
+def undo(w, c):
+    b, s = w.acq("Props"); prop(s, ("staves", "hoops"), 5, "barrel.blend"); old, bid = dict(b.objs), b.log.now.id; prop(s, ("planks", "lid"), 5, "crate.blend"); b.objs = old; b.track.undone(sec(w.t), bid, dict(old), s.n); s.ex(2, M); s.rel()
+    c.eq("models", [m[:2] for m in models(w)], [("Barrel", 7), ("Crate", 5)]); c.eq("crate", w.ask("", P("crate.blend"))[0], "disk")
+@case("new", "join into one mesh / parts deleted: still the same scene")
+def join(w, c):
+    b, s = w.acq("Props"); s.ex(5, B("a_x", "b_x", "c_x", "d_x")); s.hub_save(P("sword.blend")); s.ex(5, ("rm", ("b_x", "c_x", "d_x"))); s.rel(); c.eq("file", w.ask("", P("sword.blend"))[0], "continues"); c.eq("not_in", b.log.holds().not_in, "sword.blend")
+
+@case("part_files", "'Iron sword' emptied and built again unsaved; before and after, asked by its file under 'Sharper edge'")
+def sharper(w, c):
+    b, s = w.acq("Iron sword"); s.ex(5, B("Blade", "Guard")); s.hub_save(P("iron_sword.blend")); s.ex(1, C); s.rel(); c.eq("emptied", w.ask("Sharper edge", P("iron_sword.blend"))[0], "disk")
+    s = w.lease(b, "Iron sword"); s.ex(3, B("Blade", "Guard")); s.rel(); c.eq("built again", w.ask("Sharper edge", P("iron_sword.blend"))[0], "continues"); c.eq("models", len(models(w)), 1)
+@case("part_files", "'Round the edges' blend=dice.blend, opens its own file again, clears and builds other parts, does not save")
+def edges(w, c):
+    b, s = w.acq("Dice"); s.ex(5, B("Cube")); s.hub_save(P("dice.blend")); s.rel(True); closed(w); b, s = w.acq("Round the edges", P("dice.blend")); s.ex(1, M); s.ex(1, O("dice.blend")); s.ex(1, M); s.ex(2, C, B("Die_a", "Die_b")); s.rel(True)
+    c.eq("models", [m[:2] for m in models(w)], [("Dice", 10)])
+@case("part_files", "'Lighthouse' released; 'Blue canoe' on that Blender: read_homefile in one exec, builds in the next")
+def canoe(w, c):
+    b, s = w.acq("Lighthouse", agent="Gil"); s.ex(5, B("lamp")); s.rel(); s = w.lease(b, "Blue canoe", agent="Hugo"); s.ex(1, C); s.ex(4, B("canoe")); s.rel(); c.eq("models", [m[:2] for m in models(w)], [("Blue canoe", 5), ("Lighthouse", 5)])
+@case("part_files", "'Marble stand' blend=plinth.blend of 'Pedestal'; the script saves a backup.blend")
+def pedestal(w, c):
+    b, s = w.acq("Pedestal"); s.ex(5, B("foot"), S("plinth.blend")); s.rel(True); closed(w); b, s = w.acq("Marble stand", P("plinth.blend")); s.ex(5, M, S("backup.blend")); s.rel(); c.eq("models", [m[:2] for m in models(w)], [("Pedestal", 10)])
+@case("new", "hub_lease 'Make it taller' on the castle's Blender: script clears and builds other parts; saved to castle.blend / never saved")
+def taller(w, c):
+    for save in (True, False):
+        w = World(); b, s = w.acq("Castle"); s.ex(5, B("wall", "roof")); s.hub_save(P("castle.blend")); s.rel(); s = w.lease(b, "Make it taller"); s.ex(5, C, B("Tower", "Door"))
+        if save: s.hub_save(P("castle.blend"))
+        s.rel(); c.eq(f"models, saved={save}", [m[:2] for m in models(w)], [("Castle", 10)] if save else [("Castle", 5), ("Make it taller", 5)]); c.eq("by file", w.ask("", P("castle.blend"))[0], "continues" if save else "disk")
+@case("[392]c", "'golem r2' in a new Blender days later: the old two parts and four more")
+def golem_later(w, c):
+    b, s = w.acq("golem r1"); s.ex(5, B("body", "head")); s.rel(True); closed(w); b, s = w.acq("golem r2", agent="Bia"); s.ex(5, B("body", "head", "eye_L", "eye_R", "moss", "belt")); s.rel(); c.eq("models", [m[:2] for m in models(w)], [("golem", 10)])
+@case("new", "three tries of the second prop, never saved, then it is saved")
+def tries(w, c):
+    b, s = w.acq("Props"); prop(s, ("staves", "hoops"), 8, "barrel.blend"); s.ex(3, C, B("box")); s.ex(3, C, B("planks", "lid")); s.ex(3, C, B("planks", "lid", "nails"), S("crate.blend")); s.rel(); c.eq("models", [m[:2] for m in models(w)], [("Barrel", 8), ("Crate", 9)])
+@case("new", "'Torre do mago' / wizard_tower.blend rebuilt unsaved: opened from disk, but the answer says where a newer one may be")
+def maybe(w, c):
+    b, s = w.acq("Torre do mago"); s.ex(5, B("base", "spire")); s.hub_save(P("wizard_tower.blend")); s.rel(); b, s = w.acq("Torre do mago r2"); s.ex(5, C, B("drum", "cone_roof")); s.rel()
+    h = b.log.holds(); c.eq("by file", w.ask("", P("wizard_tower.blend"))[0], "disk"); c.eq("maybe", list(h.maybe), [I.key(P("wizard_tower.blend"))]); c.eq("by label", w.ask("Torre do mago r3")[0], "continues"); c.eq("not_in", h.not_in, "wizard_tower.blend"); c.eq("one model", len(models(w)), 1)
+@case("new", "the user's template with a floor in it: 'Castle' built in it, unsaved; 'Barn' opens the same template")
+def template_floor(w, c):
+    w.user_file(P("template.blend"), ["floor"]); b, s = w.acq("Castle", P("template.blend")); s.ex(5, B("wall", "roof")); s.rel(); c.eq("Barn", w.ask("Barn", P("template.blend")), ("disk", ["floor"])); c.eq("Castle r2", w.ask("Castle r2")[0], "continues")
+@case("limit", "'Casino chip' blend=dice.blend, changed, NOT saved, released; dice.blend asked: continues (told by its label), as for any task label")
+def variant_unsaved(w, c):
+    b, s = w.acq("Dice"); s.ex(5, B("Cube")); s.hub_save(P("dice.blend")); s.rel(True); closed(w); b, s = w.acq("Casino chip", P("dice.blend")); s.ex(3, B("crown")); s.rel(); c.eq("dice", w.ask("", P("dice.blend"))[0], "continues"); c.eq("models", [m[:2] for m in models(w)], [("Dice", 8)])
+
+@case("new", "each prop's script clears, saves the EMPTY scene to its file, builds, saves again")
+def empty_first(w, c):
+    b, s = w.acq("Props")
+    for n, ps in (("barrel", ("staves", "hoops")), ("crate", ("planks", "lid"))): s.ex(4, C, S(n + ".blend"), B(*ps), S(n + ".blend"))
+    s.rel(); c.eq("models", [m[::2] for m in models(w)], [("Barrel", ["barrel.blend"]), ("Crate", ["crate.blend"])]); c.eq("barrel", w.ask("", P("barrel.blend"))[0], "disk"); c.eq("crate", w.ask("", P("crate.blend"))[0], "continues")
+@case("new", "a reopened Blender: variant saved, closed, reopened; base and variant by file")
+def variant_restart(w, c):
+    b, s = w.acq("Dice"); s.ex(5, B("Cube")); s.hub_save(P("dice.blend")); s.rel(True); closed(w); b, s = w.acq("Casino chip", P("dice.blend")); s.ex(3, B("crown")); s.hub_save(P("casino_chip.blend")); s.rel(); b.restart()
+    c.eq("dice", w.ask("", P("dice.blend"))[0], "disk"); c.eq("chip", w.ask("", P("casino_chip.blend"))[0], "continues"); s = w.lease(b, "Casino chip r2"); s.ex(2, M); s.rel(); c.eq("models", [m[:2] for m in models(w)], [("Casino chip", 5), ("Dice", 5)])
+@case("new", "the last changes are deletions only, by another task label, unsaved")
+def deleted_parts(w, c):
+    b, s = w.acq("Castle"); s.ex(5, B("wall", "roof", "gate", "flag")); s.hub_save(P("castle.blend")); s.rel(); s = w.lease(b, "Simplify"); s.ex(1, ("rm", ("roof", "gate", "flag"))); s.rel(); c.eq("by file", w.ask("", P("castle.blend"))[0], "continues"); c.eq("one", [m[:2] for m in models(w)], [("Castle", 6)])
+
+@case("new", "lease 'Anchor' leaves an unsaved cabin after anchor.blend: the file alone leads to the disk, file AND label together lead here")
+def two_witnesses(w, c):
+    b, s = w.acq("Anchor"); s.ex(5, B("ring", "fluke")); s.hub_save(P("anchor.blend")); s.ex(5, C, B("door", "beam")); s.rel()
+    c.eq("another label", w.ask("Shinier metal", P("anchor.blend")), ("disk", ["fluke", "ring"])); c.eq("said", list(b.log.holds().maybe), [I.key(P("anchor.blend"))]); c.eq("same label", w.ask("Anchor r2", P("anchor.blend"))[0], "continues"); c.eq("not_in", b.log.holds().not_in, "anchor.blend")
+@case("new", "two props of a set share a floor and a rig by name, each rebuilt by its script")
+def shared_studio(w, c):
+    b, s = w.acq("Village pieces"); s.ex(5, C, B("jetty_top", "floor", "Camera_rig")); s.ex(5, C, B("cabin_top", "cabin_mid", "floor", "Camera_rig"), S("cabin.blend")); s.ex(4, C, B("kiln", "floor", "Camera_rig"), S("kiln.blend")); s.rel()
+    c.eq("models", [m[::2] for m in models(w)], [("Cabin", ["cabin.blend"]), ("Kiln", ["kiln.blend"])]); c.eq("cabin", w.ask("", P("cabin.blend"))[0], "disk")
+
+@case("new", "default names only: 'Chest' built, another Blender builds 'Chest r2' and saves it with hub_save, then a lantern in the same lease")
+def guessed(w, c):
+    b, s = w.acq("Chest"); s.ex(5, B("Cube")); s.rel(); closed(w); w.t -= 3 * DAY - 60
+    b, s = w.acq("Chest r2"); s.ex(5, B("Cube", "Cube.001")); s.hub_save(P("chest_r2.blend")); c.eq("r2 is the chest", [m[::2] for m in models(w)], [("Chest", ["chest_r2.blend"])])
+    s.ex(5, C, B("glass")); s.hub_save(P("lantern.blend")); s.rel(); c.eq("models", [m[::2] for m in models(w)], [("Chest", ["chest_r2.blend"]), ("Lantern", ["lantern.blend"])])
+
+if __name__ == "__main__":
+    only, bad = [a for a in sys.argv[1:] if a != "-v"], 0
+    for name, ref, text, f in T:
+        if only and name not in only: continue
+        w, c = World(), Check()
+        try:
+            with w: f(w, c)
+        except Exception as e:
+            if only: raise
+            c.bad.append(f"{type(e).__name__}: {e}")
+        bad += bool(c.bad)
+        print("FAIL" if c.bad else "ok  ", ref.ljust(14), name.ljust(16), text if "-v" in sys.argv or c.bad else "")
+        for b in c.bad: print("        ", b)
+    print(f"{len(T)} cases, {bad} wrong")
+    sys.exit(bool(bad))

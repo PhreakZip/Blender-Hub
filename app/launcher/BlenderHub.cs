@@ -149,10 +149,11 @@ static class Program
                 Unregister();
             }
             catch (Exception e) { if (!quiet) Say(e.Message, e.Message, MessageBoxIcon.Error); return 1; }
+            string back = "\npowershell -ExecutionPolicy Bypass -File \"" + Path.Combine(Path.GetDirectoryName(Here), "install.ps1") + "\" -ClaudeDesktop -FollowApp -NoApp";
             if (!quiet) Say("Blender Hub was removed.\n\nThe hub itself goes on working from this folder: delete it only if no agent uses it any more.\n" + Path.GetDirectoryName(Here)
-                                + "\n\nIf you chose to work without windows (-Background), run there, with the name of your client: install.ps1 -ClaudeDesktop -FollowApp -NoApp",
+                                + "\n\nIf you chose to work without windows (-Background), run this, with the name of your client:" + back,
                             "O Blender Hub foi removido.\n\nO hub em si continua funcionando nesta pasta: só a apague se nenhum agente o usa mais.\n" + Path.GetDirectoryName(Here)
-                                + "\n\nSe você escolheu trabalhar sem janelas (-Background), rode nela, com o nome do seu cliente: install.ps1 -ClaudeDesktop -FollowApp -NoApp", MessageBoxIcon.Information);
+                                + "\n\nSe você escolheu trabalhar sem janelas (-Background), rode isto, com o nome do seu cliente:" + back, MessageBoxIcon.Information);
             return 0;
         }
     }
