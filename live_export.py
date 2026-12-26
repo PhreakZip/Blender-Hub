@@ -354,7 +354,7 @@ class _Mat:
                 self.known, self.blobs = real
                 self.approx, self.uv, self.vc = set(was[0]), *was[1:]
             if self.lost:
-                p = self.paint([sock], lambda P: P.at(sock), "one", sock.type == "VALUE", peak)
+                p = self.paint([sock], lambda P: P.val(sock) if sock.type == "VALUE" else P.at(sock), "one", sock.type == "VALUE", peak)
                 if p:
                     return p if f == self._leaf else {"a": p}
         return self.raw(f, sock)
@@ -365,7 +365,7 @@ class _Mat:
         if not nodes or not all(n.bl_idname in live_paint.KNOWN | {"ShaderNodeRGB", "ShaderNodeValue"} for n in nodes):
             return None
         P = live_paint.Paint([sock], {}, {})
-        v = P.at(sock)[0, 0]
+        v = (P.val if sock.type == "VALUE" else P.at)(sock)[0, 0]
         return None if P.approx else self.const([float(x) for x in v] if len(v) > 1 else float(v[0]))
 
     def raw(self, f, sock):
@@ -765,6 +765,15 @@ def spent():
 
 
 def export(known, agent_of, stop, busy=lambda: False):
+    """See _export. No command runs meanwhile, so the links of the materials are read once."""
+    live_paint._LINKS[0] = {}
+    try:
+        return _export(known, agent_of, stop, busy)
+    finally:
+        live_paint._LINKS[0] = None
+
+
+def _export(known, agent_of, stop, busy):
     """(manifest, blobs, another pass must follow: 0, 1 or, only to go on painting, 2). None when `stop()` asked to give way to a
     waiting command (nothing was published). While `busy()` no picture is painted."""
     blobs, mats, geo, nodes, used = {}, {}, {}, [], {}

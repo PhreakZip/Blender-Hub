@@ -56,7 +56,7 @@ try:
 except Exception:
     np = None
 
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 LEASE_TTL_DEFAULT = 900.0
 LEASE_TTL_MAX = 3600.0
 NET_CMDS = {"ping", "status", "check_token", "live_watch", "live_blob", "render_cancel"}   # answered outside the queue, without bpy

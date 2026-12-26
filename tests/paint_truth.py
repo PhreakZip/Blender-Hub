@@ -205,7 +205,9 @@ def app(m):
     X._STALE[0], X._SPENT[0] = False, 0.0
     for some in (X._PIXELS, X._IMG_AT, X._SEEN, X._AGED, X._LAST):
         some.clear()
+    X.live_paint._LINKS[0] = {}  # as in a pass of export()
     d = X._Mat(m, set(), B).read()
+    X.live_paint._LINKS[0] = None
     q = (np.arange(Q) + .5) / Q
 
     def leaf(L):
@@ -261,6 +263,19 @@ def glow(n, c, s):
     return e.outputs[0]
 
 
+def vector(n, op, *v):
+    x = node(n, "ShaderNodeVectorMath", operation=op)
+    for i, y in enumerate(v):
+        put(n, x.inputs["Scale" if op == "SCALE" and i else i], y)
+    return x.outputs["Value" if op == "DOT_PRODUCT" else "Vector"]
+
+
+def through(n, t, v, **k):
+    x = node(n, t, **k)
+    put(n, x.inputs[0], v)
+    return x.outputs[0]
+
+
 def over(n, f, a, b):
     s = node(n, "ShaderNodeMixShader")
     for i, v in enumerate((f, a, b)):
@@ -286,6 +301,13 @@ CASES = {
     "a lamp painted over a tinted image": lambda n: over(n, tex(n, DISC), surface(n, mix(n, "MULTIPLY", 1.0, tex(n, COLOR[0]), (.9, .5, .3, 1))), glow(n, CYAN, 3.0)),
     "a lamp whose strength is a map too": lambda n: over(n, tex(n, DISC), surface(n, (.8, .8, .8, 1)), glow(n, CYAN, calc(n, "MULTIPLY", tex(n, DISC), 3.0))),
     "a lamp in the first input": lambda n: over(n, tex(n, DISC), glow(n, tex(n, COLOR[1]), calc(n, "MULTIPLY", tex(n, GRAY[1]), 2.0)), surface(n, PAINT)),
+    "a glow of the colour where a mask is white (Vector Math)": lambda n: glow(n, vector(n, "MULTIPLY", tex(n, COLOR[0]), tex(n, DISC)), 1.0),
+    "Vector Math: scaled and added": lambda n: glow(n, vector(n, "ADD", vector(n, "SCALE", tex(n, COLOR[0]), .4), vector(n, "MINIMUM", tex(n, COLOR[1]), (.3, .5, .2))), 1.0),
+    "Vector Math: fraction and dot product": lambda n: glow(n, vector(n, "MULTIPLY_ADD", tex(n, COLOR[1]), (.5, .5, .5), (.1, 0, .2)), vector(n, "DOT_PRODUCT", tex(n, COLOR[0]), (.3, .4, .3))),
+    "Vector Math: a coloured vector into a number is its mean": lambda n: glow(n, CYAN, vector(n, "ABSOLUTE", tex(n, COLOR[0]))),
+    "a coloured vector into RGB to BW is its brightness": lambda n: glow(n, CYAN, through(n, "ShaderNodeRGBToBW", vector(n, "ABSOLUTE", tex(n, COLOR[0])))),
+    "a colour through a muted Vector Math stays a colour": lambda n: glow(n, CYAN, through(n, "ShaderNodeVectorMath", tex(n, COLOR[0]), mute=True)),
+    "a vector through a muted Gamma stays a vector": lambda n: glow(n, CYAN, through(n, "ShaderNodeGamma", vector(n, "ABSOLUTE", tex(n, COLOR[0])), mute=True)),
     "a leaf cut by Map Range backwards": lambda n: over(n, _range(n, tex(n, DISC)), node(n, "ShaderNodeBsdfTransparent").outputs[0], surface(n, tex(n, COLOR[0]))),
     "a leaf cut by a ramp and an Invert": lambda n: over(n, _turned(n, ramp(n, tex(n, DISC), (.3, .7), (0.0, 1.0))), node(n, "ShaderNodeBsdfTransparent").outputs[0], surface(n, tex(n, COLOR[0]))),
 }

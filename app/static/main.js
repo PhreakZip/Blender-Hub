@@ -1,4 +1,4 @@
-import { Renderer, bounds, srgb } from './gl.js';
+import { Renderer, bounds, subject, srgb } from './gl.js';
 import { Camera, TOP } from './camera.js';
 import { t, num, dur, age, ago, clock, day, moment, monthOf, getLang, setLang } from './i18n.js';
 
@@ -170,17 +170,23 @@ function go(view) {
 }
 
 // ---- the small previews: drawn with the same renderer, only when the model changed
-let thumbTimer = 0;
+let thumbTimer = 0, lastThumb = null;
 function thumbs() { if (!S.open && !thumbTimer) thumbTimer = setTimeout(() => { thumbTimer = 0; drawThumbs(); }, 30); }
-const portrait = b => { const ctr = [0, 1, 2].map(i => (b[0][i] + b[1][i]) / 2), rad = Math.max(Math.hypot(...b[1].map((v, i) => v - b[0][i])) / 2, 1e-3), fov = .6, f = Camera.fit(ctr, rad, fov, 4 / 3); return { eye: f.eye, dir: f.dir, fov, near: Math.max(f.d - rad * 1.3, rad * .02), far: f.d + rad * 1.3 }; };
+const portrait = (b, all) => { const ctr = [0, 1, 2].map(i => (b[0][i] + b[1][i]) / 2), rad = Math.max(Math.hypot(...b[1].map((v, i) => v - b[0][i])) / 2, 1e-3), fov = .6, f = Camera.fit(ctr, rad, fov, 4 / 3); const far = Math.hypot(...all[0].map((v, i) => (v + all[1][i]) / 2 - f.eye[i])) + Math.hypot(...all[1].map((v, i) => v - all[0][i])) / 2, big = far > f.d + rad * 1.3; return { eye: f.eye, dir: f.dir, fov, near: big ? rad * .02 : Math.max(f.d - rad * 1.3, rad * .02), far: big ? far : f.d + rad * 1.3 }; };
 function drawThumbs() {
-  if (S.open || document.hidden) return;
-  for (const [id, c] of S.view === 'history' ? hcards : cards) {
+  if (S.open || document.hidden || R.gl.isContextLost()) return;
+  const t0 = performance.now(), list = [...(S.view === 'history' ? hcards : cards)], next = list.findIndex(x => x[0] === lastThumb) + 1;
+  for (const [id, c] of [...list.slice(next), ...list.slice(0, next)]) {  // after the last one drawn: a model that always changes does not keep the others waiting
     const m = models.get(id); if (!m || !m.nodes.length || c.drawn === m.key || c.near === false) continue;
-    for (const n of m.nodes) if (n.g) R.geometry(n.g);
-    const b = bounds(m.nodes, R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo); if (!b) continue;
-    const ok = R.draw(m, portrait(b), { mode: 0, w: 480, h: 360, bg: BG[0], bounds: b });
-    c.cv.getContext('2d').drawImage(R.canvas, 0, 0); if (ok) c.drawn = m.key;
+    // once, when all of it is here, and not again for every piece that comes
+    let wait = false; for (const n of m.nodes) if (n.g && !R.geometry(n.g) && R.geo.get(n.g) === null) wait = true;
+    for (const k of c.waits || []) if (R.tex.get(k) === null) wait = true;
+    if (wait || c.tried === m.key && c.want.size && ![...c.want].some(k => R.geo.get(k) || R.tex.get(k) || R.retry(k))) continue;  // what it lacks cannot be loaded: not again until it is tried again
+    if (performance.now() - t0 > 20) { thumbs(); break; }  // the page stays quick: the others in a moment
+    const b = subject(m.nodes, R.geo); if (!b) continue;
+    const all = bounds(m.nodes, R.geo), ok = R.draw(m, portrait(b, all), { mode: 0, w: 480, h: 360, bg: BG[0], bounds: all });
+    lastThumb = id; c.waits = R.waits; c.want = R.want; c.tried = m.key; if (R.waits.size) continue;
+    c.cv.getContext('2d').drawImage(R.canvas, 0, 0); if (ok && !R.want.size) c.drawn = m.key;
     c.shown = c.none.hidden = true;
   }
   tidy();
@@ -216,7 +222,7 @@ const again = m => { cam.keep = cam.keep || cam.touched; cam.touched = false; m.
 // The scene was replaced: the view the user turned stays, unless what is there now is of another size or somewhere else.
 function refit(m) {
   if (!m.nodes.every(n => !n.g || R.geo.get(n.g))) return;
-  const box = bounds(m.nodes, R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo); if (!box) return;
+  const box = subject(m.nodes, R.geo); if (!box) return;
   if (m.was) {
     const len = b => Math.hypot(...b[1].map((v, i) => v - b[0][i])), k = len(box) / Math.max(len(m.was), 1e-6);
     const off = Math.hypot(...box[0].map((v, i) => (v + box[1][i] - m.was[0][i] - m.was[1][i]) / 2));
@@ -232,7 +238,7 @@ function drawModel() {
   const [w, h, dpr] = size(), b = bounds(visible(m), R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo);
   refit(m);
   if (b && !m.framed && cam.touched && !cam.fly) again(m);  // there was nothing to look at yet: only the angle is the user's
-  if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && m.posing)) { cam.frame(bounds(m.nodes, R.geo, n => n.disp === 'wire') || b, false, !!cam.keep); m.framed = m.key; } }
+  if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && m.posing)) { cam.frame(subject(m.nodes, R.geo) || b, false, !!cam.keep); m.framed = m.key; } }
   const t0 = performance.now(), D = m.diff, k = D && !m.posing ? Math.max(0, 1 - (t0 - D.at) / 2600) : 0;
   const tint = k > 0 && S.mode !== 4 ? id => D.add.has(id) ? [.16, .62, .31, .62 * k] : D.mod.has(id) ? [.89, .54, .08, .55 * k] : null : null, sel = S.sel, lit = id => id === sel && S.mode !== 4 ? [.95, .66, .16, .3] : tint ? tint(id) : null;
   m.whole = R.draw(m, cam.view(), { mode: S.mode, unlit: S.unlit, through: S.through, hidden: S.hidden, only: S.only, tint: lit, selected: sel, w, h, bg: BG[S.mode], bounds: b, grid: S.grid && { px: dpr, dist: cam.dist, line: FLOOR[S.mode], axis: S.mode === 4 ? .5 : .85 } }); compass();
@@ -314,7 +320,7 @@ function compass() { // only when the camera turned; the order in the page never
 }
 function names() { $('#gizmo').setAttribute('aria-label', t('gridT')); for (const v of VIEWS) { const s = `${t('v_' + v.key)} (${v.back ? 'Ctrl + ' : ''}${t('numpad')} ${v.pad})`; v.ball.title = s; v.ball.setAttribute('aria-label', s); } }
 
-function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel && m.nodes.filter(n => n.id === S.sel); if (s?.length || S.only) cam.touched = true; cam.frame(bounds(s && s.length ? s : visible(m), R.geo) || bounds(m.nodes, R.geo)); }
+function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel && m.nodes.filter(n => n.id === S.sel); if (s?.length || S.only) cam.touched = true; cam.frame((s?.length ? bounds(s, R.geo) : S.only ? bounds(visible(m), R.geo) : subject(visible(m), R.geo)) || bounds(m.nodes, R.geo)); }
 
 function hint() {
   const m = models.get(S.open), j = jobOf(S.open); $('#gizmo').hidden = !m || !S.grid;

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.17.0 — 2026-12-26
+- **3D previews for the models made before 0.15:** `python previews.py` opens the autosaves of every model of the history that has no 3D copy, several Blenders at a time and without a window, and keeps its last shape, triangles and parts. The `.blend` files are only read. 277 models took about two minutes.
+- **The history loads at once:** the previews on the screen took up to 17 s with many finished models, now under a second. The browser put every piece on its disk before the page got it (up to 0.4 s each); and each card is drawn once, when all of it is there, not again for every piece of every card.
+- **Live preview of heavy materials up to 28 times faster** (52 s to 1.9 s in the worst model): Blender's own list of the links of a socket reads the whole node tree each time; it is now read once per pass. Same result.
+- *Vector Math* nodes are computed. A glow made of a colour times a mask was shown as a white part.
+- A large floor no longer makes the model tiny: a preview, the first view and **F** frame what stands on it.
+
 ## 0.16.0 — 2026-12-26
 - **The app shows the grid, the X and Y axes and Blender's view gizmo** (button *Grid* or G, remembered; on by default). The gizmo turns with the camera; its balls and numpad 1 / 3 / 7 (Ctrl: opposite) go to the straight views around the model, a drag on it orbits. The grid is hidden behind the model, never flickers with a base that lies on the floor, and fits a ring as well as a city. A still model still costs nothing.
 - **Blender's grey (`#3f3f3f`) is the background** of the previews and of the Texture, No texture and Wireframe views; it was almost black. Rendered and Emissive keep theirs.

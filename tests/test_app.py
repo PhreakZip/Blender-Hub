@@ -24,9 +24,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "which", "record", "history", "models", "files", "sets", "mixups", "newest", "apart", "rounds", "between", "rush", "beside", "handover", "notices", "saveback", "pictures", "names"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "which", "record", "history", "models", "files", "sets", "mixups", "newest", "apart", "rounds", "between", "rush", "beside", "handover", "notices", "saveback", "pictures", "names", "previews"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701, "sets": 14941, "which": 15181, "mixups": 15421, "newest": 15661, "apart": 15901, "rounds": 16141, "rush": 16381, "between": 16621, "beside": 16861, "handover": 17341, "saveback": 17581, "notices": 17821, "names": 17101, "pictures": 18061}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701, "sets": 14941, "which": 15181, "mixups": 15421, "newest": 15661, "apart": 15901, "rounds": 16141, "rush": 16381, "between": 16621, "beside": 16861, "handover": 17341, "saveback": 17581, "notices": 17821, "names": 17101, "previews": 18301, "pictures": 18061}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -55,7 +55,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "which": part_which, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files, "sets": part_sets, "mixups": part_mixups, "newest": part_newest, "apart": part_apart, "rounds": part_rounds, "rush": part_rush, "between": part_between, "beside": part_beside, "handover": part_handover, "saveback": part_saveback, "pictures": part_pictures, "notices": part_notices, "names": part_names}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "which": part_which, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files, "sets": part_sets, "mixups": part_mixups, "newest": part_newest, "apart": part_apart, "rounds": part_rounds, "rush": part_rush, "between": part_between, "beside": part_beside, "handover": part_handover, "saveback": part_saveback, "pictures": part_pictures, "notices": part_notices, "names": part_names, "previews": part_previews}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -848,7 +848,7 @@ def part_server(hub, H):
         m = json.loads(raw)
         ids = [n["g"] for n in m["nodes"] if n.get("g")]
         got = [http_(port, "GET", "/api/blob/" + i, tok) for i in ids]
-        check("every geometry is served, cacheable forever", got and all(g[0] == 200 and g[1][:4] == b"BHG1" and "immutable" in g[2]["Cache-Control"] for g in got))
+        check("every geometry is served, and never waits for the browser's disk cache", got and all(g[0] == 200 and g[1][:4] == b"BHG1" and g[2]["Cache-Control"] == "no-store" for g in got))
         H.call("s1", "turntable", token=t, agent="A", collection="Agent_A", views=2, size=64)
         t0, sheet = time.time(), None
         while time.time() - t0 < 12 and not sheet:
@@ -5858,6 +5858,68 @@ def part_rush(hub, H):
     [t.start() for t in ts]
     [t.join() for t in ts]
     check(f"five jobs take turns in three Blenders: each finds its own work ({len(turns)} turns)", not bad and len(turns) > 10, bad[:3])
+
+
+def part_previews(hub, H):
+    """previews.py: 3D copies for the models made before there was a history."""
+    import history as hi
+    import previews
+    H.start_worker("n1")
+    t = lease(H, "n1", ttl=900)
+    # the state of a client from the Microsoft Store: its files were saved under the public path, <STATE>/bh
+    state = os.path.join(STATE, "Packages", "Some.Client_1", "LocalCache", "Local", "bh")
+    dirs = {k: os.path.join(state, "autosave", k) for k in ("w0-20261201-101010", "w1-20261202-101010", "w2-20261203-101010", "w3-20261204-101010", "w4-20261205-101010", "w5")}
+    for k, d in dirs.items():
+        os.makedirs(d)
+        json.dump({"keys": {"Dora" + k[1] + " \U0001F98A\u6728": "h"}}, open(os.path.join(d, "keys.json"), "w"))
+    os.makedirs(os.path.join(STATE, "tex"))
+    code = """
+import numpy as np, os
+def save(k, i): bpy.ops.wm.save_as_mainfile(filepath=os.path.join(args["dirs"][k], f"20261201-09000{i}-001.blend"), copy=True, relative_remap=False)
+def wipe():
+    for o in list(bpy.data.objects): bpy.data.objects.remove(o)
+W = sorted(args["dirs"])
+wipe(); bpy.ops.mesh.primitive_cube_add(); save(W[0], 0); bpy.ops.mesh.primitive_uv_sphere_add(segments=8, ring_count=4, location=(3, 0, 0)); o = bpy.context.object
+i = bpy.data.images.new("a", 8, 8); i.filepath_raw = os.path.join(args["tex"], "a.png"); i.file_format = "PNG"; i.save(); bpy.data.images.remove(i); i = bpy.data.images.load(os.path.join(args["tex"], "a.png")); i.filepath_raw = "//../../../tex/a.png"
+m = bpy.data.materials.new("m"); m.use_nodes = True; x = m.node_tree.nodes.new("ShaderNodeTexImage"); x.image = i; m.node_tree.links.new(x.outputs[0], m.node_tree.nodes["Principled BSDF"].inputs["Base Color"]); o.data.materials.append(m)
+save(W[0], 1); wipe(); bpy.ops.mesh.primitive_cube_add(); save(W[1], 0); save(W[2], 0); save(W[4], 0); save(W[5], 0); wipe(); save(W[1], 1); save(W[3], 0)
+"""
+    run(H, "n1", t, code, args={"dirs": dirs, "tex": os.path.join(STATE, "tex")})
+    open(os.path.join(dirs["w2-20261203-101010"], "20261201-090009-001.blend"), "wb").write(b"cut off")
+    hi.import_old(state, {"w5"})
+    json.dump({"w5": {"pid": 1}}, open(os.path.join(state, "registry.json"), "w"))
+    ids = [hi.old_id(d) for d in dirs.values()]
+    hi.delete(state, ids[4])
+    files = {f: open(f, "rb").read() for d in dirs.values() for f in glob.glob(os.path.join(d, "*"))}
+    go = lambda *a: subprocess.run([sys.executable, os.path.join(ROOT, "previews.py"), "--state", state, *a], capture_output=True, encoding="utf-8", timeout=300, env={k: v for k, v in os.environ.items() if k != "PYTHONIOENCODING"})
+    n = go("--list")
+    check("previews --list counts the models without one and makes nothing", n.stdout.startswith("4 to make, 0 whose") and not any(hi.read_manifest(state, i) for i in ids), n.stdout + n.stderr)
+    out, got = go("--jobs", "2"), [hi.read_manifest(state, i) for i in ids]
+    old, first = [hi.load(os.path.join(hi.folder(state, i), "old.json")) for i in ids], out.stdout
+    check("a model of an older version gets its last shape", got[0] and len(got[0]["nodes"]) == 2 and old[0]["tris"] == got[0]["tris"] == 12 + 48 and old[0]["objects"] == 2, out.stdout + out.stderr)
+    leaf = next(iter(got[0]["mats"].values()))["base"]["a"] if got[0] else {}
+    check("with its images, also when the file was saved under the other name of the folder", leaf.get("tex") and hi.read_blob(state, ids[0], leaf["tex"]), leaf)
+    check("an emptied scene, or a damaged file: the shape before it", got[1] and got[1]["tris"] == 12 and got[2] and got[2]["tris"] == 12, out.stdout)
+    check("nothing to show is said, and what was deleted from the history stays deleted", got[3] is None and "no model in its autosaves" in out.stdout and got[4] is None and out.returncode == 0, out.stdout)
+    check("the autosaves are only read", files == {f: open(f, "rb").read() for d in dirs.values() for f in glob.glob(os.path.join(d, "*"))})
+    z = os.path.join(hi.folder(state, ids[0]), "model.zip")
+    check("a preview is as old as its model: when space runs out, the oldest go first", abs(os.path.getmtime(z) - old[0]["last"]) < 1)
+    was = os.stat(z).st_mtime_ns, os.path.getsize(z)
+    out = go("--only", "dora0")
+    check("again: what is there is not made twice", out.stdout.startswith("0 to make") and was == (os.stat(z).st_mtime_ns, os.path.getsize(z)), out.stdout)
+    check("a name in any alphabet can be printed into a pipe", "Dora3 \U0001F98A\u6728" in first, first)
+    check("a model that is open in a Blender now is not finished: it is left alone", hi.read_manifest(state, ids[5]) is None and not os.path.isdir(hi.folder(state, ids[5])) and ids[5] not in [x[0] for x in previews.missing(state, {"w5"})])
+    d = hi.folder(state, ids[1])
+    os.remove(os.path.join(d, "model.zip"))
+    todo = next(x for x in previews.missing(state) if x[0] == ids[1])
+    hi.store(os.path.join(d, "1-1-0.json"), {"id": ids[1]})
+    hi.write_model(state, ids[1], {"nodes": [], "mats": {}, "tris": 999}, [], {})
+    from blender_paths import find_blender
+    r = previews.one(find_blender(), state, *todo[::2], STATE)
+    check("worked on again while the tool runs: the newer shape stays", "changed" in r.get("error", "") and hi.read_manifest(state, ids[1])["tris"] == 999, r)
+    os.remove(os.path.join(d, "model.zip"))
+    check("worked on again and without a copy: its old autosave is not its last shape", ids[1] not in [x[0] for x in previews.missing(state)])
+    check("the two names of a folder of the Store", previews.bases(r"C:\Users\a\AppData\Local\Packages\X_1\LocalCache\Local\blender-hub\autosave\w0")[0] == r"C:\Users\a\AppData\Local\blender-hub\autosave\w0")
 
 
 def _not_in(hub, H, w):

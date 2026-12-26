@@ -19,7 +19,8 @@ _TO_SRGB = np.rint(np.where(_TO_SRGB <= 0.0031308, _TO_SRGB * 12.92, 1.055 * _TO
 _SKIP = {p.identifier for p in bpy.types.Node.bl_rna.properties} - {"mute"}
 PROCEDURAL = {"ShaderNodeAmbientOcclusion": 1.0, "ShaderNodeFresnel": 0.1, "ShaderNodeLayerWeight": 0.3}  # else 0.5
 KNOWN = {"ShaderNode" + x for x in ("Mix", "MixRGB", "ValToRGB", "Math", "MapRange", "Clamp", "Invert", "SeparateColor", "CombineColor", "RGBToBW",
-                                    "Gamma", "BrightContrast", "HueSaturation")}
+                                    "Gamma", "BrightContrast", "HueSaturation", "VectorMath")}
+VECTOR = {"ADD", "SUBTRACT", "MULTIPLY", "DIVIDE", "MULTIPLY_ADD", "MINIMUM", "MAXIMUM", "ABSOLUTE", "FLOOR", "CEIL", "MODULO", "SINE", "COSINE", "SIGN", "POWER", "ROUND"}  # the same as Math, once per channel
 
 
 class CannotPaint(Exception):
@@ -35,11 +36,30 @@ def srgb(x):
     return np.where(x <= 0.0031308, x * 12.92, 1.055 * np.power(x, 1 / 2.4) - 0.055)
 
 
+_LINKS = [None]  # during one pass of live_export: {node tree: {input: its link}}; socket.links reads every link of the tree each time
+
+
+def _link(sock):
+    """The link that counts, of an input."""
+    if _LINKS[0] is None:
+        return next((x for x in sock.links if not x.is_muted), None)
+    tree = sock.id_data
+    k = tree.as_pointer()
+    if k not in _LINKS[0]:
+        at = _LINKS[0][k] = {}
+        for x in tree.links:
+            if not x.is_muted:
+                to = x.to_socket.as_pointer()
+                if to not in at or x.multi_input_sort_id < at[to].multi_input_sort_id:
+                    at[to] = x
+    return _LINKS[0][k].get(sock.as_pointer())
+
+
 def source(sock):
     """(node, output socket) feeding a socket, through reroutes; None when unlinked."""
     seen = 0
     while sock is not None and sock.is_linked and seen < 64:
-        ln = next((x for x in sock.links if not x.is_muted), None)
+        ln = _link(sock)
         if ln is None:
             return None
         nd = ln.from_node
@@ -270,12 +290,24 @@ class Paint:
 
     def val(self, sock):
         a = self.at(sock)
-        return a if a.shape[-1] == 1 else (a[..., :3] @ LUMA)[..., None]
+        if a.shape[-1] == 1:
+            return a
+        # as Blender: a vector into a number is the mean of its parts, a colour its brightness
+        return a[..., :3].mean(-1, keepdims=True) if sock.type != "RGBA" and self.kind(sock) == "VECTOR" else (a[..., :3] @ LUMA)[..., None]
+
+    @staticmethod
+    def kind(sock):
+        """Type of what really arrives here, None for nothing: a muted node only passes on what is linked to it."""
+        src = source(sock)
+        while src and src[0].mute:
+            inner = next((x.from_socket for x in src[0].internal_links if x.to_socket == src[1]), None)
+            src = source(inner) if inner is not None else None
+        return src[1].type if src else None
 
     def at(self, sock):
         """(rows, columns, 1 or 3); (1, 1, n) for a constant."""
         src = source(sock)
-        if src is None:
+        if src is None or src[0].mute and self.kind(sock) is None:  # nothing arrives: its own value
             v = getattr(sock, "default_value", 0.0)
             return np.array(list(v)[:3] if hasattr(v, "__len__") else [v], np.float32).reshape(1, 1, -1)
         nd, out = src
@@ -377,6 +409,17 @@ class Paint:
                 self.approx.add(nd.bl_label)
                 r = self.val(nd.inputs[0])
             return r.clip(0, 1) if nd.use_clamp else r
+        if t == "ShaderNodeVectorMath":  # a colour goes through it as three numbers
+            a, b, c = (self.at(i) for i in nd.inputs[:3])
+            if nd.operation == "SCALE":
+                return a * self.val(nd.inputs["Scale"])
+            if nd.operation == "DOT_PRODUCT":
+                return np.sum(np.broadcast_to(a * b, (*np.broadcast_shapes(a.shape, b.shape)[:2], 3)), -1, keepdims=True)
+            r = _math(nd.operation, a, b, c) if nd.operation in VECTOR else _math("FRACT", a, b, c) if nd.operation == "FRACTION" else None
+            if r is None:
+                self.approx.add(nd.bl_label)
+                r = a
+            return r
         if t == "ShaderNodeClamp":
             x, lo, hi = (self.val(i) for i in nd.inputs[:3])
             return np.minimum(np.maximum(x, np.minimum(lo, hi) if nd.clamp_type == "RANGE" else lo), np.maximum(lo, hi) if nd.clamp_type == "RANGE" else hi)

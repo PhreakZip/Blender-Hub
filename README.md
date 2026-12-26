@@ -281,7 +281,7 @@ For fully independent tasks (10 different assets), give each agent its own **exc
 Optional (see [Install](#install-humans)). Opens by itself when an agent starts working (without taking the keyboard from you), or from the **Blender Hub** desktop shortcut. Close it whenever you like: the agents go on, and it does not reopen on its own for 8 hours.
 
 - **Bench:** one card per job in progress with a live 3D preview, the current step, triangles, parts, the running creation time and the number of reviews. Below, **Recent**: what was finished while you were not looking, marked *New* until you open it. What you did not open yet stays for a week; what you did, for a day.
-- **History:** every model the agents ever made, newest first, with search by model, agent or file name. Each keeps its last shape in 3D, latest photo, agents, activity, creation date, total creation time and reviews. *Delete from history* removes the record, never a `.blend`. Models made before 0.15 are listed with what is known of them (date, agent and photo; not their time).
+- **History:** every model the agents ever made, newest first, with search by model, agent or file name. Each keeps its last shape in 3D, latest photo, agents, activity, creation date, total creation time and reviews. *Delete from history* removes the record, never a `.blend`. Models made before 0.15 are listed with what is known of them (date, agent and photo; not their time); `python previews.py` gives them their 3D shape from their autosaves.
 - **Model:** click a card. Views: *Texture* (and *Unlit*), *No texture*, *Wireframe* (and *See through*), *Rendered* (Blender's materials under the hub's review light) and *Emissive*. List of parts (new ones green, changed ones amber; hide, isolate, frame), activity log with what each command changed, and the latest photo the agent took.
 - **Grid, axes and view gizmo,** as in Blender, on Blender's grey background: button *Grid* or **G**. The spacing follows the zoom (powers of ten). Click a ball of the gizmo to look from that side, click it again for the opposite one, drag it to orbit; **numpad 1 / 3 / 7** are front, right and top, with **Ctrl** the opposite. The view stays in perspective. *Rendered* keeps the grey of the hub's sheets and *Emissive* a black background, to compare and to judge the glow.
 - **Camera:** right button turns, **WASD** flies, **Q/E** down/up, **Shift** slow, wheel zooms, middle button pans, **Alt + left button** orbits, **F** frames, **1** to **5** change the view.
@@ -395,7 +395,7 @@ Environment variables (set them in the MCP entry's `env`):
 ## Testing
 ```powershell
 python tests\test_suite.py --max-workers 10 --jobs 20    # add --part core|life|window|mcp to run the parts side by side
-python tests\test_app.py                                  # or render | robust | safe | live | export | server | rig | joints | photo | scatter | sources | kits | images | paint | reviews | again | closed | which | record | history | models | files | sets | mixups | newest | apart | rounds | between | rush | beside | handover | notices | saveback | pictures | names
+python tests\test_app.py                                  # or render | robust | safe | live | export | server | rig | joints | photo | scatter | sources | kits | images | paint | reviews | again | closed | which | record | history | models | files | sets | mixups | newest | apart | rounds | between | rush | beside | handover | notices | saveback | pictures | names | previews
 ```
 <details>
 <summary>What the tests cover</summary>

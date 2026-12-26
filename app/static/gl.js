@@ -176,7 +176,7 @@ export class Renderer {
   init() {
     const gl = this.gl = this.canvas.getContext('webgl2', { antialias: true, alpha: false, powerPreference: 'low-power', preserveDrawingBuffer: false });
     if (!gl) throw new Error('WebGL2');
-    this.geo = new Map(); this.tex = new Map();
+    this.geo = new Map(); this.tex = new Map(); this.waits = new Set(); this.want = new Set();
     const link = (vs, fs) => {
       const p = gl.createProgram(), u = {}; gl.attachShader(p, compile(gl, gl.VERTEX_SHADER, vs)); gl.attachShader(p, compile(gl, gl.FRAGMENT_SHADER, fs)); gl.linkProgram(p);
       if (!gl.getProgramParameter(p, gl.LINK_STATUS) && !gl.isContextLost()) throw new Error(gl.getProgramInfoLog(p));
@@ -248,8 +248,9 @@ export class Renderer {
     const key = leaf.tex + (leaf.lin ? 'L' : 'S');
     const hit = this.tex.get(key);
     if (hit) { hit.used = performance.now(); return hit; }
+    this.want.add(key); if (hit === null) this.waits.add(key);
     if (hit === null || !this.retry(key)) return this.white;
-    this.tex.set(key, null);
+    this.tex.set(key, null); this.waits.add(key);
     this.loadBlob(leaf.tex).then(b => this.uploadImage(b, leaf.lin)).then(t => { this.tex.set(key, t); this.failed.delete(key); this.onReady(); })
       .catch(() => { this.tex.delete(key); this.failed.set(key, performance.now()); setTimeout(() => this.onReady(), 4200); });
     return this.white;
@@ -273,7 +274,7 @@ export class Renderer {
   }
 
   // Frees what no model on the bench refers to (old versions) and, when it is a lot, what was not drawn lately
-  // (the browser cache still has it). `keep`: ids of every current model.
+  // (the server gives it again in a moment). `keep`: ids of every current model.
   sweep(keep, limit = 400e6) {
     const gl = this.gl, id = k => k[0] === 't' ? k.slice(0, -1) : k; let total = 0, freed = false; const all = [], t0 = performance.now();
     for (const [k, g] of this.geo) if (g) { total += g.bytes; all.push([g.used, k, this.geo, g]); }
@@ -333,13 +334,13 @@ export class Renderer {
     const gl = this.gl, u = this.u, w = opt.w, h = opt.h, { mode } = opt;
     if (gl.isContextLost()) return false;
     if (this.canvas.width !== w || this.canvas.height !== h) { this.canvas.width = w; this.canvas.height = h; }
-    let ready = true;
+    let ready = true; this.waits = new Set(); this.want = new Set(); // the pictures on their way; all that this model lacks, also what could not be loaded
     const items = [];
     for (const n of model.nodes) {
       if (opt.hidden && opt.hidden.has(n.id) || opt.only && !opt.only.has(n.id)) continue;
       if (mode === 3 && n.norender) continue;
       const g = n.g && this.geometry(n.g);
-      if (n.g && !g) { ready = false; continue; }
+      if (n.g && !g) { ready = false; this.want.add(n.g); continue; }
       if (g) items.push({ n, g, det: M4.det(n.m) });
     }
     gl.useProgram(this.prog); gl.enable(gl.DEPTH_TEST); gl.depthFunc(gl.LEQUAL); gl.disable(gl.BLEND); gl.depthMask(true);
@@ -385,8 +386,7 @@ export class Renderer {
     gl.uniform1i(u.uMode, 9); gl.uniform1f(u.uTintA, 0); gl.uniform1f(u.uPull, .00004); gl.enable(gl.BLEND); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     for (const [{ n, g }, c] of lines) { gl.uniformMatrix4fv(u.uM, false, n.m); gl.uniform4fv(u.uLine, c); gl.bindVertexArray(g.evao); gl.drawElements(gl.LINES, g.ne * 2, gl.UNSIGNED_INT, 0); }
     gl.bindVertexArray(null); gl.disable(gl.BLEND);
-    for (const x of this.tex.values()) if (x === null) ready = false;
-    return ready;
+    return ready && !this.waits.size;
   }
 
   // The plane Z=0 with its X and Y axes. grid: {px: device pixels per CSS pixel, dist: how far the camera looks, line: rgba, axis: alpha}
@@ -437,4 +437,17 @@ export function bounds(nodes, geo, skip) {
     for (let i = 0; i < 8; i++) { const p = M4.point(n.m, [g.bbox[i & 1][0], g.bbox[i >> 1 & 1][1], g.bbox[i >> 2 & 1][2]]); for (let k = 0; k < 3; k++) { lo[k] = Math.min(lo[k], p[k]); hi[k] = Math.max(hi[k], p[k]); } any = true; }
   }
   return any ? [lo, hi] : null;
+}
+
+// What a view of the model should show: neither guides in wire nor a floor that dwarfs what stands on it.
+export function subject(nodes, geo) {
+  const size = b => Math.hypot(...b[1].map((v, i) => v - b[0][i])), join = (a, b) => a ? [a[0].map((v, i) => Math.min(v, b[0][i])), a[1].map((v, i) => Math.max(v, b[1][i]))] : b;
+  let rest = null; const flat = [];
+  for (const n of nodes) {
+    const b = n.disp !== 'wire' && bounds([n], geo); if (!b) continue;
+    if (b[1][2] - b[0][2] <= .02 * Math.max(b[1][0] - b[0][0], b[1][1] - b[0][1])) flat.push(b); else rest = join(rest, b);
+  }
+  const most = rest ? 4 * size(rest) : Infinity;
+  for (const b of flat) if (size(b) <= most) rest = join(rest, b);
+  return rest || bounds(nodes, geo);
 }

@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import history  # noqa: E402
 sys.path.pop(0)
 STATIC = os.path.join(HERE, "static")
-VERSION = "0.16.0"
+VERSION = "0.17.0"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TITLE = "Blender Hub"
 QUIET_AFTER_CLOSE_S = 8 * 3600   # the user closed the app: agents do not pop it up again for this long
@@ -689,7 +689,7 @@ class Handler(BaseHTTPRequestHandler):
                 data = history.read_blob(STATE, mid, parts[1]) if mid else None
                 if data is None:
                     return self._send(404, {"error": "gone"})
-            return self._send(200, data, "application/octet-stream", "private, max-age=31536000, immutable")
+            return self._send(200, data, "application/octet-stream")  # never cached: the browser needs up to 0.4 s to put one on its disk, this server 3 ms to read it again
         if len(parts) == 2 and parts[0] in ("manifest", "sheet", "saved") and MODEL_RE.fullmatch(parts[1]):
             if parts[0] == "sheet":
                 with contextlib.suppress(OSError, TypeError):
