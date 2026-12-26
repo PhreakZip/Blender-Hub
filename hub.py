@@ -29,6 +29,7 @@ import zlib
 import contextlib
 
 from history import is_generic as _is_generic, title_of as _title_of, related as _related, shorter_name as _shorter_name, work_name as _work_name, other_reading as _other_reading
+from identity import words as _words
 
 VERSION = "0.15.0"
 # the hub runs without a console (pythonw.exe): console children like taskkill would each flash a window
@@ -151,6 +152,16 @@ def _as_opened(st, blend, named=False, where=None):
         have = (st.get(where) or {}) if where else {**(st.get("saved") or {}), **((st.get("vouched") or {}) if named else {})}
         return abs(os.path.getmtime(path) - have.get(os.path.normcase(path), 0)) < 0.01
     return False
+
+
+def _is_review(label):
+    """A session that looks at a model, not one that makes it."""
+    return bool(re.search(r"(?i)(?<![^\W_])(?:re-?)?(?:review|reviewer|reviewing|revis[a\u00e3]o|revisor|revisando|qa|check|checking|inspect\w*|confer\w*)(?![^\W_])", str(label)))
+
+
+def _parts(name):
+    """The words of a name without those that tell a step of the work on it."""
+    return _words(name) - set("anim anims animation animations texture textures material materials rig rigging color colors colour colours".split())
 
 
 def _stem(path):
@@ -627,12 +638,17 @@ class _State:
         self.mid = st.get("model_id")
         self.when, self.worked = st.get("changed") or (0, False)
         self.when, self.base, self.exported = self.when or at, st.get("base"), st.get("exported") or {}
+        # what a reviewer brought into an empty Blender to look at (the exported .fbx): never saved, and nobody else worked there
+        self.look = not self.base and not st.get("saved") and bool(st.get("labels")) and all(map(_is_review, st["labels"]))
         # how new it is; then: not cleared away, made there (not only opened), open, used last
         self.rank = (self.when, not (st.get("emptied") or st.get("used")), bool(self.worked), open, at)
 
     def beside(self, others):
         """A copy that somebody opened from a file, and that is still what the file has (something moved, a camera added), must not win over the
         work of whoever went on since it was opened. When nobody did, it is the newest there is."""
+        own = [o.when for o in others if o.worked and not o.look and not o.base] if self.look else []
+        if own:
+            self.rank = (min(own) - 1, *self.rank[1:])
         origin = [o.when - 0.001 for o in others if o.gave(self)]  # delivered with hub_export_collection: the Blender it came from has all that the file has, and perhaps more
         if self.base and self.base[2] < 2 and origin:
             self.rank = (min(origin), *self.rank[1:])
@@ -1139,8 +1155,9 @@ class Hub:
         same = [s for s in states if s.same and not s.busy]
         best = max((s for s in same if s.open or now - s.at < 86400), key=lambda s: s.rank, default=None) or max(same, key=lambda s: s.rank, default=None)
         if not best:
-            less = _shorter_name(label) if want == full and not blend else None
-            if less and less[:150] != want and not _is_generic(less):  # "stone well final review"
+            for less in dict.fromkeys((_shorter_name(label), _shorter_name(label, 2))) if want == full and not blend else ():  # "stone well final review"
+                if not less or less[:150] == want or _is_generic(less):
+                    continue
                 found, others = look(want=less[:150], waited=False)
                 if found or None in others or "closed" in others:
                     return found, others
@@ -1164,7 +1181,7 @@ class Hub:
             else:
                 free["closed"] = (newer.name, f"{newer.label!r} may be newer than {os.path.basename(blend)}: {newer.how}")
             return None, free
-        told = lambda s, what: f"{s.label!r} " + (f"in {s.name} " if s.open else "") + what + (", and somebody is at work there now" if s.busy else "" if s.open else f": {s.how}")
+        told = lambda s, what: f"{s.label!r} " + (f"in {s.name} " if s.open else "") + what + (", and somebody is at work there now" + (f": {s.way()}" if "blend=" in s.way() else "") if s.busy else "" if s.open else f": {s.how}")
         hint = told(newer, "has later work" if newer.when > best.when else "also has changes that are not in this one") if newer else None
         if not newer:  # two copies of one file, both worked on: say what is not in this one
             before, x = {best.name}, best  # what it was opened from is in it
@@ -1175,17 +1192,18 @@ class Hub:
             other = max((s for s in akin if s.name not in before and s.st.get("restored") != best.name and now - s.at < 86400 and (best.lacks(s) or went_on(s))), key=lambda s: s.rank, default=None)
             hint = other and told(other, "also has changes that are not in this one")
             if not hint and not blend:  # two people asked for the same thing
-                other = max((s for s in akin if s.same and s.worked and s.mid and best.mid and s.mid != best.mid and s.name not in before and now - s.at < 86400), key=lambda s: s.rank, default=None)
+                other = max((s for s in akin if s.same and s.worked and (s.mid != best.mid or not s.base and not best.base and s.st.get("restored") != best.name) and s.name not in before and now - s.at < 86400), key=lambda s: s.rank, default=None)
                 if other:
                     file = next((p.replace("\\", "/") for p in reversed(list(other.st.get("wrote") or {})) if os.path.normcase(p) in (other.st.get("saved") or {})), None)
-                    hint = told(other, "is another model of this name" + (f" ({file})" if file else ""))
+                    hint = told(other, ("is another model of this name" if other.mid != best.mid else "was made apart from this one") + (f" ({file})" if file else ""))
             part = next((s for s in states if s is not best and (s.gave(best) or (0, True))[1] is False), None)
             hint = hint or part and told(part, f"is what {os.path.basename(best.base[0])} was exported from, and has more than that file")
         if want and not blend and best.files() and want not in best.files() and _work_name(best.last)[:150] != want:  # it went on as a variant ("ruby axe"): the file of that name is older, and not what is here
-            own_file = next((p for p in reversed(list(best.st.get("wrote") or {})) if _work_name(_stem(p)) == want and os.path.exists(p) and not _autosave_folder(p)), None)
-            if own_file:
+            by, here = best.st.get("named") or {}, next(iter(best.files().values()))
+            own_file = next((p for p in reversed(list(best.st.get("wrote") or {})) if want in (_work_name(_stem(p)), _work_name(by.get(p) or "")[:150]) and os.path.normcase(p) not in best.st["saved"] and os.path.exists(p) and not _autosave_folder(p)), None)
+            if own_file and _parts(here) - _parts(own_file) - _parts(want):  # golem_textured.blend is a step of the golem
                 own_file = own_file.replace("\\", "/")
-                best.file_of = f"{_title_of(label)!r} itself is {own_file}, this is {next(iter(best.files().values()))}: hub_acquire(blend={own_file!r}) opens the first"
+                best.file_of = f"{_title_of(label)!r} itself is {own_file}, this is {here}: hub_acquire(blend={own_file!r}) opens the first"
         best.changed = [p for p, t in (best.st.get("wrote") or {}).items() if _mtime(p) > t + 0.01 and not any(abs(_mtime(p) - (s.st.get("wrote") or {}).get(p, 0)) < 0.01 for s in states)]
         if best.open:
             name, st = best.name, best.st
@@ -1712,7 +1730,7 @@ TOOLS = [
       "limit": {"type": "integer"}, "previews": {"type": "integer"}, "asset_id": S, "target_size": {"type": "number"},
       "apply_to": {"type": "array", "items": S}, "resolution": S, "note": NOTE},
      ["worker", "token", "agent", "action"]),
-    ("hub_export_collection", "Save your collection to a .blend.",
+    ("hub_export_collection", "Save your collection to a .blend. A whole model that others made too: hub_save.",
      {"worker": S, "token": TOKEN, "agent": S, "agent_key": KEY, "collection": S, "path": S, "note": NOTE},
      ["worker", "token", "agent", "collection", "path"]),
     ("hub_merge", "Append collections from .blend files (exclusive lease).",
@@ -1917,7 +1935,7 @@ def serve_mcp():
                        "instructions": "Multi-agent Blender. hub_acquire(label=...) -> keep worker+token (the user watches live). "
                                        "Use one `agent` name; keep the agent_key from its first call (pass it only to resume after the lease expired). "
                                        "hub_note(task=) at start; note= (short line, shown live) on each hub_exec. "
-                                       "Change only your Agent_<agent> collection; undo anything listed in `violations`; `notices` mean someone changed your objects. "
+                                       "Change only your Agent_<agent> collection; undo what is in `violations` unless the user asked for it; `notices` mean someone changed your objects. "
                                        "Review with hub_turntable (one image), fit parts and test rigs with hub_measure, read sizes with hub_scene (text); use hub_screenshot sparingly (images cost tokens). "
                                        "One Blender per model: for the next review keep it, hand worker+token over, or hub_acquire with the same label (same `agent` name). "
                                        "Approved, no more edits: hub_release(done=true) saves and closes it."}

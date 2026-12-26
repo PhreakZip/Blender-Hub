@@ -85,10 +85,11 @@ def work_name(label):
     return " ".join(re.findall(r"\w+", _name(label).lower().replace("_", " ")))
 
 
-def shorter_name(label):
-    """The name inside "stone well final review" and "reviewing the stone well", or None. work_name keeps the word, because "castle final" may be a work of its own."""
+def shorter_name(label, most=1):
+    """The name inside "stone well final review" and "reviewing the stone well", or None. work_name keeps the word, because "castle final" may be a work of its own.
+    most: how many words go before "review"; two ("technical art review") only when nothing is called by the longer name ("wall art final review")."""
     less = re.sub(r"(?i)^\s*(?:reviewing|checking|inspecting|revisando|revisar|conferindo|conferir)\s+(?:(?:the|an?|os?|as?|d[oa]s?)\s+)?(?=\w)", "", clean(label))
-    less = re.sub(r"(?i)(?<=\w)[\W_]+(?:\d{1,2}(?:st|nd|rd|th)|(?:(?:" + _KIND + r")[\W_]+){0,1}(?:" + _KIND + r"))[\W_]+(?=(?:review|revision|revis[a\u00e3]o)\b)", " ", less)
+    less = re.sub(r"(?i)(?<=\w)[\W_]+(?:\d{1,2}(?:st|nd|rd|th)|(?:(?:" + _KIND + r")[\W_]+){0,%d}(?:" % (most - 1) + _KIND + r"))[\W_]+(?=(?:review|revision|revis[a\u00e3]o)\b)", " ", less)
     return work_name(less) if less != clean(label) else None
 
 

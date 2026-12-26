@@ -194,12 +194,12 @@ class Session:
                 b.seen(self.n, self.agent)
         return self
 
-    def export(self, path, only=None):
+    def export(self, path, only=None, theirs=()):
         """hub_export_collection. only: the names in that collection, when it is not everything"""
         with self.command():
             self.w.t += 1e-6
             b, k = self.b, I.key(path)
-            mark = b.track.saving(sec(self.w.t), path, self.n, self.agent, export=True, whole=len(only or b.objs) / max(1, len(b.objs)), left={u: n for u, n in b.objs.items() if only and n not in only})
+            mark = b.track.saving(sec(self.w.t), path, self.n, self.agent, export=True, whole=len(only or b.objs) / max(1, len(b.objs)), left={u: n for u, n in b.objs.items() if only and n not in only}, had=set((self.w.disk.get(k) or {}).get("objs") or ()), theirs=theirs)
             self.w.disk[k] = {"mtime": sec(self.w.t), "mark": mark, "objs": list(only or b.objs.values())}
             b.track.saved(sec(self.w.t), path, sec(self.w.t))
         return self

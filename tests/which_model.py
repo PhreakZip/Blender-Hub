@@ -691,6 +691,8 @@ def large_part(w, c):
     b, s = w.acq("Blade r2", P("blade.blend")); s.ex(5, M); s.hub_save(P("blade.blend")); s.rel(True); c.eq("the first file is a part", two(w), [("Blade", 5), ("Paladin", 20)]); closed(w)
     b, s = w.acq("Knight"); s.ex(20, B("body", "legs", "arms", "blade", "hilt")); s.hub_save(P("knight.blend")); s.export(P("armor.blend"), only=["body", "legs", "arms"]); s.rel(True); closed(w)
     b, s = w.acq("Knight armor", P("armor.blend")); s.ex(5, M); s.export(P("armor.blend")); s.rel(True); c.eq("models", two(w), [("Blade", 5), ("Knight", 20), ("Knight armor", 5), ("Paladin", 20)])
+    b, s = w.acq("Table and chairs"); s.ex(20, B("table", "c1", "c2", "c3")); s.export(P("table.blend"), only=["table"]); s.export(P("chairs.blend"), only=["c1", "c2", "c3"]); s.hub_save(P("dining.blend")); s.rel(True); closed(w)
+    b, s = w.acq("Chairs with cushions", P("chairs.blend")); s.ex(5, M); s.export(P("chairs.blend")); s.rel(True); c.eq("one thing of a set", [x for x in two(w) if "hairs" in x[0]], [("Chairs with cushions", 5), ("Table and chairs", 20)])
 @case("[584]", "a copy that is called after its task comes back by an export")
 def export_copy_back(w, c):
     b, s = w.acq("Tower"); s.ex(30, B("wall", "gate")); s.export(P("tower.blend")); s.rel(True); closed(w)
@@ -703,7 +705,20 @@ def export_lacks(w, c):
     b, s = w.acq("Pot"); s.ex(5, B("body", "spout")); s.export(P("pot.blend")); s.rel(True); closed(w)
     b, s = w.acq("Pot r2", P("pot.blend")); s.ex(5, B("lid")); s.export(P("pot.blend"), only=["body", "spout"]); c.eq("without the lid", s.rel(True), "pot.blend (exported without lid)")
     b, s = w.acq("Jug"); s.ex(5, B("body", "spout")); s.hub_save(P("jug.blend")); s.ex(2, B("lid")); s.export(P("jug.blend"), only=["body", "spout"]); c.eq("saved, then exported without", b.log.holds().not_in, "jug.blend (exported without lid)")
-    s.export(P("jug.blend"), only=["body", "spout"]); c.eq("twice", b.log.holds().not_in, "jug.blend (exported without lid)"); s.export(P("jug.blend")); c.eq("with it", s.rel(True), None)
+    s.export(P("jug.blend"), only=["body", "spout"]); c.eq("twice", b.log.holds().not_in, "jug.blend (exported without lid)"); s.export(P("jug.blend")); c.eq("with it", s.rel(True), None); closed(w)
+    b, s = w.acq("Vase r2", P("vase.blend")); s.ex(5, B("floor")); s.export(P("vase.blend"), only=["body"]); c.eq("a new floor", s.rel(True), None); closed(w)
+@case("[613] [630]", "an export takes parts out of the file; what others build beside it")
+def export_loses(w, c):
+    b, s = w.acq("House"); s.ex(5, B("walls", "roof", "door")); s.export(P("house.blend")); s.rel()
+    b, s = w.acq("House r2"); s.ex(5, B("sides")); s.export(P("house.blend"), only=["sides"]); c.eq("only his", b.log.holds().not_in, "house.blend (exported without walls, roof, door)")
+    s.export(P("house.blend"), only=["sides"]); c.eq("twice", b.log.holds().not_in, "house.blend (exported without walls, roof, door)")
+    s.hub_save(P("other.blend")); c.eq("another file does not mend it", b.log.holds().not_in, "house.blend (exported without walls, roof, door)")
+    s.export(P("house.blend")); c.eq("whole again", s.rel(True), None); c.eq("one model", two(w), [("House", 10)]); closed(w)
+    b, s = w.acq("Knight"); s.ex(5, B("body", "legs")); s.export(P("knight.blend")); s.ex(1, B("bar")); s.export(P("knight.blend"), only=["body", "legs"], theirs=[u for u, n in b.objs.items() if n == "bar"]); c.eq("a tavern beside it", s.rel(True), None)
+@case("[618]", "names that end in a word of reviews")
+def review_words(w, c):
+    for x in ("wall art", "oil rig", "kitchen scale", "golem rig"): c.eq(x, H.shorter_name(x + " final review"), x)
+    c.eq("two words", H.shorter_name("stone well technical art review", 2), "stone well")
 @case("[589] [608]", "reviews of one kind for several models, and words nobody knows")
 def review_kinds(w, c):
     for x in ("Technical review: %s", "Animation review: %s", "Geometry review - %s", "Final art review: %s", "3D review: %s", "Texture review of the %s", "Revis\u00e3o de anima\u00e7\u00e3o: %s", "Revis\u00e3o t\u00e9cnica: %s", "Revis\u00e3o da textura do %s"):

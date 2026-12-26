@@ -4,6 +4,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -263,27 +264,32 @@ class Track:
         ids = {c.id for c in self.log.chapters}
         return next((c.id for c in self.log.chapters if c.own == mid and mid not in ids), None) or self.book.real(mid)
 
-    def saving(self, now, path, lease, agent=None, export=False, whole=0, every=True, left=None):
+    def saving(self, now, path, lease, agent=None, export=False, whole=0, every=True, left=None, had=(), theirs=()):
         """Before the scene is written to a file of an agent or the user. Returns the mark for that file.
         whole: how much of what is here is exported, 0 to 1. Without its floor or a helper it is still the model, when the file is called like it.
-        every: no action or other thing without an object stays behind. left: {uid: name} of the objects that do."""
+        every: no action or other thing without an object stays behind. left: {uid: name} of the objects that do.
+        had: what is in the file that it replaces. theirs: uids of others who work here now."""
         with self.lock:
             self.book.fresh()
             self._real()
             of = whole
             if export and self.log.now:
-                called = [I.words(x) for x in [*self.log.names(self.log.now.id), self.log.label(lease)] if x]
+                said = [x for x in [*self.log.names(self.log.now.id), self.log.label(lease)] if x]
+                called = [I.words(x) for x in said]
+                one = [I.words(x) for x in said if not re.search(r"(?i)\b(?:and|with|plus|e|com|y|con)\b|[,&+]", x)]   # "table and chairs": chairs.blend is only a part
                 name, here = I.words(I.stem(path)), os.path.basename(path).lower()
-                only = bool(left) and all(I.is_floor(n) for n in left.values()) and not any(os.path.basename(x).lower() != here for x in [*self.book.files(self.log.now.id), *(f.full for f in self.log.now.files)])
-                whole = whole >= 1 or whole >= .5 and bool(name) and (any(name <= x for x in called) or only)   # only: just the floor stays out, and no other file has the model
-            mid = self.log.saving(now, path, lease, export, agent or self.agent, whole, of >= 1 and every, left)  # hub_save does not say who
+                floor = bool(left) and all(I.is_floor(n) for n in left.values())
+                alone = not any(os.path.basename(x).lower() != here for x in [*self.book.files(self.log.now.id), *(f.full for f in self.log.now.files)])
+                whole = whole >= 1 or whole >= .5 and bool(name) and (name in called or any(name <= x for x in one) or floor and (alone or any(name <= x for x in called)))   # alone: no other file has the model
+            mid = self.log.saving(now, path, lease, export, agent or self.agent, whole, of >= 1 and every, left, had, theirs)  # hub_save does not say who
             self.touched_at = self.cut_from = now
             self._new()
             if self.log.now.files[-1].kind == "foreign":
                 self.given.add(mid)
                 return json.dumps({"id": mid, "s": 0, "n": 0, "born": round(now)})
             mark = self.mark()
-            return mark and (json.dumps(dict(json.loads(mark), whole=False, of=round(of, 2))) if export and not whole else mark)
+            part = export and (not whole or getattr(self.log.now.files[-1], "lost", None))
+            return mark and (json.dumps(dict(json.loads(mark), whole=False, of=round(of, 2))) if part else mark)
 
     def saved(self, now, path, mtime):
         """It is on disk."""

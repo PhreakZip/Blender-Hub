@@ -209,6 +209,7 @@ const whole = (b, slack = 1.02) => { const f = cam.dir, l = Math.hypot(f[0], f[1
 // is all of this box out of the middle of the screen?
 const out = b => { const f = cam.dir, l = Math.hypot(f[0], f[1]) || 1e-6, r = [f[1] / l, -f[0] / l, 0], u = [r[1] * f[2], -r[0] * f[2], r[0] * f[1] - r[1] * f[0]], T = Math.tan(cam.fov / 2) * .8, A = cam.aspect(), n = [0, 0, 0, 0, 0];
   for (let i = 0; i < 8; i++) { const p = [0, 1, 2].map(k => b[i >> k & 1][k] - cam.eye[k]), d = v => p[0] * v[0] + p[1] * v[1] + p[2] * v[2], z = d(f), x = d(r), y = d(u); n[0] += z <= 0; n[1] += x > z * T * A; n[2] += -x > z * T * A; n[3] += y > z * T; n[4] += -y > z * T; } return n.includes(8); };
+const here = () => [cam.eye, cam.yaw, cam.pitch].join();
 const again = m => { cam.keep = cam.keep || cam.touched; cam.touched = false; m.framed = null; };
 // The scene was replaced: the view the user turned stays, unless what is there now is of another size or somewhere else.
 function refit(m) {
@@ -218,7 +219,7 @@ function refit(m) {
     const len = b => Math.hypot(...b[1].map((v, i) => v - b[0][i])), k = len(box) / Math.max(len(m.was), 1e-6);
     const off = Math.hypot(...box[0].map((v, i) => (v + box[1][i] - m.was[0][i] - m.was[1][i]) / 2));
     if (m.fresh ? k > 1.25 || k < .8 || off > len(box) / 5 : k > 2 || k < .5 || off > len(box) / 2) again(m);
-    if (m.fresh && m.framed) { if (performance.now() - (m.other || -1e9) < 8000) { if (cam.touched && !whole(box)) again(m); } else m.swap = true; } if (m.fresh) m.other = 0; m.was = null; m.fresh = false;
+    if (m.fresh && m.framed) { if (performance.now() - (m.other || -1e9) < 8000) { if (cam.touched && !whole(box)) again(m); } else m.swap = here(); } if (m.fresh) m.other = 0; m.was = null; m.fresh = false;
   }
   if (m.all && String(m.box) !== String(box) && cam.touched && !m.posing && !whole(box, 1.25)) again(m);  // all of it was in view, and now it grew out of it
   m.box = box;
@@ -233,7 +234,7 @@ function drawModel() {
   const tint = k > 0 && S.mode !== 4 ? id => D.add.has(id) ? [.16, .62, .31, .62 * k] : D.mod.has(id) ? [.89, .54, .08, .55 * k] : null : null, sel = S.sel, lit = id => id === sel && S.mode !== 4 ? [.95, .66, .16, .3] : tint ? tint(id) : null;
   m.whole = R.draw(m, cam.view(), { mode: S.mode, unlit: S.unlit, through: S.through, hidden: S.hidden, only: S.only, tint: lit, selected: sel, w, h, bg: BG[S.mode], bounds: b });
   if (m.box && !cam.fly && !m.posing) { const at = [cam.eye, cam.yaw, cam.pitch].join(); if (whole(m.box)) { m.all = true; m.at = at; } else if (m.at !== at) m.all = false; }
-  m.away = m.whole && visible(m).length > 0 && visible(m).every(n => { const q = bounds([n], R.geo); return !q || out(q); });
+  m.away = m.whole && visible(m).some(n => n.g) && visible(m).every(n => { const q = bounds([n], R.geo); return !q || out(q); });
   if (k > 0) redraw();
   if (m.whole) tidy();
   hint();
@@ -260,7 +261,7 @@ function follow() {
   const j = S.jobs.find(x => x.id === S.open), swap = id => { const m = models.get(S.open); if (m) models.set(id, { ...m, mseq: -1 }); S.open = id; partsKey = actKey = photoKey = nowKey = null; render(); sync(); poke(); };
   if (j) {
     const id = j.model?.id || S.model, m = models.get(S.open);
-    if (id !== S.model && m?.swap) { m.swap = false; if (cam.touched && !whole(m.box)) { again(m); redraw(); } } else if (m && S.model && id !== S.model) m.other = performance.now();  // another model: a close-up of the last one says nothing about it
+    if (id !== S.model && m?.swap) { const was = m.swap; m.swap = false; if (was === here() && cam.touched && !whole(m.box)) { again(m); redraw(); } } else if (m && S.model && id !== S.model) m.other = performance.now();  // another model: a close-up of the last one says nothing about it
     S.model = id; return;
   }
   if (!S.model) return close();
@@ -285,7 +286,7 @@ function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel
 function hint() {
   const m = models.get(S.open), j = jobOf(S.open);
   $('#gl').style.opacity = m ? '' : 0;  // the canvas still holds what was drawn last: another model
-  put($('#hint'), !m ? (saved(j) ? t(j.mseq && !spoiled(j.id) ? 'loading' : 'no3d') : j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : m.away ? t('away') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
+  put($('#hint'), !m ? (saved(j) ? t(j.mseq && !spoiled(j.id) ? 'loading' : 'no3d') : j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : visible(m).length && !visible(m).some(n => n.g) ? t('tooBig') : m.away ? t('away') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
   if (!m) { put($('#note'), ''); $('#note').dataset.k = ''; return; }
   const used = new Set(m.nodes.flatMap(n => n.mats)), bad = Object.entries(m.mats).filter(([k, x]) => used.has(k) && x.approx), list = [...new Set(bad.flatMap(([, x]) => x.approx))].slice(0, 4);
   let why = list.join(', ');

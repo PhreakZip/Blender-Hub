@@ -198,7 +198,7 @@ class Log:
             c.sure = mid
         return self.who()
 
-    def saving(self, now, path, lease, export=False, agent=None, whole=False, every=False, left=None):
+    def saving(self, now, path, lease, export=False, agent=None, whole=False, every=False, left=None, had=(), theirs=()):
         """save_pre. Returns the id that goes into the file. Everything about models that change hands is here.
         whole: an export of the model, not of a part. every: nothing that is here is missing in it. left: {uid: name} of what an export leaves out."""
         c = self.now
@@ -206,7 +206,13 @@ class Log:
             c = self.chapter(now if c is None else c.empty, "built", lease, moved=True)
         me, k, L = self.leases[lease] if lease is not None else None, key(path), self.label(lease)
         f = Obj(path=k, full=path, at=now, kind="export" if export else "save", lease=lease, moved=c.fresh, mtime=None, whole=whole, every=every)
+        if export:   # what the file that is replaced had, is still here, and does not go into the new one
+            was = next((x for y in reversed(self.chapters) for x in reversed(y.files) if x.path == k), None)
+            f.rest = [n for u, n in (left or {}).items() if was is None and u not in theirs and not is_floor(n)]   # the first time: all that stays out
+            f.lost = [n for n in (left or {}).values() if (n in had or was and n in getattr(was, "lost", ())) and not is_floor(n)]
         owner = self.book.owner(k)
+        if export and f.lost and (was and self.all_of_it(was) or owner and owner == c.id):   # still the file of this model, only broken
+            f.whole = whole = True
         if owner and owner != c.id and (not export or whole) and owner == self.taken_from(c.id):   # back into the file it was taken from: what was saved in between was a copy on the way
             own = [x.full for y in self.chapters if y.id == c.id for x in y.files if x.kind in ("save", "export")] + list(self.book.files(c.id))
             if is_base(stem(path)) and any(words(stem(x)) for x in own):   # the character, which has a file with a name, also brings its base up to date
@@ -254,7 +260,7 @@ class Log:
             c.out = []
         elif whole:   # what is new here since its last file and not in this one: the first time nothing is known, and a floor may stay out
             before = len(c.files) > 1 or c.how in ("opened", "fork")
-            c.out = [n for u, n in (left or {}).items() if n in c.out or before and u not in c.anchor]
+            c.out = [n for u, n in (left or {}).items() if u not in theirs and not is_floor(n) and (n in c.out or before and u not in c.anchor)]
         c.anchor, c.since = set(c.have), None
         return c.id
 
@@ -265,7 +271,7 @@ class Log:
         f.mtime = self.wrote[f.path] = mtime
         if f.kind == "save":
             c.moved = False
-        if self.all_of_it(f) and not c.out:
+        if self.all_of_it(f) and not c.out and not getattr(f, "lost", None):
             c.fresh = False
         return f
 
@@ -478,7 +484,7 @@ class Log:
     # ---- question 2: what leads to the scene that is here now?
     def holds(self):
         """{files, labels} that hub_acquire may answer with this Blender, and the file that done=true compares with."""
-        out, i = Obj(files={}, maybe={}, vouched={}, wrote={}, exported={}, labels=[], emptied=[], whole=None, changed=[0, False], base=None, last_file=None, not_in=None, free=True), len(self.chapters) - 1
+        out, i = Obj(files={}, maybe={}, vouched={}, wrote={}, named={}, exported={}, labels=[], emptied=[], whole=None, changed=[0, False], base=None, last_file=None, not_in=None, free=True), len(self.chapters) - 1
         if i < 0:
             return out
         line = [self.chapters[i]]
@@ -486,6 +492,7 @@ class Log:
             i -= 1
             line.insert(0, self.chapters[i])
         b = next((c for c in line if c.files and c.files[0].kind == "open" and c.first is not None), None)
+        out.named = {f.full: self.label(f.lease) for c in line for f in c.files if f.kind in ("save", "export") and f.lease is not None and f.path in self.wrote}   # by which lease
         out.wrote = {f.full: self.wrote[f.path] for c in line for f in c.files if f.kind in ("save", "open", "export") and f.path in self.wrote}
         out.exported = {f.path: [f.mtime, f.every] for c in line for f in c.files if f.kind == "export" and f.mtime is not None}
         if b and b is line[0] and not any(self.all_of_it(f) for c in line for f in c.files):
@@ -525,11 +532,17 @@ class Log:
         else:
             whole = next((f for f in reversed(c.files) if self.all_of_it(f) and f.mtime is not None), None)
             f = out.last_file or whole                            # delivered only by exports
+            without = lambda f, names: os.path.basename(f.full) + " (exported without " + re.sub(r"[/\\]", "_", ", ".join(names[:3])) + (", ..." if len(names) > 3 else "") + ")"
             if f and c.moved and (c.fresh or not whole or whole.path != f.path):   # exported there since: it has them
                 out.not_in = os.path.basename(f.full)
-                if c.out and whole and whole.path == f.path:
-                    names = re.sub(r"[/\\]", "_", ", ".join(c.out[:3]))
-                    out.not_in += f" (exported without {names}{', ...' if len(c.out) > 3 else ''})"
+                here = [n for n in c.out if n in c.names]
+                if here and whole and whole.path == f.path:
+                    out.not_in = without(f, here)
+            newest = {f.path: f for x in self.chapters if x.id == c.id for f in x.files if f.mtime is not None}
+            for f in newest.values():                             # an export took parts out of a file that had them
+                here = [n for n in getattr(f, "lost", None) or () if n in c.names]
+                if here:
+                    out.not_in = without(f, here)
         return out
 
     # ---- across a restart (keys.json)

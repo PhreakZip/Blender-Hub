@@ -103,6 +103,7 @@ AGENTS = {}                    # agent -> live token currently using it
 KEYS = {}                      # agent -> agent_key hash (persisted to --keys: survives restarts)
 REISSUES = {}                  # agent -> [{"by": lease label, "at": date}] (the original owner gets told)
 NOTICES = {}                   # owner -> [notices]
+AWAY = set()                   # (token, owner): was told that it changed what somebody made who is gone
 PENDING = {}                   # token -> requests queued/running (does not expire while > 0)
 STATUS = {"busy": None, "busy_since": None, "busy_token": None, "busy_deadline": None, "file": None, "commands": 0, "dirty": False,
           "last_activity": time.time(), "last_autosave": None, "autosave_path": None,
@@ -143,7 +144,7 @@ def _load_keys():
                 KEYS.update(data)
 
 
-KEPT = ("changer", "changer_label", "used", "full_save", "emptied", "whole", "solid", "changed", "base", "restored", "shape0", "wrote", "exported")  # of STATUS, across a restart
+KEPT = ("changer", "changer_label", "used", "full_save", "emptied", "whole", "solid", "changed", "base", "restored", "shape0", "wrote", "named", "exported")  # of STATUS, across a restart
 
 
 def _save_keys():
@@ -377,9 +378,9 @@ def _rna_props(struct, depth=0, deep=False):
     return tuple(out)
 
 
-def _idprops(idb):
+def _idprops(idb, moving=()):
     try:
-        return tuple((k, repr(idb[k])) for k in idb.keys() if not k.startswith("hub_"))
+        return tuple((k, repr(idb[k])) for k in idb.keys() if not k.startswith("hub_") and f'["{k}"]' not in moving)
     except Exception:
         return ()
 
@@ -408,6 +409,9 @@ def _mesh_hash(me, ob=None):
     return _h(*parts)
 
 
+TWINS = {"width": "width_pct", "width_pct": "width", "angle": "factor", "factor": "angle"}      # two names of one value: Bevel, Simple Deform
+
+
 def _still_props(x, moving):
     """Its props but for those that an animation or a driver sets: they change with the frame that somebody looks at."""
     if not moving:
@@ -415,7 +419,8 @@ def _still_props(x, moving):
     base = ""
     with contextlib.suppress(Exception):
         base = x.path_from_id()
-    return [p for p in _rna_props(x) if (f"{base}.{p[0]}" if base else p[0]) not in moving]
+    at = lambda name: f"{base}.{name}" if base else name
+    return [p for p in _rna_props(x) if at(p[0]) not in moving and not (p[0] in TWINS and at(TWINS[p[0]]) in moving)]
 
 
 def _tree_hash(tree, seen):
@@ -495,9 +500,14 @@ def _images_of(tree, out=None, seen=None):
     return out
 
 
+def _image(full):
+    """bpy.data.images[...] does not know the full name of a linked one ("wood [palette.blend]")."""
+    return bpy.data.images.get(full) or next((im for im in bpy.data.images if im.name_full == full), None)
+
+
 def _repainted(name, was, since):
     """Did this command change the picture? Writing it to a file is no change, although Blender then names that file."""
-    im = bpy.data.images.get(name)
+    im = _image(name)
     if im is None:
         return True
     now = _image_state(im)
@@ -533,7 +543,7 @@ PAINTED = {}        # picture that is only in memory -> its pixels after the las
 def _memory_too(pics):
     """Pictures of others that no file has: their pixels too, or nobody would see that they were painted over."""
     for n, was in pics.items():
-        im = bpy.data.images.get(n) if was[1] and np is not None else None
+        im = _image(n) if was[1] and np is not None else None
         if im and im.size[0]:
             if n not in PAINTED:  # _settle looked at it when another agent came
                 PAINTED[n] = not UNSEEN["by"] and (UNSEEN["sig"] or {}).get(("i", n)) or _image_key(im)[1]
@@ -557,9 +567,9 @@ def _only_here(im):
     return ONLY_HERE[im.name_full][1]
 
 
-def _gn_inputs(m):
+def _gn_inputs(m, moving=()):
     """Geometry Nodes inputs: 4.x stores them in the modifier's IDProperties; 5.3 in properties.inputs.Socket_N."""
-    out = list(_idprops(m))
+    out = [p for p in _idprops(m) if f'modifiers["{m.name}"]["{p[0]}"]' not in moving]
     props = getattr(m, "properties", None)
     inputs = getattr(props, "inputs", None) if props is not None else None
     if inputs is not None:
@@ -567,12 +577,12 @@ def _gn_inputs(m):
             if p.type == "POINTER" and p.identifier != "rna_type":
                 sub = getattr(inputs, p.identifier, None)
                 if sub is not None:
-                    out.append((p.identifier, _rna_props(sub)))
+                    out.append((p.identifier, _still_props(sub, moving)))
     return tuple(out)
 
 
 def _material_hash(mat):
-    return _h(mat.name, _still_props(mat, _animated_paths(mat)), _idprops(mat), _tree_hash(mat.node_tree, set()) if mat.node_tree else None)
+    return _h(mat.name, _still_props(mat, _animated_paths(mat)), _idprops(mat, _animated_paths(mat)), _tree_hash(mat.node_tree, set()) if mat.node_tree else None)
 
 
 def _anim_hash(idb):
@@ -627,13 +637,13 @@ def _object_hash(ob):
     anim = _animated_paths(ob)
     tf = tuple((k, tuple(getattr(ob, k))) for k in _TF if k not in anim)
     parts = [ob.type, ob.rotation_mode, tf, tuple(tuple(r) for r in ob.matrix_parent_inverse), ob.parent.name if ob.parent else None, ob.parent_type,
-             ob.hide_viewport, ob.hide_render, ob.data.name if ob.data else None, _idprops(ob),
+             ob.hide_viewport, ob.hide_render, ob.data.name if ob.data else None, _idprops(ob, anim),
              tuple(s.material.name if s.material else None for s in ob.material_slots),
              tuple(sorted(c.name for c in ob.users_collection)), _anim_hash(ob)]
     for m in ob.modifiers:
-        parts += [m.name, m.type, _rna_props(m)]
+        parts += [m.name, m.type, _still_props(m, anim)]
         if m.type == "NODES":
-            parts.append(_gn_inputs(m))
+            parts.append(_gn_inputs(m, anim))
             if m.node_group:
                 parts.append(_tree_hash(m.node_group, set()))
     for c in ob.constraints:
@@ -723,6 +733,25 @@ def _diff(agent, before):
     return out
 
 
+def _away(violations, token, by_agent):
+    """Alone here, on what others made and left: the task, most of the time. One line, once; and one for each of them when they come back."""
+    owners = sorted({str(v["owner"]) for v in violations})
+    with LOCK:
+        for who in owners:
+            names = [str(v.get("object") or v.get("material") or v.get("collection")) for v in violations if str(v["owner"]) == who]
+            box = NOTICES.setdefault(who, [])
+            e = next((n for n in box if n.get("by") == by_agent and "names" in n), None)
+            if not e:
+                e = {"owner": who, "what": "changed while you were away", "by": by_agent, "names": [], "total": 0}
+                box.append(e)
+            new = [n for n in dict.fromkeys(names) if n not in e["names"]]
+            e.update(names=e["names"] + new, total=len(e["names"]) + len(new), at=time.strftime("%H:%M:%S"))
+        new = [o for o in owners if (token, o) not in AWAY]
+        AWAY.update((token, o) for o in new)
+    n = len([v for v in violations if str(v["owner"]) in new])
+    return new and f"you changed {n} thing{'s' * (n > 1)} made by {', '.join(new)}, who is not here now: fine if that is your task (said once)"
+
+
 def _deliver(violations, by_agent):
     with LOCK:
         for v in violations:
@@ -737,7 +766,7 @@ def _pop_notices(token):
             mine.append(BASE)
         out = []
         for a in mine:
-            out += NOTICES.pop(a, [])
+            out += [dict(n, names=n["names"][:5]) if "names" in n else n for n in NOTICES.pop(a, [])]
         return out
 
 
@@ -2372,7 +2401,7 @@ def _differ(a, b):
     """b: how it is now."""
     if any(a.get(k) != b.get(k) for k in a.keys() | b.keys() if k[0] not in "mf" or k[0] == "m" and k in a and k in b):
         return True
-    named = [(bpy.data.images.get(k[1]), a[k]) for k in a if k[0] == "f" and k in b and a[k] != b[k]]  # it names another file now
+    named = [(_image(k[1]), a[k]) for k in a if k[0] == "f" and k in b and a[k] != b[k]]  # it names another file now
     return any(im and not _same_picture(im, was) for im, was in named)
 
 
@@ -4050,9 +4079,15 @@ def cmd_export_collection(req):
     # Never write a Scene datablock (crashed Blender 5.2.3); write the collection only.
     if TRACK:
         with contextlib.suppress(Exception):
-            mine, all_ = {o.session_uid for o in coll.all_objects}, _things()
+            mine, all_, had = {o.session_uid for o in coll.all_objects}, _things(), set()
             left = {u: n for u, n in all_.items() if u not in mine}
-            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll))
+            if left and os.path.exists(path):
+                with contextlib.suppress(Exception), bpy.data.libraries.load(path) as (src, _):
+                    had = set(src.objects)
+            with LOCK:
+                shared = PARTS.get(STATUS.get("busy_token"), {}).get("mode") == "shared"
+            theirs = {o.session_uid for o in bpy.data.objects if _obj_owner(o) not in (None, BASE, req["_agent"])} if shared else set()
+            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll), had=had, theirs=theirs)
             if mark:
                 coll["hub_model"] = mark  # the file holds no scene to carry it
     tmp = f"{os.path.splitext(path)[0]}.hub-{os.getpid()}.blend"  # beside it: its own file may be the one that is open here
@@ -4074,9 +4109,14 @@ def cmd_export_collection(req):
         with contextlib.suppress(Exception):
             TRACK.saved(time.time(), path, os.path.getmtime(path))
             _told()
-            out = TRACK.log.now.out if TRACK.log.all_of_it(TRACK.log.now.files[-1]) else []
-            if out:
-                kept = dict(kept, left_out=out[:8])  # new here, and not in this collection
+            f, few = TRACK.log.now.files[-1], lambda names: names[:8] + [f"... {len(names)} in all"] * (len(names) > 8)
+            if f.lost:
+                kept = dict(kept, no_longer_in_file=few(f.lost), warning=f"{os.path.basename(path)} had them, and they are still in the scene: if they belong in it, hub_save(path=...) writes the whole model")
+            elif TRACK.log.all_of_it(f):  # what is new here and not in this collection; the first time whatever stays out, but no floor and no helper
+                helper = lambda o: o is None or o.hide_render or o.display_type in ("WIRE", "BOUNDS")
+                out = TRACK.log.now.out or [n for n in f.rest if not helper(bpy.data.objects.get(n))]
+                if out:
+                    kept = dict(kept, left_out=few(out))
     return dict({"path": path, "objects": len(coll.all_objects)}, **kept)
 
 
@@ -4232,8 +4272,13 @@ def dispatch(req):
     if before is not None:
         viol = _diff(req.get("_agent"), before)
         if viol:
-            _deliver(viol, req.get("_agent"))
-            extra["violations"] = viol
+            if exclusive:
+                line = _away(viol, token, req.get("_agent"))
+                if line:
+                    extra["warning"] = (extra["warning"] + " | " if extra.get("warning") else "") + line
+            else:
+                _deliver(viol, req.get("_agent"))
+                extra["violations"] = viol
         STATUS["dirty"] = True
         if _things():
             STATUS["used"] = None
@@ -4366,20 +4411,31 @@ def _shape():
             datas[d.name_full] = (_mesh_hash(d, o) if o.type == "MESH" else [(b.name, b.parent and b.parent.name, flat(b.matrix_local), tuple(b.tail_local), _rna_props(b)) for b in d.bones] if o.type == "ARMATURE" else
                                   [_still_props(d, _animated_paths(d)), [tuple(p.co_deform) for p in d.points] if o.type == "LATTICE" else None, [(_arr(s.points, "co", len(s.points), 4), _arr(s.bezier_points, "co", len(s.bezier_points), 3)) for s in getattr(d, "splines", ())]])
         mats.update({s.material.name_full: s.material for s in o.material_slots if s.material})
-        form.update(repr((o.name, d and datas[d.name_full], [s.material and s.material.name for s in o.material_slots], _idprops(o), [g.name for g in o.vertex_groups],
+        form.update(repr((o.name, d and datas[d.name_full], [s.material and s.material.name for s in o.material_slots], _idprops(o, moving), [g.name for g in o.vertex_groups],
                           ad and ([(t.name, s.action and s.action.name, s.frame_start, s.frame_end) for t in ad.nla_tracks for s in t.strips], [(v.data_path, v.array_index, v.driver.expression) for v in ad.drivers]),
                           [(b.name, c.name, c.type, shown(c)) for b in (o.pose.bones if o.pose else ()) for c in b.constraints],
-                          [(m.name, m.type, shown(m), m.type == "NODES" and (_gn_inputs(m), _tree_hash(m.node_group, set()))) for m in o.modifiers], [(c.name, c.type, shown(c)) for c in o.constraints])).encode())
+                          [(m.name, m.type, shown(m), m.type == "NODES" and (_gn_inputs(m, moving), _tree_hash(m.node_group, set()))) for m in o.modifiers], [(c.name, c.type, shown(c)) for c in o.constraints])).encode())
         place.update(repr((o.name, ad and ad.action and ad.action.name, o.parent and o.parent.name, flat(o.matrix_basis), [(b.name, flat(b.matrix_basis)) for b in (o.pose.bones if o.pose else ())])).encode())
     for n, m in sorted(mats.items()):
-        form.update(repr((n, _material_hash(m), sorted((k, v[0], v[1], v[2] and _h(v[2]), _only_here(bpy.data.images[k])) for k, v in _images_of(m.node_tree).items()))).encode())
+        form.update(repr((n, _material_hash(m), sorted((k, v[0], v[1], v[2] and _h(v[2]), _only_here(_image(k))) for k, v in _images_of(m.node_tree).items()))).encode())
     form.update(repr(sorted((a.name, [(f.data_path, f.array_index, _arr(f.keyframe_points, "co", len(f.keyframe_points), 2)) for f in _fcurves(a)]) for a in bpy.data.actions if a.library is None and a.users)).encode())   # whichever of them is playing: that is `place`
     return [form.hexdigest(), place.hexdigest()]
+
+
+def _first_shape():
+    """[] when it cannot be told: then whatever is done there may be work."""
+    try:
+        return _shape()
+    except Exception as e:
+        print(f"[hub-worker] shape: {type(e).__name__}: {e}", flush=True)
+        return []
 
 
 def _told():
     """What may lead hub_acquire to this Blender now, and what the app shows of its model."""
     h = TRACK.log.holds()
+    if h.base and h.changed[1] and STATUS.get("shape0") == []:
+        h.base[2] = 2
     if h.base and h.base[2] < 2 and STATUS.get("shape0") and h.changed[1]:  # a copy of a file: is it still what it was, was something moved, or is it other work now?
         was = STATUS.get("base") or [None] * 3
         known = was[2] if was[:2] == h.base[:2] else 0
@@ -4393,7 +4449,7 @@ def _told():
                 h.base[2] = 2 if form != STATUS["shape0"][0] else int(place != STATUS["shape0"][1])
             except Exception:  # what cannot be compared may be work
                 h.base[2] = 2
-    told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[:1] * (len(h.labels) > 8) + h.labels[-(8 - (len(h.labels) > 8)):], "exported": h.exported, "not_in": h.not_in, "emptied": h.emptied[-8:], "whole": h.whole, "base": h.base, "wrote": dict(list(h.wrote.items())[-20:])}
+    told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[:1] * (len(h.labels) > 8) + h.labels[-(8 - (len(h.labels) > 8)):], "exported": h.exported, "not_in": h.not_in, "emptied": h.emptied[-8:], "whole": h.whole, "base": h.base, "wrote": dict(list(h.wrote.items())[-20:]), "named": dict(list(h.named.items())[-20:])}
     mid, was = TRACK.id, STATUS.get("model_id")
     if mid != was:
         STATUS["model_id"] = mid
@@ -4474,7 +4530,7 @@ def _load_post(*_a):
             path, STATUS["solid"] = os.path.abspath(bpy.data.filepath), False
             piece = None if _in_autosave() else _show_all()
             TRACK.opened(time.time(), path, os.path.getmtime(path), _read_mark(bpy.context.scene), _things(), _lease_n(), not STATUS["busy"], _in_autosave(), piece)
-            STATUS["loaded"], STATUS["shape0"] = True, _shape()
+            STATUS["loaded"], STATUS["shape0"] = True, _first_shape()
             _settled()
             _told()
         except Exception as e:
@@ -4970,7 +5026,7 @@ def _status(app=False):
             "busy_s": round(time.time() - STATUS["busy_since"], 1) if STATUS["busy_since"] else None,
             "busy_overdue_s": round(time.time() - STATUS["busy_deadline"], 1) if STATUS["busy"] and STATUS["busy_deadline"] else None,
             "queue": JOBS.qsize(), "participants": parts, "agents": agents, "owners": owners, "key_reissues": reissues,
-            "modules": _modules_view(), "emptied": _emptied(), "model_id": STATUS.get("model_id"), "changed": STATUS.get("changed"), "base": STATUS.get("base"), "wrote": STATUS.get("wrote") or {}, "exported": STATUS.get("exported") or {}, "restored": STATUS.get("restored"), "leased": bool(GRANTED_HERE),
+            "modules": _modules_view(), "emptied": _emptied(), "model_id": STATUS.get("model_id"), "changed": STATUS.get("changed"), "base": STATUS.get("base"), "wrote": STATUS.get("wrote") or {}, "named": STATUS.get("named") or {}, "exported": STATUS.get("exported") or {}, "restored": STATUS.get("restored"), "leased": bool(GRANTED_HERE),
             "agents_info": _agents_info_view(), "labels": STATUS["labels"], **{k: STATUS.get(k) or {} for k in ("saved", "vouched", "maybe")},
             "overlay": _overlay_lines(),
             "commands": STATUS["commands"], "objects": STATUS["objects"], "autosave": STATUS["autosave_path"],
@@ -5076,7 +5132,7 @@ def _booted(path, piece=None):
         if inner:  # opened by its path only: as old as the work in it, not as the moment it was put away
             at = ((_history.load(os.path.join(os.path.dirname(path), "keys.json")) or {}).get("changed") or [at])[0] or at
         TRACK.opened(time.time(), path, at, m, objs, None, False, inner, piece)
-        STATUS["shape0"] = None if inner else _shape()
+        STATUS["shape0"] = None if inner else _first_shape()
     _told()
 
 
