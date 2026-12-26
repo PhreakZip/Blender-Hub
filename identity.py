@@ -180,6 +180,7 @@ class Log:
         c = self.chapter(cut, "user" if user else "opened", None if user else lease, mark=self.book.real(mark) if mark and objs else None,
                          anchor=set(objs), have=dict(objs), names=list(objs.values()), inner=inner, first=None if inner else sorted(objs.values()), was_at=mtime if inner else None, piece=piece and self.book.real(piece[0]), of=piece[1] if piece else 0)
         self._most_of_it(c)
+        c.known = dict(objs)
         if not inner:
             self.wrote[key(path)] = mtime
             c.files = [Obj(path=key(path), full=path, at=now, kind="open", lease=lease, moved=True, mtime=mtime)]
@@ -210,8 +211,9 @@ class Log:
         if export:   # what the file that is replaced had, is still here, and does not go into the new one
             was = next((x for y in reversed(self.chapters) for x in reversed(y.files) if x.path == k), None)
             f.part = part
-            f.rest = [n for u, n in (left or {}).items() if whole and was is None and u not in theirs and u not in helpers and not is_floor(n)]   # the first time: all that stays out
-            f.lost = [n for n in (left or {}).values() if (n in had or was and n in getattr(was, "lost", ())) and not is_floor(n)]
+            f.rest = [n for u, n in (left or {}).items() if whole and (part or was is None) and u not in theirs and u not in helpers and not is_floor(n)]   # the first time: all that stays out
+            known = getattr(c, "known", None) or {}          # what it was called when the file was opened or written
+            f.lost = [n for u, n in (left or {}).items() if (n in had or known.get(u) in had or was and n in getattr(was, "lost", ())) and not is_floor(n)]
         owner = self.book.owner(k)
         if export and f.lost and (was and (was.kind == "open" or self.all_of_it(was)) or owner and owner == c.id):   # still the file of this model, only broken
             f.whole = whole = True
@@ -263,7 +265,7 @@ class Log:
         elif whole:   # what is new here since its last file and not in this one: the first time nothing is known, and a floor may stay out
             before = len(c.files) > 1 or c.how in ("opened", "fork")
             c.out = [n for u, n in (left or {}).items() if u not in theirs and u not in helpers and not is_floor(n) and (n in c.out or before and u not in c.anchor)]
-        c.anchor, c.since = set(c.have), None
+        c.anchor, c.since, c.known = set(c.have), None, dict(c.have)
         return c.id
 
     def saved(self, now, mtime):
@@ -495,7 +497,7 @@ class Log:
             line.insert(0, self.chapters[i])
         b = next((c for c in line if c.files and c.files[0].kind == "open" and c.first is not None), None)
         out.named = {f.full: self.label(f.lease) for c in line for f in c.files if self.all_of_it(f) and f.lease is not None and f.path in self.wrote}   # by which lease
-        out.began = b.files[0].path if b and b is line[0] else None
+        out.began = [b.files[0].path, b.files[0].mtime or 0] if b and b is line[0] else None
         out.wrote = {f.full: self.wrote[f.path] for c in line for f in c.files if f.kind in ("save", "open", "export") and f.path in self.wrote}
         out.exported = {f.path: [f.mtime, f.every] for c in line for f in c.files if f.kind == "export" and f.mtime is not None}
         if b and b is line[0] and not any(self.all_of_it(f) for c in line for f in c.files):
@@ -557,7 +559,7 @@ class Log:
         used = sorted({n for c in cs for n in (*c.by, c.lease, c.empty_by, *(f.lease for f in c.files)) if n is not None})
         at = {n: i for i, n in enumerate(used)}
         def flat(c):
-            d = {k: v for k, v in c.__dict__.items() if k not in ("have", "anchor", "left")}
+            d = {k: v for k, v in c.__dict__.items() if k not in ("have", "anchor", "left", "known")}
             return dict(d, by=[at[n] for n in c.by], lease=at.get(c.lease), empty_by=at.get(c.empty_by), not_about=[at[n] for n in c.not_about if n in at], files=[dict(f.__dict__, lease=at.get(f.lease)) for f in c.files])
         return {"leases": [dict(self.leases[n].__dict__, company=False) for n in used], "chapters": [flat(c) for c in cs], "wrote": dict(list(self.wrote.items())[-40:])}
 

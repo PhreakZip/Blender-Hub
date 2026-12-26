@@ -666,8 +666,9 @@ class _State:
         return bool(other.worked) and (bool(other.base and other.base[2]) or bool(self.base) and not other.base and other.when > self.base[1] + 0.01)
 
     def in_it(self, other):
-        """Was the other one opened from a file that was saved here, and nothing done here since?"""
-        return any(os.path.normcase(p) == other.st.get("began") and self.when <= t + 0.01 for p, t in (self.st.get("wrote") or {}).items())
+        """Was the other one opened from a file that was saved here, and nothing done here since that version?"""
+        path, at = other.st.get("began") or (None, 0)  # and when that version was written
+        return self.when <= at + 0.01 and any(os.path.normcase(p) == path for p in self.st.get("wrote") or {})
 
     def files(self):
         """What the files of this work are called; not the one it was only opened from."""
@@ -904,7 +905,9 @@ class Hub:
             _write_reg(reg)
         out = {"stopped": True, "saved": bye.get("saved")}
         if bye.get("not_in"):  # the file the agent knows is older than the work
-            out["not_in"] = f"{os.path.basename(bye['not_in'])} does not have the last changes; hub_acquire(blend=...) or the same label opens the saved work"
+            what = os.path.basename(bye["not_in"])
+            out["not_in"] = f"{what}{'' if '(exported without' in what else ' does not have the last changes'}; hub_acquire(blend=...) or the same label opens the saved work"
+        out["notices"] = bye.get("notices")
         return {k: v for k, v in out.items() if v}
 
     def kill_all_unsafe(self):
@@ -1198,13 +1201,13 @@ class Hub:
             if not hint and not blend:  # two people asked for the same thing
                 other = max((s for s in akin if s.same and s.worked and (s.mid != best.mid or not s.base and not best.base and s.st.get("restored") != best.name and not s.in_it(best)) and s.name not in before and now - s.at < 86400), key=lambda s: s.rank, default=None)
                 if other:
-                    file = next((p.replace("\\", "/") for p in reversed(list(other.st.get("wrote") or {})) if os.path.normcase(p) in (other.st.get("saved") or {})), None)
+                    file = next((p.replace("\\", "/") for p, t in reversed(list((other.st.get("wrote") or {}).items())) if abs(_mtime(p) - t) < 0.01 and os.path.normcase(p) in (other.st.get("saved") or {})), None)  # still what it wrote
                     hint = told(other, ("is another model of this name" if other.mid != best.mid else "was made apart from this one" + ", later" * (other.when > best.when)) + (f" ({file})" if file else ""))
             part = next((s for s in states if s is not best and (s.gave(best) or (0, True))[1] is False), None)
             hint = hint or part and told(part, f"is what {os.path.basename(best.base[0])} was exported from, and has more than that file")
         if want and not blend and best.files() and want not in best.files() and _work_name(best.last)[:150] != want:  # it went on as a variant ("ruby axe"): the file of that name is older, and not what is here
             by, here = best.st.get("named") or {}, next(iter(best.files().values()))
-            own_file = next((p for p, _ in sorted((best.st.get("wrote") or {}).items(), key=lambda x: (_work_name(_stem(x[0])) == want, x[1]), reverse=True) if want in (_work_name(_stem(p)), _work_name(by.get(p) or "")[:150]) and os.path.normcase(p) not in best.st["saved"] and os.path.exists(p) and not _autosave_folder(p)), None)
+            own_file = next((p for p, _ in sorted((best.st.get("wrote") or {}).items(), key=lambda x: x[1], reverse=True) if want in (_work_name(_stem(p)), _work_name(by.get(p) or "")[:150]) and os.path.normcase(p) not in best.st["saved"] and os.path.exists(p) and not _autosave_folder(p)), None)
             if own_file and _parts(here) - _parts(own_file) - _parts(want):  # golem_textured.blend is a step of the golem
                 own_file = own_file.replace("\\", "/")
                 best.file_of = f"{_title_of(label)!r} itself is {own_file}, this is {here}: hub_acquire(blend={own_file!r}) opens the first"
@@ -1367,7 +1370,7 @@ class Hub:
         """The work is approved: saves and closes its Blender, unless somebody else still works there."""
         def close(**kw):
             r = self.stop_worker(name, **kw)
-            return {"released": True, "closed": True, **{k: r[k] for k in ("saved", "not_in") if k in r}, **self._put_away(name, r.get("saved"))}
+            return {"released": True, "closed": True, **{k: r[k] for k in ("saved", "not_in", "notices") if k in r}, **self._put_away(name, r.get("saved"))}
 
         def closed_before():
             """Its Blender closed by itself, and perhaps another job has its name now."""

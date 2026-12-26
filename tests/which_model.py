@@ -715,6 +715,14 @@ def export_loses(w, c):
     s.hub_save(P("other.blend")); c.eq("another file does not mend it", b.log.holds().not_in, "house.blend (exported without walls, roof, door)")
     s.export(P("house.blend")); c.eq("whole again", s.rel(True), None); c.eq("one model", two(w), [("House", 10)]); closed(w)
     b, s = w.acq("Knight"); s.ex(5, B("body", "legs")); s.export(P("knight.blend")); s.ex(1, B("bar")); s.export(P("knight.blend"), only=["body", "legs"], theirs=[u for u, n in b.objs.items() if n == "bar"]); c.eq("a tavern beside it", s.rel(True), None)
+@case("[665]", "armor, a horse or a hat made on an opened model and delivered by one export")
+def made_on(w, c):
+    for how in ("opened", "still open"):
+        n = how[:5]; b, s = w.acq(f"R15 base {n}"); s.ex(5, B("body", "head", "arm")); s.hub_save(P(f"r15_base_{n}.blend")); s.rel(how == "opened")
+        if how == "opened": closed(w)
+        b, s = w.acq(f"Knight armor {n}", P(f"r15_base_{n}.blend")); s.ex(10, B("plate")); s.export(P(f"knight_armor_{n}.blend"), only=["plate"]); c.eq(how, s.rel(True), None); closed(w)
+        b, s = w.acq(f"Knight armor {n} r2", P(f"knight_armor_{n}.blend")); s.ex(5, M); s.export(P(f"knight_armor_{n}.blend")); s.rel(True); closed(w)
+        c.eq("two models " + how, sorted(m[:2] for m in models(w) if n in m[0]), [(f"Knight armor {n}", 15), (f"R15 base {n}", 5)])
 @case("[618]", "names that end in a word of reviews")
 def review_words(w, c):
     for x in ("wall art", "oil rig", "kitchen scale", "golem rig"): c.eq(x, H.shorter_name(x + " final review"), x)

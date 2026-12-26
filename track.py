@@ -264,15 +264,16 @@ class Track:
         ids = {c.id for c in self.log.chapters}
         return next((c.id for c in self.log.chapters if c.own == mid and mid not in ids), None) or self.book.real(mid)
 
-    def saving(self, now, path, lease, agent=None, export=False, whole=0, every=True, left=None, had=(), theirs=(), helpers=()):
+    def saving(self, now, path, lease, agent=None, export=False, whole=0, every=True, left=None, had=(), theirs=(), helpers=(), copy=False):
         """Before the scene is written to a file of an agent or the user. Returns the mark for that file.
         whole: how much of what is here is exported, 0 to 1. Without its floor or a helper it is still the model, when the file is called like it.
         every: no action or other thing without an object stays behind. left: {uid: name} of the objects that do.
-        had: what is in the file that it replaces. theirs: uids of others who work here now. helpers: of what is hidden from renders or drawn as wire."""
+        had: what is in the file that it replaces. theirs: uids of others who work here now. helpers: of what is hidden from renders or drawn as wire.
+        copy: what is exported takes the same space as all that stays behind (the parts joined, a low poly): nothing is missing in it."""
         with self.lock:
             self.book.fresh()
             self._real()
-            of, titled = whole, False
+            of, titled, own = whole, False, False
             if export and self.log.now:
                 said = [x for x in [*self.log.names(self.log.now.id), self.log.label(lease)] if x]
                 called = [I.words(x) for x in said]
@@ -282,7 +283,12 @@ class Track:
                 alone = not any(os.path.basename(x).lower() != here for x in [*self.book.files(self.log.now.id), *(f.full for f in self.log.now.files)])
                 whole = whole >= 1 or whole >= .5 and bool(name) and (name in called or any(name <= x for x in one) or floor and (alone or any(name <= x for x in called)))   # alone: no other file has the model
                 titled = not whole and bool(name) and name == I.words(self.book.title(self.log.now.id) or self.log.label(min(self.log.now.by, default=lease)) or "")   # the file of the model, with little of it
+                label, first = self.log.label(lease), self.log.leases[lease].names if lease is not None else None
+                if not whole and not titled and name and first and name == I.words(label or "") and I.elsewhere(label, self.log.names(self.log.now.id, but={lease})) and all(n in first for n in (left or {}).values()):
+                    whole, left, own = True, {}, True   # armor made on a character that was opened for it: that is no part of the armor
                 whole = whole or titled
+            of = 1 if own else of
+            helpers = {*helpers, *(left or {})} if copy and titled else helpers
             mid = self.log.saving(now, path, lease, export, agent or self.agent, whole, of >= 1 and every, left, had, theirs, helpers, titled)  # hub_save does not say who
             self.touched_at = self.cut_from = now
             self._new()

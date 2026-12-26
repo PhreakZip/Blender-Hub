@@ -701,28 +701,33 @@ def _snapshot(agent, exclusive):
         colls[coll.name] = (own, coll.name in bpy.context.scene.collection.children,
                             tuple(sorted(o.name for o in coll.objects)), tuple(sorted(c.name for c in coll.children)),
                             coll.hide_render)
-    return {"objs": objs, "mats": mats, "colls": colls}
+    return {"objs": objs, "mats": mats, "colls": colls, "uids": {n: d[n].session_uid for d, names in ((bpy.data.objects, objs), (bpy.data.materials, mats), (bpy.data.collections, colls)) for n in names}}
 
 
 def _diff(agent, before):
-    out = []
+    out, now = [], {x.session_uid: x.name for d in (bpy.data.objects, bpy.data.materials, bpy.data.collections) for x in d}
+
+    def gone(kind, name, own, what="deleted"):
+        called = now.get(before["uids"].get(name))
+        return {kind: called, "owner": own, "what": f"renamed, was {name}"} if called else {kind: name, "owner": own, "what": what}
+
     for name, (own, h) in before["objs"].items():
         ob = bpy.data.objects.get(name)
         if ob is None:
-            out.append({"object": name, "owner": own, "what": "deleted"})
+            out.append(gone("object", name, own))
         elif _object_hash(ob) != h:
             out.append({"object": name, "owner": own, "what": "modified"})
     since = STATUS["busy_since"] or time.time()
     for name, (own, h, pics) in before["mats"].items():
         mat = bpy.data.materials.get(name)
         if mat is None:
-            out.append({"material": name, "owner": own, "what": "deleted"})
+            out.append(gone("material", name, own))
         elif _material_hash(mat) != h or any(_repainted(n, was, since) for n, was in pics.items()):
             out.append({"material": name, "owner": own, "what": "material modified (used by owner)"})
     for name, (own, linked, obs, kids, hide) in before["colls"].items():
         c = bpy.data.collections.get(name)
         if c is None:
-            out.append({"collection": name, "owner": own, "what": "collection deleted"})
+            out.append(gone("collection", name, own, "collection deleted"))
             continue
         if _owner(c) != own:
             out.append({"collection": name, "owner": own, "what": f"owner changed to {_owner(c)}"})
@@ -748,7 +753,7 @@ def _away(violations, token, by_agent):
                 box.append(e)
             gone, names = _names_of(his, True), _names_of(his)
             names = list(dict.fromkeys([n for n in e["names"] if n not in gone] + names))
-            e.update(names=names, total=len(names), at=time.strftime("%H:%M:%S"))
+            e.update(names=names, total=len(names), at=time.strftime("%Y-%m-%d %H:%M"))
             if gone:
                 e["deleted"] = list(dict.fromkeys(e.get("deleted", []) + gone))
             if gone:
@@ -778,20 +783,29 @@ def _deliver(violations, by_agent):
             NOTICES[v["owner"]] = NOTICES[v["owner"]][-50:]
 
 
-def _pop_notices(token, agent=None):
-    """agent: who asks. Several may use one token (a reviewer who was handed it): what is for another one waits for them."""
+def _pop_notices(token, agent=None, all_=False):
+    """agent: who asks. Several may use one token (a reviewer who was handed it): what is for another one waits for them.
+    all_: the work is saved or approved, and these requests name no agent: whatever waits is shown, and still waits."""
     with LOCK:
-        mine = [a for a, t in AGENTS.items() if t == token]
-        if agent or len(mine) > 1:
-            mine = [a for a in mine if a == agent]
+        here = [a for a, t in AGENTS.items() if t == token]
+        mine = [a for a in here if a == agent] if agent or len(here) > 1 else here
         if PARTS.get(token, {}).get("mode") == "exclusive":
             mine.append(BASE)
-        out = []
-        for a in mine:
-            out += [dict(n, names=n["names"][:5], **({"deleted": n["deleted"][:20]} if n.get("deleted") else {})) if "names" in n else n for n in NOTICES.pop(a, [])]
-    if any("names" in n for n in out):
+        out = [n for a in here if all_ for n in NOTICES.get(a, [])] if all_ else [n for a in mine for n in NOTICES.pop(a, [])]
+    if not all_ and any("names" in n for n in out):
         _save_keys()
-    return out
+    return [x for x in map(_brief, out) if x]
+
+
+def _brief(n):
+    """A notice as it is told. What was deleted and is there again was only changed."""
+    if "names" not in n:
+        return n
+    there = lambda x: any(x in d for d in (bpy.data.objects, bpy.data.materials, bpy.data.collections))
+    gone = [x for x in n.get("deleted") or () if not there(x)]
+    names = list(dict.fromkeys(n["names"] + [x for x in n.get("deleted") or () if there(x)]))
+    n = {k: v for k, v in n.items() if k not in ("names", "total", "deleted")}
+    return dict(n, **({"names": names[:5], "total": len(names)} if names else {}), **({"deleted": gone[:20]} if gone else {})) if names or gone else None
 
 
 def _world_bmesh(ob, depsgraph):
@@ -4104,6 +4118,8 @@ def cmd_export_collection(req):
     if TRACK:
         with contextlib.suppress(Exception):
             mine, all_, had = _goes_along(coll), _things(), set()
+            here = {o.session_uid for s in bpy.data.scenes for o in s.objects}  # what was unlinked is still in memory
+            all_ = {u: n for u, n in all_.items() if u in here or u in mine}
             left = {u: n for u, n in all_.items() if u not in mine}
             if left and os.path.exists(path):
                 had = _names_in(path)
@@ -4111,7 +4127,7 @@ def cmd_export_collection(req):
                 shared = PARTS.get(STATUS.get("busy_token"), {}).get("mode") == "shared"
             theirs = {o.session_uid for o in bpy.data.objects if _obj_owner(o) not in (None, BASE, req["_agent"])} if shared else set()
             helpers = {o.session_uid for o in bpy.data.objects if o.hide_render or o.display_type in ("WIRE", "BOUNDS")}
-            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll), had=had, theirs=theirs, helpers=helpers)
+            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll), had=had, theirs=theirs, helpers=helpers, copy=_same_space(mine, left.keys() - helpers - theirs))
             if mark:
                 coll["hub_model"] = mark  # the file holds no scene to carry it
     tmp = f"{os.path.splitext(path)[0]}.hub-{os.getpid()}.blend"  # beside it: its own file may be the one that is open here
@@ -4133,16 +4149,25 @@ def cmd_export_collection(req):
         with contextlib.suppress(Exception):
             TRACK.saved(time.time(), path, os.path.getmtime(path))
             _told()
-            f, few, back = TRACK.log.now.files[-1], lambda names: names[:8] + [f"... {len(names)} in all"] * (len(names) > 8), "hub_save(path=...) writes the whole model"
+            f, few, back = TRACK.log.now.files[-1], lambda names: names[:8] + [f"... {len(names)} in all"] * (len(names) > 8), "export a collection that has all of it, or hub_save(path=...) if the whole scene belongs in it"
             if f.lost:
-                kept = dict(kept, no_longer_in_file=few(f.lost), warning=f"{os.path.basename(path)} had them, and they are still in the scene: if they belong in it, {back}")
-            elif TRACK.log.all_of_it(f):  # what is new here and not in this collection; the first time whatever stays out, but no floor and no helper
-                out = TRACK.log.now.out or f.rest
+                kept = dict(kept, no_longer_in_file=few(f.lost), warning=f"{os.path.basename(path)} had them, and they are still in the scene. If they belong in it: {back}")
+            elif TRACK.log.all_of_it(f):  # what is new here and not in this collection; the first time whatever stays out, but no floor and no helper; every time when that is most of it
+                out = f.rest or TRACK.log.now.out
                 if out:
-                    kept = dict(kept, left_out=few(out), **({"warning": f"most of the model is not in {os.path.basename(path)}: {back}"} if f.part else {}))
+                    kept = dict(kept, left_out=few(out), **({"warning": f"most of the scene is not in {os.path.basename(path)}. If it belongs in it: {back}"} if f.part else {}))
             if not mine and all_:
                 kept = dict(kept, warning=f"{coll.name} is empty, and so is {os.path.basename(path)}: {back}")
     return dict({"path": path, "objects": len(coll.all_objects)}, **kept)
+
+
+def _same_space(a, b):
+    """Do these objects take the same space as those? A joined or a lighter copy of the model does."""
+    def box(uids):
+        p = [o.matrix_world @ mathutils.Vector(c) for o in bpy.data.objects if o.session_uid in uids and o.type in ("MESH", "CURVE", "SURFACE", "FONT", "META") for c in o.bound_box]
+        return p and [f(v[i] for v in p) for f in (min, max) for i in range(3)]
+    x, y = box(a), box(b)
+    return bool(x and y) and max(abs(i - j) for i, j in zip(x, y)) <= .1 * max(y[i + 3] - y[i] for i in range(3))
 
 
 def _goes_along(coll):
@@ -4212,13 +4237,22 @@ def cmd_merge(req):
         path = os.path.abspath(path)
         here = [(plain(c.name), inside(c)) for c in bpy.data.collections]
         with bpy.data.libraries.load(path, link=False) as (src, dst):
-            dst.collections = list(src.collections)
+            dst.collections, dst.scenes = list(src.collections), list(src.scenes)
             called = list(src.collections)
             names = list(src.images) if os.path.exists(_images_index(path)) else []
             dst.images = list(names)
         lost += _load_images(path, dict(zip(names, dst.images)))
         loaded = [c for c in dst.collections if c]
         twice += [n for n, c in zip(called, dst.collections) if c and c.name != n and any(k == plain(n) and 2 * len(inside(c) & v) > len(inside(c)) for k, v in here)]  # not only the same name: Agent_Ana of two props
+        loose = list(dict.fromkeys(o for s in dst.scenes if s for o in s.collection.objects if o.type != "CAMERA" and not any(o.name in c.all_objects for c in loaded)))
+        for s in dst.scenes:
+            if s:
+                bpy.data.scenes.remove(s)
+        if loose:  # linked to the scene itself, in no collection
+            c = bpy.data.collections.new(os.path.splitext(os.path.basename(path))[0])
+            for o in loose:
+                c.objects.link(o)
+            loaded.append(c)
         kids = {ch.name for c in loaded for ch in c.children}
         for c in loaded:
             if "hub_owner" in c:
@@ -4240,8 +4274,11 @@ def cmd_save(req):
     if not copy and not exclusive:
         raise PermissionError("save without copy changes everyone's file: requires an exclusive lease")
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    libs = [x for x in bpy.data.libraries if not x.users_id and os.path.normcase(os.path.abspath(bpy.path.abspath(x.filepath))) == os.path.normcase(path)]
+    if libs and os.path.exists(_images_index(path)):  # appended without its painted pixels: they are only beside that file
+        _load_images(path, {i.name: i for i in bpy.data.images if i.source == "GENERATED" and i.size[0] and not i.is_dirty})
     kept = _images_beside(path)  # before the file: see _save_images
-    for lib in [x for x in bpy.data.libraries if not x.users_id and os.path.normcase(os.path.abspath(bpy.path.abspath(x.filepath))) == os.path.normcase(path)]:
+    for lib in libs:
         bpy.data.libraries.remove(lib)  # its objects were appended from this file, and Blender would not write it
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=copy)  # _saving and _saved do the rest, also for a script that saves by itself
     return dict({"path": path}, **kept)
@@ -4258,8 +4295,8 @@ def cmd_quit(req):
         raise PermissionError(f"not closed, to keep the work: {STATUS['save_error']}")
     RUNNING = False
     _leave()
-    newer = STATUS.get("not_in")  # the file of this work that does not have its last changes
-    return {"bye": True, "saved": STATUS["autosave_path"], **({"not_in": newer} if newer else {})}
+    newer, notes = STATUS.get("not_in"), _pop_notices(req.get("token"), all_=True)  # the file of this work that does not have its last changes
+    return {"bye": True, "saved": STATUS["autosave_path"], **({"not_in": newer} if newer else {}), **({"notices": notes} if notes else {})}
 
 
 CMDS = {k[4:]: v for k, v in list(globals().items()) if k.startswith("cmd_")}
@@ -5590,7 +5627,7 @@ def _loop_once(block=True):
     if token:
         _renew(token)  # long work does not let the lease expire right after
         resp["lease"] = _lease_view(token)
-        notes = _pop_notices(token, req.get("_agent"))
+        notes = _pop_notices(token, req.get("_agent"), req.get("cmd") == "save")
         if notes:
             resp["notices"] = notes
     resp["ms"] = round((time.perf_counter() - t0) * 1000, 2)
