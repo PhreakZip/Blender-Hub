@@ -116,8 +116,8 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
 
 ## Known limits (by design)
 - The history cannot tell a review by a person, or work done in Blender without the hub: neither counts.
-- Painted pictures that are not packed live beside their `.blend`. Two ways of bringing a prop in by a script leave them black in the new file, without a word: linked and then made local, and props of one file that share a picture (or one prop twice) appended one by one, where only the last one keeps it. The file they came from is not touched. `hub_merge`, one single append, or `im.pack()` is right.
-- A part that was built again, with the old one kept in a hidden or excluded collection, is still named in `no_longer_in_file` at every export. Hide the old object itself from renders and it is not.
+- Painted pictures that are not packed live beside their `.blend`; the hub puts them in when something is linked or appended from it. A Blender that has no `blend_import_post` handler gets them only at the save, and there not for what was linked and then made local, nor for all but the last copy of a picture that was appended several times.
+- A part that was built again, with the old one hidden only in the viewport, is still named in `no_longer_in_file` at every export: it would be rendered. Hide it, or its collection, from renders and it is not.
 - Scene-wide settings (units, world, frame range) are shared without ownership.
 - Any session can restore an archive or, with an exclusive lease, reissue the key of an agent with no live token — broad on purpose (recover work of an agent that vanished), and always recorded. Lease labels are informative, not authentication.
 - Kill-by-time deadlines: `exec` uses its own `timeout`, turntable 1800 s, every other command a fixed 600 s.

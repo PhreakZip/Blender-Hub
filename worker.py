@@ -2374,6 +2374,11 @@ def _memory_images():
     return out
 
 
+def _full(path):
+    """Of a library: Blender writes it relative to the file and may have had it whole before."""
+    return os.path.normcase(os.path.abspath(bpy.path.abspath(path)))
+
+
 def _images_index(blend):
     return blend + ".images.json"
 
@@ -2507,7 +2512,7 @@ def _save_images(blend, store=None, sub="images", names=None, look=False):
                     os.remove(path + ".tmp")
                 lost.append(f"{im.name} ({e})")
                 continue
-        index.append({"name": im.name, "lib": im.library.filepath if im.library else None, "w": w, "h": h,
+        index.append({"name": im.name, "lib": _full(im.library.filepath) if im.library else None, "w": w, "h": h,
                       "float": bool(im.is_float), "channels": im.channels, "file": name})
     with open(_images_index(blend) + ".tmp", "w", encoding="utf-8") as f:
         json.dump({"store": os.path.abspath(store) if store else sub, "images": index, "lost": lost}, f)
@@ -2517,7 +2522,7 @@ def _save_images(blend, store=None, sub="images", names=None, look=False):
 
 def _load_images(blend, into=None):
     """Puts back what _save_images wrote. Returns what could not be restored (nothing without an index).
-    into: {name in that file: image here}, for a file that was appended (a name that existed already gets a number)."""
+    into: {name in that file: image here}, for a file that was linked or appended (a name that existed already gets a number)."""
     try:
         with open(_images_index(blend), encoding="utf-8") as f:
             data = json.load(f)
@@ -2528,11 +2533,15 @@ def _load_images(blend, into=None):
     folder = os.path.join(os.path.dirname(blend), data["store"])  # an absolute store wins
     lost = [f"image {x} was not saved" for x in data.get("lost") or []]
     for e in data["images"]:
+        if into is not None and (e["lib"] or e["name"] not in into):  # not what came from here
+            continue
         try:
             im = into.get(e["name"]) if into is not None else next(
-                (i for i in bpy.data.images if i.name == e["name"] and (i.library.filepath if i.library else None) == e["lib"]), None)
+                (i for i in bpy.data.images if i.name == e["name"] and (_full(i.library.filepath) if i.library else None) == (e["lib"] and _full(e["lib"]))), None)
             if im is None:
                 raise RuntimeError("not in the file")
+            if e["lib"] and im.is_dirty:  # its own file had it, and that may be newer
+                continue
             px = np.load(os.path.join(folder, e["file"]), allow_pickle=False)
             if not e["float"]:
                 px = px.astype(np.float32) / 255.0
@@ -4134,7 +4143,14 @@ def cmd_export_collection(req):
                 shared = PARTS.get(STATUS.get("busy_token"), {}).get("mode") == "shared"
             theirs = {o.session_uid for o in bpy.data.objects if _obj_owner(o) not in (None, BASE, req["_agent"])} if shared else set()
             helpers = {o.session_uid for o in bpy.data.objects if o.hide_render or o.display_type in ("WIRE", "BOUNDS")}
-            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll), had=had, theirs=theirs, helpers=helpers, copy=_same_space(mine, {u for u, n in left.items() if not _track.I.is_floor(n)} - helpers - theirs))
+            shown, todo = set(), [v.layer_collection for s in bpy.data.scenes for v in s.view_layers]
+            while todo:
+                lc = todo.pop()
+                if not lc.exclude and not lc.collection.hide_render:
+                    shown |= {o.session_uid for o in lc.collection.objects}
+                    todo += lc.children
+            aside = helpers | (left.keys() - shown)
+            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll), had=had, theirs=theirs, helpers=helpers, aside=aside, copy=_same_space(mine, {u for u, n in left.items() if not _track.I.is_floor(n)} - helpers - theirs))
             if mark:
                 coll["hub_model"] = mark  # the file holds no scene to carry it
     tmp = f"{os.path.splitext(path)[0]}.hub-{os.getpid()}.blend"  # beside it: its own file may be the one that is open here
@@ -4146,7 +4162,8 @@ def cmd_export_collection(req):
                 del coll["hub_model"]
         with bpy.data.libraries.load(tmp) as (src, _):
             names = set(src.images)
-        _appended_images()
+        for x in _bring_images():
+            _tell(x)
         kept = _images_beside(path, names)  # before the file: see _save_images
         _keep_changed(path)
         os.replace(tmp, path)
@@ -4169,19 +4186,26 @@ def cmd_export_collection(req):
     return dict({"path": path, "objects": len(coll.all_objects)}, **kept)
 
 
-def _appended_images():
-    """Something was appended from a file that has painted pixels beside it: a script brings only the empty picture.
-    Blender knows which picture of which file each one was, whatever it is called here."""
-    came = {}
+def _bring_images(items=None):
+    """Blender links and appends a painted picture empty: its pixels are beside the file that it comes from. They are put in when
+    it arrives (items: what came now), so they are there for every picture taken here, and stay through make_local.
+    None: before a save, for whatever still has none. -> what could not be read"""
+    new = {it.id.session_uid: (it.source_library.filepath, it.name) for it in items or () if it.id and it.source_library}
+    came, lost = {}, []
     for i in bpy.data.images:
-        r = i.library_weak_reference
-        if r and i.source == "GENERATED" and i.size[0] and not i.is_dirty and not i.library:
-            came.setdefault(os.path.normcase(os.path.abspath(bpy.path.abspath(r.filepath))), {})[r.id_name[2:]] = i
-    for lib in bpy.data.libraries:
-        src = os.path.abspath(bpy.path.abspath(lib.filepath))
-        his = came.get(os.path.normcase(src))
-        if his and os.path.exists(_images_index(src)):
-            _load_images(src, his)
+        r = i.library_weak_reference  # which picture of which file it was, whatever it is called here
+        src = (i.library.filepath, i.name) if i.library else new.get(i.session_uid) or r and (r.filepath, r.id_name[2:])
+        if src and not i.is_dirty and (i.source == "GENERATED" or items is not None and (i.library or i.session_uid in new)):
+            came.setdefault(_full(src[0]), {})[src[1]] = i
+    for f, his in came.items():
+        lost += _load_images(f, his)
+    return lost
+
+
+@bpy.app.handlers.persistent
+def _imported(ctx, _=None):
+    with contextlib.suppress(Exception):  # what is still empty is said at the save
+        _bring_images(ctx.import_items)
 
 
 def _same_space(a, b):
@@ -4298,7 +4322,8 @@ def cmd_save(req):
     if not copy and not exclusive:
         raise PermissionError("save without copy changes everyone's file: requires an exclusive lease")
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    _appended_images()
+    for x in _bring_images():
+        _tell(x)
     libs = [x for x in bpy.data.libraries if not x.users_id and os.path.normcase(os.path.abspath(bpy.path.abspath(x.filepath))) == os.path.normcase(path)]
     kept = _images_beside(path)  # before the file: see _save_images
     for lib in libs:
@@ -4643,8 +4668,21 @@ def _save_post(path, *_a):
             _saved(os.path.abspath(path))
 
 
+def _opened_images():
+    """A file was opened: put back the painted images a .blend cannot hold."""
+    try:
+        _bring_images(())
+        for x in _load_images(os.path.abspath(bpy.data.filepath)):
+            _tell(x)
+            print(f"[hub-worker] {x}", flush=True)
+    except Exception as e:
+        print(f"[hub-worker] unsaved images not restored: {e}", flush=True)
+
+
 @bpy.app.handlers.persistent
 def _load_post(*_a):
+    if bpy.data.filepath and not STATUS.get("saving"):  # a script opened it
+        _opened_images()
     if TRACK and bpy.data.filepath and not STATUS.get("saving"):  # without a file it is an empty scene: what an agent builds in it is seen later
         try:
             path, STATUS["solid"] = os.path.abspath(bpy.data.filepath), False
@@ -5280,12 +5318,9 @@ def main():
                 with contextlib.suppress(Exception):
                     coll.remove(idb)
     else:
-        try:  # booted from an autosave: put back the painted images a .blend cannot hold
-            for x in _load_images(bpy.data.filepath):
-                _tell(x)
-                print(f"[hub-worker] {x}", flush=True)
-        except Exception as e:
-            print(f"[hub-worker] unsaved images not restored: {e}", flush=True)
+        _opened_images()
+    if hasattr(bpy.app.handlers, "blend_import_post"):
+        bpy.app.handlers.blend_import_post.append(_imported)
     if ARGS["role"] != "render":
         global TRACK
         with contextlib.suppress(Exception):

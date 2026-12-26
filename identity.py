@@ -199,7 +199,7 @@ class Log:
             c.sure = mid
         return self.who()
 
-    def saving(self, now, path, lease, export=False, agent=None, whole=False, every=False, left=None, had=(), theirs=(), helpers=(), part=False, copy=False):
+    def saving(self, now, path, lease, export=False, agent=None, whole=False, every=False, left=None, had=(), theirs=(), helpers=(), aside=(), part=False, copy=False):
         """save_pre. Returns the id that goes into the file. Everything about models that change hands is here.
         whole: an export of the model, not of a part. every: nothing that is here is missing in it. left: {uid: name} of what an export leaves out.
         part: the file is called like the model, but most of it stays out. copy: and that takes the same space, so it may be the same once more."""
@@ -214,7 +214,7 @@ class Log:
             f.rest = [n for u, n in (left or {}).items() if whole and (part or copy or was is None) and u not in theirs and u not in helpers and not is_floor(n)]   # the first time: all that stays out
             known = getattr(c, "known", None) or {}          # every name that it had in a file
             went = {n for u, n in c.have.items() if u not in (left or {})}   # built again: the old one is only put aside, hidden
-            f.lost = [n for u, n in (left or {}).items() if (n in had or any(x in had and not (x in went and u in helpers) for x in known.get(u, ())) or was and n in getattr(was, "lost", ())) and not is_floor(n)]
+            f.lost = [n for u, n in (left or {}).items() if (n in had or any(x in had and not (x in went and u in aside) for x in known.get(u, ())) or was and n in getattr(was, "lost", ())) and not is_floor(n)]
         owner = self.book.owner(k)
         if export and f.lost and (was and (was.kind == "open" or self.all_of_it(was)) or owner and owner == c.id):   # still the file of this model, only broken
             f.whole = whole = True

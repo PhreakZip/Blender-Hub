@@ -5011,6 +5011,18 @@ def part_handover(hub, H):
     ex(b, "o = bpy.data.objects['door']; o.name = 'door_old'; o.hide_render = True; bpy.data.collections['Agent_Ana'].objects.unlink(o)\n" + LINK % (["door_old"],) + parts("door"))
     e = [mine(b, "Ana", "shed.blend"), mine(b, "Ana", "shed.blend"), rel(b, done=True)]
     check("a part built again, the old one put aside and hidden: nothing is missing", e[0]["objects"] == 2 and not any(k in x for x in e for k in ("no_longer_in_file", "left_out", "not_in")), e)
+    for n, how in (("Barn", "c.hide_render = True"), ("Silo", "bpy.context.view_layer.layer_collection.children['Old'].exclude = True"), ("Mill", "pass")):
+        a = acq(n)
+        ex(a, CLEAR + parts("wall", "door"))
+        mine(a, "Ana", n.lower() + ".blend")
+        rel(a, done=True)
+        b = acq(n + " r2")
+        ex(b, "o = bpy.data.objects['door']; o.name = 'door_old'; bpy.data.collections['Agent_Ana'].objects.unlink(o); c = bpy.data.collections.new('Old'); bpy.context.scene.collection.children.link(c); c.objects.link(o)\n" + how + "\n" + parts("door"))
+        e = [mine(b, "Ana", n.lower() + ".blend"), mine(b, "Ana", n.lower() + ".blend"), rel(b, done=True)]
+        if how == "pass":
+            check("the old one still in sight: said", all(x.get("no_longer_in_file") == ["door_old"] for x in e[:2]) and "door_old" in str(e[2].get("not_in")), e)
+        else:
+            check(f"the old one put aside with {how[-24:]}: nothing is missing", e[0]["objects"] == 2 and not any(k in x for x in e for k in ("no_longer_in_file", "not_in")), e)
     a = acq("Mug")
     ex(a, CLEAR + parts("mug", "handle") + LINK % (["mug", "handle"],))
     mine(a, "Ana", "mug.blend", "K")
@@ -5313,6 +5325,50 @@ def part_saveback(hub, H):
     c = acq("Look at the market", "market.blend")
     r = ex(c, "result = {o.name: [round(x) for x in next(n.image for n in o.data.materials[0].node_tree.nodes if n.type == 'TEX_IMAGE').pixels[:3]] for o in bpy.data.objects if o.type == 'MESH'}")
     check("each one keeps its own picture", r == {"barrel": [1, 0, 0], "crate": [0, 1, 0], "table": [0, 0, 1]}, r)
+    rel(c, done=True)
+    # linked and made local, in both ways; one prop twice; two props that share a picture, one by one; seen before any save
+    SEE = "result = {o.name: [round(x) for x in next(n.image for n in o.data.materials[0].node_tree.nodes if n.type == 'TEX_IMAGE').pixels[:3]] for o in bpy.data.objects if o.type == 'MESH'}"
+    GET = lambda f, n, link=False: f"with bpy.data.libraries.load({P(f)!r}, link={link}) as (s, d): d.objects = [{n!r}]\no = d.objects[0]; bpy.context.scene.collection.objects.link(o)\n"
+    OPS = "bpy.context.view_layer.objects.active = o; o.select_set(True); bpy.ops.object.make_local(type='ALL')\n"
+    API = "o = o.make_local(); o.data.make_local(); m = o.data.materials[0].make_local(); [n.image.make_local() for n in m.node_tree.nodes if n.type == 'TEX_IMAGE']\n"
+    a = acq("Kit of jars")
+    ex(a, CLEAR + parts("jar", "lid") + PIC % ("pixels.foreach_set([1, 1, 0, 1] * 64)", "jar") + "bpy.data.objects['lid'].data.materials.append(bpy.data.objects['jar'].data.materials[0])")
+    save(a, "jars.blend")
+    rel(a, done=True)
+    b = acq("Pantry")
+    ex(b, CLEAR + parts("shelf") + PIC % ("generated_color = (0, 0, 1, 1)", "shelf"))
+    ex(b, GET("barrel.blend", "barrel", True) + OPS + GET("crate.blend", "crate", True) + API)
+    ex(b, GET("jars.blend", "jar") + GET("jars.blend", "lid") + GET("jars.blend", "jar"))
+    want = {"barrel": [1, 0, 0], "crate": [0, 1, 0], "jar": [1, 1, 0], "jar.001": [1, 1, 0], "lid": [1, 1, 0], "shelf": [0, 0, 1]}
+    r = ex(b, SEE)
+    check("linked and made local, shared or twice: painted as soon as it is here", r == want, r)
+    save(b, "pantry.blend")
+    rel(b, done=True)
+    days_later()
+    c = acq("Look at the pantry", "pantry.blend")
+    r = ex(c, SEE)
+    check("and in the file", r == want, r)
+    rel(c, done=True)
+    # linked and left linked: always as its own file has it
+    b = acq("Cellar")
+    ex(b, CLEAR + GET("barrel.blend", "barrel", True))
+    save(b, "cellar.blend")
+    rel(b, done=True)
+    a = acq("barrel r2", "barrel.blend")
+    ex(a, "im = bpy.data.images['tex']; im.pixels.foreach_set([1, 0, 1, 1] * 64); im.update()")
+    save(a, "barrel.blend")
+    rel(a, done=True)
+    days_later()
+    c = acq("Look at the cellar", "cellar.blend")
+    r = ex(c, SEE, raw=True)
+    check("a linked one is painted, and as its file is now", r["result"]["result"] == {"barrel": [1, 0, 1]} and "not restored" not in str(r), r)
+    ex(c, f"bpy.ops.wm.open_mainfile(filepath={P('jars.blend')!r})")
+    r = ex(c, SEE)
+    save(c, "jars.blend")
+    rel(c, done=True)
+    days_later()
+    c = acq("Look at the jars", "jars.blend")
+    check("opened by a script and saved over: the painted pixels are still there", r == ex(c, SEE) == {"jar": [1, 1, 0], "lid": [1, 1, 0]}, r)
     rel(c, done=True)
     b = acq("Yard")
     ex(b, CLEAR + f"with bpy.data.libraries.load({P('cart.blend')!r}, link=True) as (s, d): d.objects = ['bed']\nbpy.context.scene.collection.objects.link(d.objects[0])")

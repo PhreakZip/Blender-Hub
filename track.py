@@ -264,11 +264,12 @@ class Track:
         ids = {c.id for c in self.log.chapters}
         return next((c.id for c in self.log.chapters if c.own == mid and mid not in ids), None) or self.book.real(mid)
 
-    def saving(self, now, path, lease, agent=None, export=False, whole=0, every=True, left=None, had=(), theirs=(), helpers=(), copy=False):
+    def saving(self, now, path, lease, agent=None, export=False, whole=0, every=True, left=None, had=(), theirs=(), helpers=(), aside=(), copy=False):
         """Before the scene is written to a file of an agent or the user. Returns the mark for that file.
         whole: how much of what is here is exported, 0 to 1. Without its floor or a helper it is still the model, when the file is called like it.
         every: no action or other thing without an object stays behind. left: {uid: name} of the objects that do.
         had: what is in the file that it replaces. theirs: uids of others who work here now. helpers: of what is hidden from renders or drawn as wire.
+        aside: of those and of what is in a hidden or excluded collection.
         copy: what is exported takes the same space as all that stays behind: the parts joined, a low poly, or a body without its armor."""
         with self.lock:
             self.book.fresh()
@@ -289,7 +290,7 @@ class Track:
                     whole, left, own = True, {}, True   # armor made on a character that was opened for it: that is no part of the armor
                 whole = whole or titled
             of = 1 if own else of
-            mid = self.log.saving(now, path, lease, export, agent or self.agent, whole, of >= 1 and every, left, had, theirs, helpers, titled and not copy, titled and copy)  # hub_save does not say who
+            mid = self.log.saving(now, path, lease, export, agent or self.agent, whole, of >= 1 and every, left, had, theirs, helpers, aside, titled and not copy, titled and copy)  # hub_save does not say who
             self.touched_at = self.cut_from = now
             self._new()
             if self.log.now.files[-1].kind == "foreign":
