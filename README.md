@@ -30,16 +30,8 @@ Quit Claude Desktop completely (tray icon → Quit), open it again and ask:
 Other clients and options: [Install](#install-humans).
 
 ## How it works
-```mermaid
-flowchart LR
-  A["agent-1"] -->|MCP| H["Blender Hub"]
-  B["agent-2"] -->|MCP| H
-  C["agent-3"] -->|MCP| H
-  H --> W1["Blender 1<br/>agent-1 alone"]
-  H --> W2["Blender 2<br/>agent-2 and agent-3, one scene"]
-  W1 -. live 3D .-> P["BlenderHub.exe<br/>you watch here"]
-  W2 -. live 3D .-> P
-```
+![How it works: agent-1, agent-2 and agent-3 talk to Blender Hub over MCP. The hub gives agent-1 a Blender of its own, and agent-2 and agent-3 one Blender with a shared scene. Both Blenders send live 3D to BlenderHub.exe, where you watch](docs/images/how-it-works.svg)
+
 1. An agent asks for a Blender and gets one of its own.
 2. It models with Python and says what each step does.
 3. The app shows the result right after each command.
