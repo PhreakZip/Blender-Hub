@@ -5324,6 +5324,11 @@ def part_pictures(hub, H):
     call, book, days_later, CUBE, P, ex, acq, rel, save, inside, by_user = _tools(hub, H)
     CLEAR = "for o in list(bpy.data.objects): bpy.data.objects.remove(o)\n"
     parts = lambda *n: "".join(CUBE % x for x in n)
+
+    def stop():
+        for w in list(H.workers()):
+            H.stop_worker(w)
+
     # two props whose pictures have the same name, and an own one that is not painted
     PIC = "im = bpy.data.images.new('tex', 8, 8); im.%s; m = bpy.data.materials.new('m'); m.use_nodes = True; m.node_tree.nodes.new('ShaderNodeTexImage').image = im; bpy.data.objects[%r].data.materials.append(m)\n"
     for n, c in (("barrel", "1, 0, 0"), ("crate", "0, 1, 0")):
@@ -5391,19 +5396,12 @@ def part_pictures(hub, H):
     check("only opened by a script: nothing was changed", not r.get("not_in"), r)
     # painted anew after the hub saved it, by a person or a script that saves by itself: the .blend counts, not what was kept beside it
     NEW = "im = bpy.data.objects['jar'].data.materials[0].node_tree.nodes['Image Texture'].image; im.pixels.foreach_set([%s, 1] * 64); im.update(); "
-    for n, how in enumerate(("im.pack()", f"im.filepath_raw = {P('skin.png')!r}; im.file_format = 'PNG'; im.save()", "im.pack()")):
+    for n, how in enumerate(("im.pack()", f"im.filepath_raw = {P('skin.png')!r}; im.file_format = 'PNG'; im.save()")):
         f = f"jars{n}.blend"
         a = acq(f"Set {n} of jars", "jars.blend")
         save(a, f)
         ex(a, NEW % "0, 1, 0" + how + f"; bpy.ops.wm.save_as_mainfile(filepath={P(f)!r}, copy=True)")
         rel(a, done=True)
-        index = json.loads(open(P(f) + ".images.json", encoding="utf-8").read())
-        if n == 2:  # an index of an older version
-            for e in index["images"]:
-                e.pop("held")
-            with open(P(f) + ".images.json", "w", encoding="utf-8") as h:
-                json.dump(index, h)
-            os.utime(P(f) + ".images.json", (time.time() - 900,) * 2)
         days_later()
         b = acq(f"Shelf number {n}")
         r = [ex(b, CLEAR + GET(f, "jar") + GET(f, "lid") + SEE)]
@@ -5413,7 +5411,7 @@ def part_pictures(hub, H):
         c = acq(f"Opened {n}", f)
         r.append(ex(c, SEE))
         rel(c, done=True)
-        check(f"painted anew in the .blend ({how[:12]}{', an old index' * (n == 2)}): appended, linked and opened as it is there", index["images"] and [{k[:3]: v for k, v in x.items()} for x in r] == [{"jar": [0, 1, 0], "lid": [0, 1, 0]}] * 4, r)
+        check(f"painted anew in the .blend ({how[:12]}): appended, linked and opened as it is there", os.path.exists(P(f) + ".images.json") and [{k[:3]: v for k, v in x.items()} for x in r] == [{"jar": [0, 1, 0], "lid": [0, 1, 0]}] * 4, r)
     # a file that was painted over in memory and not saved: the kept pixels count
     a = acq("Oil lamp")
     ex(a, CLEAR + parts("jar") + PIC % (f"pixels.foreach_set([1, 0, 0, 1] * 64); im.filepath_raw = {P('oil.png')!r}; im.file_format = 'PNG'; im.save()", "jar") + NEW % "0, 0, 1")
@@ -5427,6 +5425,41 @@ def part_pictures(hub, H):
     r.append(ex(c, SEE))
     rel(c, done=True)
     check("a file painted over in memory only: as it was seen", r == [{"jar": [0, 0, 1]}] * 2, r)
+    # packed or unpacked since, by a person, a script or Blender itself while it saves: that is no painting
+    a = acq("Old lamp", "oil.blend")
+    save(a, "auto.blend")
+    ex(a, f"bpy.ops.file.pack_all(); bpy.ops.wm.save_as_mainfile(filepath={P('packed.blend')!r}, copy=True)")
+    shutil.copyfile(P("oil.blend.images.json"), P("packed.blend.images.json"))   # as if it had been packed in place
+    ex(a, "bpy.data.use_autopack = True")
+    save(a, "auto.blend")
+    rel(a, done=True)
+    days_later()
+    a = acq("Lamp in work", "oil.blend")
+    ex(a, NEW % "1, 0, 1" + "bpy.data.use_autopack = True")
+    rel(a)
+    stop()
+    a = acq("Lamp in work")
+    r = [ex(a, SEE)]
+    rel(a, done=True)
+    for f in ("packed.blend", "auto.blend"):
+        b = acq("Shelf with " + f[:-6])
+        r.append(ex(b, CLEAR + GET(f, "jar") + SEE))
+        rel(b, done=True)
+        c = acq("Look at " + f[:-6], f)
+        r.append(ex(c, SEE + "; result['packed'] = bool(bpy.data.objects['jar'].data.materials[0].node_tree.nodes['Image Texture'].image.packed_file)"))
+        rel(c, done=True)
+    blue = {"jar": [0, 0, 1]}
+    check("the file it came from was packed: the painted pixels are still there, also after a restart", r == [{"jar": [1, 0, 1]}, blue, {**blue, "packed": True}, blue, {**blue, "packed": True}], r)
+    # the same temporary file is used for the next bake: the first one is still as it was seen
+    b = acq("Lamp two")
+    ex(b, CLEAR + parts("jar") + PIC % (f"pixels.foreach_set([1, 1, 1, 1] * 64); im.filepath_raw = {P('oil.png')!r}; im.file_format = 'PNG'; im.save()", "jar"))
+    r = [ex(b, CLEAR + GET("oil.blend", "jar") + SEE)]
+    rel(b, done=True)
+    days_later()   # not the work of today that was opened from it
+    c = acq("Look at the first lamp", "oil.blend")
+    r.append(ex(c, SEE))
+    rel(c, done=True)
+    check("its temporary file holds another picture by now: as it was seen", r == [blue] * 2, r)
     # one more from the same file, sharing the picture that was painted anew here
     for how in ("im.pack()", f"im.save(filepath={P('own.png')!r})"):
         b = acq("Two jars " + how[3:7])

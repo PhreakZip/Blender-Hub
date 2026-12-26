@@ -2380,18 +2380,22 @@ def _full(path):
 
 
 def _own_picture(im):
-    """What the .blend itself has of this picture: packed, a file, or nothing."""
+    """What the .blend itself has of this picture: [the name of its file, the content of that or of what is packed]; ["", None] when nothing."""
+    name, data = "", None
     if im.packed_file:
-        return "packed " + hashlib.blake2b(im.packed_file.data, digest_size=16).hexdigest()
-    return "file " + re.split(r"[\\/]", im.filepath)[-1].lower() if im.source == "FILE" and im.filepath else ""
+        data = im.packed_file.data
+    elif im.source == "FILE" and im.filepath:
+        name = re.split(r"[\\/]", im.filepath)[-1].lower()
+        with contextlib.suppress(OSError), open(bpy.path.abspath(im.filepath, library=im.library), "rb") as f:
+            data = f.read()
+    return [name, None if data is None else hashlib.blake2b(data, digest_size=16).hexdigest()]
 
 
-def _painted_since(im, e, blend):
-    """Was it painted anew in the .blend after the hub wrote the kept pixels (e) for it, by a person or a script? Then it counts as it is there."""
-    now = _own_picture(im)
-    if not now or now == e.get("held") or now[0] == "f" and _img_stamp(im)[1] is None:
-        return False
-    return "held" in e or os.path.getmtime(blend) > os.path.getmtime(_images_index(blend)) + 120  # older versions did not write it down: was the .blend saved again since?
+def _painted_since(im, held):
+    """Was it painted anew in the .blend after the hub kept its pixels, by a person or a script? Then it counts as it is there.
+    Not when the same content was packed or unpacked, nor when its file is only used again (a temporary one, for the next bake)."""
+    name, now = _own_picture(im)
+    return now is not None and now != held[1] and not (name and name == held[0])
 
 
 def _images_index(blend):
@@ -2555,7 +2559,7 @@ def _load_images(blend, into=None):
                 (i for i in bpy.data.images if i.name == e["name"] and (_full(i.library.filepath) if i.library else None) == (e["lib"] and _full(e["lib"]))), None)
             if im is None:
                 raise RuntimeError("not in the file")
-            if e["lib"] and im.is_dirty or _painted_since(im, e, blend):  # its own file had it, and that may be newer
+            if e["lib"] and im.is_dirty or _painted_since(im, e["held"]):  # its own file had it, and that may be newer
                 continue
             px = np.load(os.path.join(folder, e["file"]), allow_pickle=False)
             if not e["float"]:
