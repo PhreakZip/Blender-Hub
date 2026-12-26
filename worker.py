@@ -2379,6 +2379,21 @@ def _full(path):
     return os.path.normcase(os.path.abspath(bpy.path.abspath(path)))
 
 
+def _own_picture(im):
+    """What the .blend itself has of this picture: packed, a file, or nothing."""
+    if im.packed_file:
+        return "packed " + hashlib.blake2b(im.packed_file.data, digest_size=16).hexdigest()
+    return "file " + re.split(r"[\\/]", im.filepath)[-1].lower() if im.source == "FILE" and im.filepath else ""
+
+
+def _painted_since(im, e, blend):
+    """Was it painted anew in the .blend after the hub wrote the kept pixels (e) for it, by a person or a script? Then it counts as it is there."""
+    now = _own_picture(im)
+    if not now or now == e.get("held") or now[0] == "f" and _img_stamp(im)[1] is None:
+        return False
+    return "held" in e or os.path.getmtime(blend) > os.path.getmtime(_images_index(blend)) + 120  # older versions did not write it down: was the .blend saved again since?
+
+
 def _images_index(blend):
     return blend + ".images.json"
 
@@ -2513,7 +2528,7 @@ def _save_images(blend, store=None, sub="images", names=None, look=False):
                 lost.append(f"{im.name} ({e})")
                 continue
         index.append({"name": im.name, "lib": _full(im.library.filepath) if im.library else None, "w": w, "h": h,
-                      "float": bool(im.is_float), "channels": im.channels, "file": name})
+                      "float": bool(im.is_float), "channels": im.channels, "file": name, "held": _own_picture(im)})
     with open(_images_index(blend) + ".tmp", "w", encoding="utf-8") as f:
         json.dump({"store": os.path.abspath(store) if store else sub, "images": index, "lost": lost}, f)
     os.replace(_images_index(blend) + ".tmp", _images_index(blend))
@@ -2540,7 +2555,7 @@ def _load_images(blend, into=None):
                 (i for i in bpy.data.images if i.name == e["name"] and (_full(i.library.filepath) if i.library else None) == (e["lib"] and _full(e["lib"]))), None)
             if im is None:
                 raise RuntimeError("not in the file")
-            if e["lib"] and im.is_dirty:  # its own file had it, and that may be newer
+            if e["lib"] and im.is_dirty or _painted_since(im, e, blend):  # its own file had it, and that may be newer
                 continue
             px = np.load(os.path.join(folder, e["file"]), allow_pickle=False)
             if not e["float"]:
@@ -4190,7 +4205,7 @@ def _bring_images(items=None):
     """Blender links and appends a painted picture empty: its pixels are beside the file that it comes from. They are put in when
     it arrives (items: what came now), so they are there for every picture taken here, and stay through make_local.
     None: before a save, for whatever still has none. -> what could not be read"""
-    new = {it.id.session_uid: (it.source_library.filepath, it.name) for it in items or () if it.id and it.source_library}
+    new = {it.id.session_uid: (it.source_library.filepath, it.name) for it in items or () if it.id and it.source_library and it.append_action != "REUSE_LOCAL"}
     came, lost = {}, []
     for i in bpy.data.images:
         r = i.library_weak_reference  # which picture of which file it was, whatever it is called here
@@ -4690,6 +4705,7 @@ def _load_post(*_a):
             TRACK.opened(time.time(), path, os.path.getmtime(path), _read_mark(bpy.context.scene), _things(), _lease_n(), not STATUS["busy"], _in_autosave(), piece)
             STATUS["loaded"], STATUS["shape0"] = True, _first_shape()
             _settled()
+            UNSEEN.update(sig=_unseen_sig(), by=None)  # what was here before is gone
             _told()
         except Exception as e:
             print(f"[hub-worker] history: {type(e).__name__}: {e}", flush=True)

@@ -24,9 +24,9 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "which", "record", "history", "models", "files", "sets", "mixups", "newest", "apart", "rounds", "between", "rush", "beside", "handover", "notices", "saveback", "names"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "which", "record", "history", "models", "files", "sets", "mixups", "newest", "apart", "rounds", "between", "rush", "beside", "handover", "notices", "saveback", "pictures", "names"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701, "sets": 14941, "which": 15181, "mixups": 15421, "newest": 15661, "apart": 15901, "rounds": 16141, "rush": 16381, "between": 16621, "beside": 16861, "handover": 17341, "saveback": 17581, "notices": 17821, "names": 17101}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701, "sets": 14941, "which": 15181, "mixups": 15421, "newest": 15661, "apart": 15901, "rounds": 16141, "rush": 16381, "between": 16621, "beside": 16861, "handover": 17341, "saveback": 17581, "notices": 17821, "names": 17101, "pictures": 18061}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -55,7 +55,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "which": part_which, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files, "sets": part_sets, "mixups": part_mixups, "newest": part_newest, "apart": part_apart, "rounds": part_rounds, "rush": part_rush, "between": part_between, "beside": part_beside, "handover": part_handover, "saveback": part_saveback, "notices": part_notices, "names": part_names}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "which": part_which, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files, "sets": part_sets, "mixups": part_mixups, "newest": part_newest, "apart": part_apart, "rounds": part_rounds, "rush": part_rush, "between": part_between, "beside": part_beside, "handover": part_handover, "saveback": part_saveback, "pictures": part_pictures, "notices": part_notices, "names": part_names}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -5309,6 +5309,21 @@ def part_saveback(hub, H):
         c = acq(f"Look at {f}", f)
         check(f"appended and {how}: the painted pixels go along", os.path.exists(P(f) + ".images.json") and ex(c, "result = [round(x) for x in bpy.data.images['paint'].pixels[:3]]") == [1, 0, 0], r)
         rel(c, done=True)
+    b = acq("Yard")
+    ex(b, CLEAR + f"with bpy.data.libraries.load({P('cart.blend')!r}, link=True) as (s, d): d.objects = ['bed']\nbpy.context.scene.collection.objects.link(d.objects[0])")
+    save(b, "yard.blend")
+    try:
+        r = save(b, "cart.blend")
+    except RuntimeError as e:
+        r = e
+    check("a library that is really used stays: Blender refuses to write over it", ex(b, "result = [o.name for o in bpy.context.scene.objects]") == ["bed"] and "library" in str(r), r)
+
+
+def part_pictures(hub, H):
+    """Painted pictures that are kept beside a .blend: with everything that is linked, appended or opened from it, and never over newer work."""
+    call, book, days_later, CUBE, P, ex, acq, rel, save, inside, by_user = _tools(hub, H)
+    CLEAR = "for o in list(bpy.data.objects): bpy.data.objects.remove(o)\n"
+    parts = lambda *n: "".join(CUBE % x for x in n)
     # two props whose pictures have the same name, and an own one that is not painted
     PIC = "im = bpy.data.images.new('tex', 8, 8); im.%s; m = bpy.data.materials.new('m'); m.use_nodes = True; m.node_tree.nodes.new('ShaderNodeTexImage').image = im; bpy.data.objects[%r].data.materials.append(m)\n"
     for n, c in (("barrel", "1, 0, 0"), ("crate", "0, 1, 0")):
@@ -5370,14 +5385,56 @@ def part_saveback(hub, H):
     c = acq("Look at the jars", "jars.blend")
     check("opened by a script and saved over: the painted pixels are still there", r == ex(c, SEE) == {"jar": [1, 1, 0], "lid": [1, 1, 0]}, r)
     rel(c, done=True)
-    b = acq("Yard")
-    ex(b, CLEAR + f"with bpy.data.libraries.load({P('cart.blend')!r}, link=True) as (s, d): d.objects = ['bed']\nbpy.context.scene.collection.objects.link(d.objects[0])")
-    save(b, "yard.blend")
-    try:
-        r = save(b, "cart.blend")
-    except RuntimeError as e:
-        r = e
-    check("a library that is really used stays: Blender refuses to write over it", ex(b, "result = [o.name for o in bpy.context.scene.objects]") == ["bed"] and "library" in str(r), r)
+    c = acq("A look at a jar")
+    ex(c, f"bpy.ops.wm.open_mainfile(filepath={P('jars.blend')!r})")
+    r = rel(c, done=True)
+    check("only opened by a script: nothing was changed", not r.get("not_in"), r)
+    # painted anew after the hub saved it, by a person or a script that saves by itself: the .blend counts, not what was kept beside it
+    NEW = "im = bpy.data.objects['jar'].data.materials[0].node_tree.nodes['Image Texture'].image; im.pixels.foreach_set([%s, 1] * 64); im.update(); "
+    for n, how in enumerate(("im.pack()", f"im.filepath_raw = {P('skin.png')!r}; im.file_format = 'PNG'; im.save()", "im.pack()")):
+        f = f"jars{n}.blend"
+        a = acq(f"Set {n} of jars", "jars.blend")
+        save(a, f)
+        ex(a, NEW % "0, 1, 0" + how + f"; bpy.ops.wm.save_as_mainfile(filepath={P(f)!r}, copy=True)")
+        rel(a, done=True)
+        index = json.loads(open(P(f) + ".images.json", encoding="utf-8").read())
+        if n == 2:  # an index of an older version
+            for e in index["images"]:
+                e.pop("held")
+            with open(P(f) + ".images.json", "w", encoding="utf-8") as h:
+                json.dump(index, h)
+            os.utime(P(f) + ".images.json", (time.time() - 900,) * 2)
+        days_later()
+        b = acq(f"Shelf number {n}")
+        r = [ex(b, CLEAR + GET(f, "jar") + GET(f, "lid") + SEE)]
+        r.append(ex(b, CLEAR + GET(f, "jar", True) + GET(f, "lid", True) + SEE))
+        r.append(ex(b, f"bpy.ops.wm.open_mainfile(filepath={P(f)!r})\n" + SEE))
+        rel(b, done=True)
+        c = acq(f"Opened {n}", f)
+        r.append(ex(c, SEE))
+        rel(c, done=True)
+        check(f"painted anew in the .blend ({how[:12]}{', an old index' * (n == 2)}): appended, linked and opened as it is there", index["images"] and [{k[:3]: v for k, v in x.items()} for x in r] == [{"jar": [0, 1, 0], "lid": [0, 1, 0]}] * 4, r)
+    # a file that was painted over in memory and not saved: the kept pixels count
+    a = acq("Oil lamp")
+    ex(a, CLEAR + parts("jar") + PIC % (f"pixels.foreach_set([1, 0, 0, 1] * 64); im.filepath_raw = {P('oil.png')!r}; im.file_format = 'PNG'; im.save()", "jar") + NEW % "0, 0, 1")
+    save(a, "oil.blend")
+    rel(a, done=True)
+    days_later()
+    b = acq("Lamp shelf")
+    r = [ex(b, CLEAR + GET("oil.blend", "jar") + SEE)]
+    rel(b, done=True)
+    c = acq("Look at the oil lamp", "oil.blend")
+    r.append(ex(c, SEE))
+    rel(c, done=True)
+    check("a file painted over in memory only: as it was seen", r == [{"jar": [0, 0, 1]}] * 2, r)
+    # one more from the same file, sharing the picture that was painted anew here
+    for how in ("im.pack()", f"im.save(filepath={P('own.png')!r})"):
+        b = acq("Two jars " + how[3:7])
+        ex(b, CLEAR + GET("jars.blend", "jar") + NEW % "0, 1, 1" + how)
+        ex(b, f"bpy.ops.wm.append(directory={P('jars.blend') + '/Object/'!r}, filename='lid', do_reuse_local_id=True)")
+        r = ex(b, SEE)
+        check(f"what was painted here ({how[:7]}) stays when one more is appended that shares it", r == {"jar": [0, 1, 1], "lid": [0, 1, 1]}, r)
+        rel(b, done=True)
 
 
 def part_names(hub, H):
