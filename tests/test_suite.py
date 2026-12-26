@@ -831,10 +831,23 @@ with zipfile.ZipFile(os.path.join(d, 'g.zip'), 'w') as zf:
 fn['_extract_zip'](os.path.join(d, 'g.zip'), os.path.join(d, 'good'))
 out.append(os.path.isfile(os.path.join(d, 'good', 'ok', 'a.txt')) and not os.path.exists(os.path.join(d, 'good.part')))
 out.append(not os.path.exists(os.path.join(d, 'x')))
+# a client from the Microsoft Store: a file that exists resolves to another root than the folder it is in
+real, os.path.realpath = os.path.realpath, lambda p, **k: 'Z:' + os.path.abspath(p)[2:] if os.path.isfile(p) else os.path.abspath(p)
+try:
+    out.append(os.path.isfile(fn['_safe_join'](os.path.join(d, 'good'), 'ok/a.txt')))
+except ValueError:
+    out.append('refused')
+finally:
+    os.path.realpath = real
+for rel in ('ok/Q:a.txt', 'ok/../../a.txt'):
+    try:
+        fn['_safe_join'](os.path.join(d, 'good'), rel); out.append('accepted')
+    except ValueError:
+        out.append('refused')
 result = out
 """), "zip safety")
-    check("zip downloads: members escaping the folder (.., sibling prefix, absolute) are refused, nothing half-extracted is kept; a good zip extracts",
-          zt and zt["result"] == ["refused"] * 4 + [True, True], zt and zt["result"])
+    check("zip downloads: members escaping the folder (.., sibling prefix, absolute) are refused, nothing half-extracted is kept; a good zip extracts; a file downloaded before is found again under a Store client",
+          zt and zt["result"] == ["refused"] * 4 + [True, True, True, "refused", "refused"], zt and zt["result"])
     # asset libraries: network needed (skipped and reported, not failed, when offline)
     try:
         import urllib.request
@@ -954,7 +967,33 @@ bpy.data.images.remove(img)
     s2 = res(H.call("basew", "lease", mode="exclusive", label="s2"), "base x lease")["token"]
     r = ex("basew", s2, "S2", "bpy.data.objects['rock_A_0'].location.z -= 3")
     check("base: an exclusive lease edits the file without warnings", r["ok"] and not r.get("violations"), r.get("violations"))
-    H.stop_worker("basew", token=s2)
+    call = H.call
+
+    def lost(name, cmd, **k):  # it closes faster than its answer travels
+        r = call(name, cmd, **k)
+        if cmd == "quit":
+            while hubmod._is_our_worker(k["_w"]):
+                time.sleep(0.05)
+            raise ConnectionResetError(10054, "reset")
+        return r
+    def crash(name, cmd, **k):  # it dies before it could save
+        if cmd != "quit":
+            return call(name, cmd, **k)
+        subprocess.run(["taskkill", "/PID", str(k["_w"]["pid"]), "/F"], capture_output=True)
+        raise ConnectionResetError(10054, "reset")
+    H.call = lost
+    try:
+        r = _safe(lambda: H.stop_worker("basew", token=s2))
+        H.start_worker("fallen", blend=final)
+        s3 = H.call("fallen", "lease", mode="exclusive", label="s3")["result"]["token"]
+        ex("fallen", s3, "S3", "bpy.data.objects['rock_A_0'].location.z -= 1")
+        H.call = crash
+        bad = _safe(lambda: H.stop_worker("fallen", token=s3))
+    finally:
+        del H.call
+    check("stop: a Blender that fell before it saved is not reported as closed and saved", isinstance(bad, dict) and bad.get("error"), bad)
+    check("stop: a Blender that closed before its answer arrived counts as closed, with its last save",
+          isinstance(r, dict) and r.get("stopped") and os.path.isfile(r.get("saved") or "") and r.get("note") and "basew" not in H.workers(), r)
 
     # ================= stuck worker: kill and restart
     t3 = res(H.call(W3, "lease", mode="exclusive", label="stuck"), "lease W3")["token"]

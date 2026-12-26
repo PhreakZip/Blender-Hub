@@ -792,7 +792,26 @@ result = seen
     check("a 16-bit file read as colour and then as data is data in the app, and so is its twin", out == [[False, True, False], [True, True, True], 0], out)
 
 
+def store_photos():
+    """The photo of a delivered model under a client from the Microsoft Store: there a file resolves to another root than
+    the folder it is in, so the app must not compare the two (it said that the photo was gone)."""
+    code = """
+import os, sys
+st = sys.argv[1]; sys.argv = ['server.py', '--state', st]; sys.path.insert(0, os.environ['BH_APP'])
+import server
+os.makedirs(os.path.join(st, 'renders', 'w0'), exist_ok=True); f = os.path.join(st, 'renders', 'w0', 'a_sheet.png'); open(f, 'wb').close(); open(os.path.join(st, 'secret.png'), 'wb').close()
+os.path.realpath = lambda p, **k: 'Z:' + os.path.abspath(p)[2:] if os.path.isfile(p) else os.path.abspath(p)
+cls = next(v for v in vars(server).values() if isinstance(v, type) and hasattr(v, 'picture'))
+class Lib: items = {str(i): {'picture': {'file': x}} for i, x in enumerate(['w0/a_sheet.png', '../secret.png', os.path.join(st, 'secret.png'), 'w0/a_sheet.txt', '../renders2/a.png'])}
+print([bool(cls.picture(Lib, str(i)) and os.path.isfile(cls.picture(Lib, str(i)))) for i in range(5)])
+"""
+    with tempfile.TemporaryDirectory() as d:
+        r = subprocess.run([sys.executable, "-c", code, d], capture_output=True, text=True, env={**os.environ, "BH_APP": os.path.join(ROOT, "app")})
+    check("the photo of a delivered model is found under a Store client too, and nothing outside the photo folder", r.stdout.strip() == str([True] + [False] * 4), r.stdout + r.stderr[-400:])
+
+
 def part_server(hub, H):
+    store_photos()
     H.start_worker("s1")
     t = lease(H, "s1")
     H.call("s1", "note", token=t, agent="A", task="Lamp: street light")

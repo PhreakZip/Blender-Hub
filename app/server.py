@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 import history  # noqa: E402
 sys.path.pop(0)
 STATIC = os.path.join(HERE, "static")
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TITLE = "Blender Hub"
 QUIET_AFTER_CLOSE_S = 8 * 3600   # the user closed the app: agents do not pop it up again for this long
@@ -340,8 +340,10 @@ class Library:
 
     def picture(self, mid):
         p = ((self.items.get(mid) or {}).get("picture") or {}).get("file")
-        base = os.path.realpath(os.path.join(STATE, "renders"))
-        f = os.path.realpath(os.path.join(base, str(p))) if p else ""
+        # not realpath: in a client from the Microsoft Store a folder keeps its public path while the file in it
+        # resolves to the client's private one, and the two never match
+        base = os.path.abspath(os.path.join(STATE, "renders"))
+        f = os.path.abspath(os.path.join(base, str(p))) if p else ""
         return f if f.startswith(base + os.sep) and f.lower().endswith(".png") else None
 
     def _since(self, marks, ids):

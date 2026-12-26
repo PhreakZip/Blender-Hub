@@ -56,7 +56,7 @@ try:
 except Exception:
     np = None
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 LEASE_TTL_DEFAULT = 900.0
 LEASE_TTL_MAX = 3600.0
 NET_CMDS = {"ping", "status", "check_token", "live_watch", "live_blob", "render_cancel"}   # answered outside the queue, without bpy
@@ -3703,8 +3703,9 @@ def _safe_join(base, rel):
     rel = str(rel).replace("\\", "/")
     if rel.startswith("/") or re.match(r"^[A-Za-z]:", rel) or any(p in ("..", "") for p in rel.split("/")):
         raise ValueError(f"unsafe path from the download: {rel[:80]!r}")
-    p = os.path.realpath(os.path.join(base, *rel.split("/")))
-    root_ = os.path.realpath(base)
+    # not realpath: under a client from the Microsoft Store a file that exists resolves to another root than its folder
+    p = os.path.abspath(os.path.join(base, *rel.split("/")))
+    root_ = os.path.abspath(base)
     if os.path.commonpath([root_, p]) != root_:
         raise ValueError(f"unsafe path from the download: {rel[:80]!r}")
     return p

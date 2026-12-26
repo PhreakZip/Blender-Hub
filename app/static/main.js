@@ -1,5 +1,5 @@
 import { Renderer, bounds, srgb } from './gl.js';
-import { Camera } from './camera.js';
+import { Camera, TOP } from './camera.js';
 import { t, num, dur, age, ago, clock, day, moment, monthOf, getLang, setLang } from './i18n.js';
 
 const $ = s => document.querySelector(s);
@@ -16,14 +16,16 @@ const api = async (path, body, signal) => {
 };
 
 // ---- state
-const S = { rev: 0, jobs: [], recent: [], total: 0, view: 'bench', model: null, skew: 0, open: null, mode: 0, unlit: false, through: false, follow: false, hidden: new Set(), only: null, sel: null, find: '', seenFocus: {} };
+const S = { rev: 0, jobs: [], recent: [], total: 0, view: 'bench', model: null, skew: 0, open: null, mode: 0, unlit: false, through: false, follow: false, grid: true, hidden: new Set(), only: null, sel: null, find: '', seenFocus: {} };
 const models = new Map(); // job id -> {mseq, nodes, mats, key, tris, partial, diff}
 const cards = new Map();
 const now = () => Date.now() / 1000 + S.skew;
 const recs = new Map(); // model id -> what the history says of it (a card or, for the model page, all of it)
 const jobOf = id => S.jobs.find(j => j.id === id) || recs.get(id);
 const saved = j => !!j && /^m_/.test(j.id);
-const BG = { 0: srgb('#111214'), 1: srgb('#2a2c30'), 2: srgb('#16181a'), 3: [.537, .547, .566], 4: srgb('#050507') }; // 3 = the hub's grey world (0.25, 0.26, 0.28)
+// Blender's own grey. 3 = the grey world of the hub's sheets (0.25, 0.26, 0.28); 4 stays black: a weak glow is judged on black
+const GREY = srgb('#3f3f3f'), BG = { 0: GREY, 1: GREY, 2: GREY, 3: [.537, .547, .566], 4: srgb('#050507') };
+const FLOOR = { 0: [1, 1, 1, .155], 1: [1, 1, 1, .155], 2: [1, 1, 1, .155], 3: [0, 0, 0, .2], 4: [1, 1, 1, .1] };
 
 let R;
 try { R = new Renderer($('#gl'), async id => (await api('blob/' + id)).arrayBuffer(), () => { thumbs(); redraw(); }); }
@@ -227,13 +229,13 @@ function refit(m) {
 
 function drawModel() {
   const m = models.get(S.open); if (!m || document.hidden) return;
-  const [w, h] = size(), b = bounds(visible(m), R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo);
+  const [w, h, dpr] = size(), b = bounds(visible(m), R.geo, n => n.disp === 'wire') || bounds(m.nodes, R.geo);
   refit(m);
   if (b && !m.framed && cam.touched && !cam.fly) again(m);  // there was nothing to look at yet: only the angle is the user's
   if (b) { cam.setScene(b); if (!cam.touched && !cam.fly && (m.framed !== m.key || !m.whole) && !(m.framed && m.posing)) { cam.frame(bounds(m.nodes, R.geo, n => n.disp === 'wire') || b, false, !!cam.keep); m.framed = m.key; } }
   const t0 = performance.now(), D = m.diff, k = D && !m.posing ? Math.max(0, 1 - (t0 - D.at) / 2600) : 0;
   const tint = k > 0 && S.mode !== 4 ? id => D.add.has(id) ? [.16, .62, .31, .62 * k] : D.mod.has(id) ? [.89, .54, .08, .55 * k] : null : null, sel = S.sel, lit = id => id === sel && S.mode !== 4 ? [.95, .66, .16, .3] : tint ? tint(id) : null;
-  m.whole = R.draw(m, cam.view(), { mode: S.mode, unlit: S.unlit, through: S.through, hidden: S.hidden, only: S.only, tint: lit, selected: sel, w, h, bg: BG[S.mode], bounds: b });
+  m.whole = R.draw(m, cam.view(), { mode: S.mode, unlit: S.unlit, through: S.through, hidden: S.hidden, only: S.only, tint: lit, selected: sel, w, h, bg: BG[S.mode], bounds: b, grid: S.grid && { px: dpr, dist: cam.dist, line: FLOOR[S.mode], axis: S.mode === 4 ? .5 : .85 } }); compass();
   if (m.box && !cam.fly && !m.posing) { const at = [cam.eye, cam.yaw, cam.pitch].join(); if (whole(m.box)) { m.all = true; m.at = at; } else if (m.at !== at) m.all = false; }
   m.away = m.whole && visible(m).some(n => n.g) && visible(m).every(n => { const q = bounds([n], R.geo); return !q || out(q); });
   if (k > 0) redraw();
@@ -243,7 +245,7 @@ function drawModel() {
 
 function open(id) {
   S.open = id; S.hidden = new Set(); S.only = null; S.sel = null; S.find = ''; $('#find').value = '';
-  cam.touched = cam.keep = false; cam.enabled = true; const m = models.get(id); if (m) { m.framed = null; m.diff = null; }
+  cam.touched = cam.keep = false; cam.fly = null; cam.keys.clear(); cam.enabled = true; const m = models.get(id); if (m) { m.framed = null; m.diff = null; }
   const j = jobOf(id); S.seenFocus[id] = j?.view?.seq || 0; S.model = saved(j) ? id : j?.model?.id || null; S.asked = 0;
   if (saved(j)) details(id);
   $('#bench').hidden = $('#history').hidden = true; $('#model').hidden = false; $('#back').hidden = false; partsKey = actKey = photoKey = null;
@@ -272,20 +274,50 @@ function follow() {
 }
 
 function modes() {
-  $('#stage').classList.toggle('light', S.mode === 3); $('#stage').classList.toggle('mid', S.mode === 0);
+  $('#stage').classList.toggle('light', S.mode === 3); $('#stage').classList.toggle('mid', S.mode < 3); $('#stage').classList.toggle('gridded', S.grid); $('#stage').style.background = `rgb(${BG[S.mode].map(x => Math.round(x * 255))})`;
   const seg = (...b) => el('div', { className: 'seg' }, ...b);
   const btn = (txt, on, fn, title) => { const b = el('button', { textContent: txt, title: title || '', onclick: () => { fn(); modes(); redraw(); $('#gl').focus({ preventScroll: true }); } }); b.setAttribute('aria-pressed', on); return b; };
   $('#modes').replaceChildren(
     seg(...[0, 1, 2, 3, 4].map(i => btn(t('m' + i), S.mode === i, () => { S.mode = i; }, String(i + 1)))),
     ...(S.mode === 0 ? [seg(btn(t('unlit'), S.unlit, () => { S.unlit = !S.unlit; }))] : S.mode === 2 ? [seg(btn(t('through'), S.through, () => { S.through = !S.through; }))] : []),
-    seg(btn(t('frame'), false, frame, 'F'), btn(t('follow'), S.follow, () => { S.follow = !S.follow; }, t('followT'))));
-  $('#keys').replaceChildren(...t('keys').split('|').map(x => el('span', { textContent: x })));
+    seg(btn(t('frame'), false, frame, 'F'), btn(t('follow'), S.follow, () => { S.follow = !S.follow; }, t('followT')), btn(t('grid'), S.grid, toggleGrid, t('gridT'))));
+  names(); $('#keys').replaceChildren(...t('keys').split('|').map(x => el('span', { textContent: x })));
 }
+
+// ---- grid, axes and the gizmo of the view, as in Blender
+try { S.grid = localStorage.getItem('grid') !== '0'; } catch { /* no storage: on */ }
+function toggleGrid() { S.grid = !S.grid; try { localStorage.setItem('grid', S.grid ? '1' : '0'); } catch { /* only for now */ } hint(); }
+const VIEWS = [['X', 'right', -90, 0, 3], ['-X', 'left', 90, 0, 3], ['Y', 'behind', 180, 0, 1], ['-Y', 'front', 0, 0, 1], ['Z', 'top', 0, -1, 7], ['-Z', 'bottom', 0, 1, 7]]
+  .map(([name, key, yaw, up, pad], i) => ({ name, key, pad, back: name[0] === '-' !== (pad === 1), yaw: yaw * Math.PI / 180, pitch: up * TOP, axis: [0, 1, 2].map(k => k === i >> 1 ? 1 - i % 2 * 2 : 0) }));
+const look = v => cam.axis(v.yaw, v.pitch);
+let turned = '';
+{
+  const g = $('#gizmo'); let from = null;
+  for (const v of VIEWS) {
+    v.ball = el('button', { className: v.name[0] === '-' ? 'ball neg' : 'ball', onclick: e => { look(v); if (e.detail) $('#gl').focus({ preventScroll: true }); } }, el('span', { textContent: v.name })); v.ball.dataset.a = v.name.at(-1);
+    if (v.name[0] !== '-') { v.arm = el('i', { className: 'arm' }); v.arm.dataset.a = v.name; g.append(v.arm); }
+    g.append(v.ball);
+  }
+  g.onpointerdown = e => { if (e.button) cam.down(e); else from = [e.clientX, e.clientY]; };
+  g.onpointermove = e => { if (from && e.buttons & 1 && Math.hypot(e.clientX - from[0], e.clientY - from[1]) > 4) { from = null; cam.grab(e); } };
+  g.onpointerup = () => { from = null; }; g.oncontextmenu = e => e.preventDefault();
+  g.addEventListener('wheel', e => cam.wheel(e), { passive: false });
+}
+function compass() { // only when the camera turned; the order in the page never changes, or a ball would lose its click
+  const now = cam.yaw + '/' + cam.pitch; if (!S.grid || turned === now) return; turned = now;
+  const r = cam.right, d = cam.dir, u = [r[1] * d[2] - r[2] * d[1], r[2] * d[0] - r[0] * d[2], r[0] * d[1] - r[1] * d[0]], dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  for (const { axis, ball, arm } of VIEWS) {
+    const x = 30 * dot(axis, r), y = -30 * dot(axis, u), z = String(Math.round(50 - 40 * dot(axis, d)));
+    ball.style.transform = `translate(${x.toFixed(2)}px,${y.toFixed(2)}px)`; ball.style.zIndex = z;
+    if (arm) { arm.style.transform = `rotate(${Math.atan2(y, x)}rad)`; arm.style.width = Math.hypot(x, y).toFixed(2) + 'px'; arm.style.zIndex = z; }
+  }
+}
+function names() { $('#gizmo').setAttribute('aria-label', t('gridT')); for (const v of VIEWS) { const s = `${t('v_' + v.key)} (${v.back ? 'Ctrl + ' : ''}${t('numpad')} ${v.pad})`; v.ball.title = s; v.ball.setAttribute('aria-label', s); } }
 
 function frame() { const m = models.get(S.open); if (!m) return; const s = S.sel && m.nodes.filter(n => n.id === S.sel); if (s?.length || S.only) cam.touched = true; cam.frame(bounds(s && s.length ? s : visible(m), R.geo) || bounds(m.nodes, R.geo)); }
 
 function hint() {
-  const m = models.get(S.open), j = jobOf(S.open);
+  const m = models.get(S.open), j = jobOf(S.open); $('#gizmo').hidden = !m || !S.grid;
   $('#gl').style.opacity = m ? '' : 0;  // the canvas still holds what was drawn last: another model
   put($('#hint'), !m ? (saved(j) ? t(j.mseq && !spoiled(j.id) ? 'loading' : 'no3d') : j?.old ? t('old') : j && (j.mseq || j.state === 'on') ? t('loading') : t('nopreview')) : !m.nodes.length ? t('nothing') : visible(m).length && !visible(m).some(n => n.g) ? t('tooBig') : m.away ? t('away') : S.mode === 4 && !Object.values(m.mats).some(x => x.emit) ? t(Object.values(m.mats).some(x => x.approx) ? 'maybeemit' : 'noemit') : '');
   if (!m) { put($('#note'), ''); $('#note').dataset.k = ''; return; }
@@ -453,12 +485,14 @@ $('#showall').onclick = () => { S.hidden.clear(); S.only = null; upd(); };
 $('#big').onclick = () => $('#big').close();
 cam.onPick = (ray, clicks) => { const m = models.get(S.open); if (!m) return; const [w, h] = size(), r = R.canvas.getBoundingClientRect(), k = w / R.canvas.clientWidth; const x = cam.pickAt[0] - r.left, y = cam.pickAt[1] - r.top; S.sel = R.pick(m, cam.view(), { hidden: S.hidden, only: S.only, w, h }, x * k, y * k); if (clicks > 1 && S.sel) frame(); upd(); };
 addEventListener('keydown', e => {
+  const pad = S.open && !$('#big').open && !e.altKey && !e.metaKey && !/^(INPUT|TEXTAREA)$/.test(e.target.tagName) && /^Numpad([137])$/.exec(e.code);
+  if (pad) { e.preventDefault(); if (!e.repeat) look(VIEWS.find(v => v.pad === +pad[1] && v.back === e.ctrlKey)); return; }
   if (!S.open && S.view === 'history' && e.key === 'Escape') { if ($('#hfind').value) { $('#hfind').value = ''; $('#hfind').oninput({ target: $('#hfind') }); } else go('bench'); return; }
   if (!S.open || $('#big').open || e.ctrlKey || e.altKey || e.metaKey) return;
   const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName);
   if (e.key === 'Escape') { if (typing && S.find) { $('#find').value = S.find = ''; upd(); } else if (S.sel) { S.sel = null; upd(); } else close(); return; }
   if (typing) return;
-  if (e.code === 'KeyF') { frame(); e.preventDefault(); } else if (/^Digit[1-5]$/.test(e.code)) { S.mode = +e.code[5] - 1; modes(); redraw(); }
+  if (e.code === 'KeyF') { frame(); e.preventDefault(); } else if (e.code === 'KeyG') { if (!e.repeat) { toggleGrid(); modes(); redraw(); } } else if (/^Digit[1-5]$/.test(e.code)) { S.mode = +e.code[5] - 1; modes(); redraw(); }
 });
 window.__hub = { S, H, models, cam, R, redraw }; // for the tests
 setLang(getLang()); render(); poke();

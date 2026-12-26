@@ -31,7 +31,7 @@ import contextlib
 from history import is_generic as _is_generic, title_of as _title_of, related as _related, shorter_name as _shorter_name, work_name as _work_name, other_reading as _other_reading
 from identity import words as _words
 
-VERSION = "0.15.0"
+VERSION = "0.16.0"
 # the hub runs without a console (pythonw.exe): console children like taskkill would each flash a window
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -884,7 +884,18 @@ class Hub:
             if not r.get("ok"):
                 raise PermissionError(f"did not stop {name}: {r.get('error')}")
             tok = r["result"]["token"]
-        r = self.call(name, "quit", token=tok, _w=w)
+        asked = time.time()
+        try:
+            r = self.call(name, "quit", token=tok, _w=w)
+        except (OSError, KeyError, ValueError):  # it saves, answers and leaves: now and then the answer is lost, or cut, on the way out
+            t0 = time.time()
+            while time.time() - t0 < 5 and _is_our_worker(w):
+                time.sleep(0.1)
+            d = os.path.join(STATE_DIR, "autosave", name)
+            saved = max((os.path.join(d, x) for x in _blends(d)), key=os.path.getmtime, default=None)
+            if _is_our_worker(w) or not saved or os.path.getmtime(saved) < asked:  # quit always writes a new file: without one it did not get that far
+                raise
+            r = {"ok": True, "result": {"saved": saved, "note": "it closed before its answer arrived, after saving"}}
         if not r.get("ok"):
             if not token:  # ours: whoever comes to save the work must get in
                 with contextlib.suppress(Exception):
@@ -908,7 +919,7 @@ class Hub:
         if bye.get("not_in"):  # the file the agent knows is older than the work
             what = os.path.basename(bye["not_in"])
             out["not_in"] = f"{what}{'' if '(exported without' in what else ' does not have the last changes'}; hub_acquire(blend=...) or the same label opens the saved work"
-        out["notices"] = bye.get("notices")
+        out["notices"], out["note"] = bye.get("notices"), bye.get("note")
         return {k: v for k, v in out.items() if v}
 
     def kill_all_unsafe(self):
@@ -1371,7 +1382,7 @@ class Hub:
         """The work is approved: saves and closes its Blender, unless somebody else still works there."""
         def close(**kw):
             r = self.stop_worker(name, **kw)
-            return {"released": True, "closed": True, **{k: r[k] for k in ("saved", "not_in", "notices") if k in r}, **self._put_away(name, r.get("saved"))}
+            return {"released": True, "closed": True, **{k: r[k] for k in ("saved", "not_in", "notices", "note") if k in r}, **self._put_away(name, r.get("saved"))}
 
         def closed_before():
             """Its Blender closed by itself, and perhaps another job has its name now."""

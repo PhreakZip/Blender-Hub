@@ -1,37 +1,100 @@
 # Blender Hub
 
-**An MCP server that lets many AI agents work in Blender at the same time** — each in its own Blender, or several agents sharing one scene, each in its own collection. Blender runs **without its window**, and you follow every job in **one light app, `BlenderHub.exe`**: live 3D previews, what each agent is doing, and a Roblox-style camera to look at any model while it is being built. The app is optional: without it, or when you ask for one, a job opens a real Blender window.
+**Several AI agents modeling in Blender at the same time, and one window where you watch them all.**
 
-Built for Claude (Desktop / Code) and any MCP client. Windows only. No dependencies beyond Python and Blender.
+*AI assistant? Go to the [install procedure](#for-ai-assistants-install-procedure) or to [how to use the tools](#for-ai-assistants-how-to-use-the-tools).*
 
+![The Blender Hub app: three models being built at once by four AI agents, then one of them opened, turned around and shown in the wireframe and emissive views](docs/images/bench-live.gif)
+
+*Three jobs, four agents. Each card is a live 3D model: click one to walk around it while it is being built.*
+
+Blender Hub is an MCP server for Claude (Desktop and Code), Cursor and any other MCP client. Each agent gets its own Blender, or several share one scene, each in its own collection.
+
+- **No Blender windows needed.** Jobs run in the background, at about 230 MB of RAM each. The app shows them live and costs no tokens.
+- **Agents don't overwrite each other silently.** A change to someone else's work is reported to both.
+- **Work is kept.** Autosaves, archives and a history of every model.
+
+Windows 10/11, Python 3.10+, Blender 4.2+, no pip packages. The app is optional: without it, or when you ask for one, a job opens a normal Blender window.
+
+## Quick start
+In a folder you will keep:
+```powershell
+git clone https://github.com/PhreakZip/Blender-Hub.git
+cd Blender-Hub
+powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Test
+```
+Quit Claude Desktop completely (tray icon → Quit), open it again and ask:
+
+> Use Blender Hub to model a small lighthouse.
+
+Other clients and options: [Install](#install-humans).
+
+## How it works
+```mermaid
+flowchart LR
+  A["agent-1"] -->|MCP| H["Blender Hub"]
+  B["agent-2"] -->|MCP| H
+  C["agent-3"] -->|MCP| H
+  H --> W1["Blender 1<br/>agent-1 alone"]
+  H --> W2["Blender 2<br/>agent-2 and agent-3, one scene"]
+  W1 -. live 3D .-> P["BlenderHub.exe<br/>you watch here"]
+  W2 -. live 3D .-> P
+```
+1. An agent asks for a Blender and gets one of its own.
+2. It models with Python and says what each step does.
+3. The app shows the result right after each command.
+4. The agent reviews its work from 12 angles in one image, then saves.
+
+## What you see
+![Model page of the app: a lighthouse in 3D with the view buttons above it, and on the right the current step, the latest Blender photo, the parts list and the activity](docs/images/model-view.png)
+
+*One model. Left: live 3D. Right: the current step, the latest Blender photo, the parts and the activity. Parts added by the last command are green.*
+
+![The same lighthouse in the five views of the app: Texture, No texture, Wireframe, Rendered and Emissive](docs/images/view-modes.png)
+
+*The five views: Texture, No texture, Wireframe, Rendered, Emissive.*
+
+More about the bench, the history and the camera: [The app](#the-app-blenderhubexe).
+
+## Compared with a single Blender add-on
 | | Single Blender add-on (typical MCP setup) | Blender Hub |
 |---|---|---|
 | Agents in parallel | 1 Blender, one command at a time | Pool of Blenders as large as your computer allows (configurable), one per agent |
 | Two agents, one scene | They can overwrite each other silently | Each agent owns a collection; touching someone else's work is reported to both |
-| Identity | None | Lease token per session + `agent_key` per agent |
 | Review renders | One viewport capture per call | `hub_turntable`: 12 views + one contact sheet in ~1 s, in solid, x-ray, wireframe, EEVEE or Cycles, from the orbit or the scene camera, or as an animation strip, all at the same token cost |
 | Fitting parts together | Guess coordinates | `hub_measure`: distance, intersection, penetration and the exact move to make them touch |
-| Testing a rig in motion | Every agent writes its own script, and re-sends it at each version | `hub_measure(moves=["Arm x-30..60", "Drill spin"])`: Blender poses the model, the answer lists only what breaks (experimental) |
 | Crash / forgotten agent | Work lost | Rotating autosaves, archives, `hub_restart_worker`, `hub_restore_archive` |
 | Watch live | Yes (one window) | Yes: the [Blender Hub app](#the-app-blenderhubexe) shows all jobs at once, updated right after each command, at ~275 MB in total instead of ~2.4 GB per Blender window |
 | What was made before | Files, if they were saved | Every model with its creation time, reviews, date, agents, photo and a 3D copy, in the app's history |
+
+<details>
+<summary>More differences</summary>
+
+| | Single Blender add-on (typical MCP setup) | Blender Hub |
+|---|---|---|
+| Identity | None | Lease token per session + `agent_key` per agent |
+| Testing a rig in motion | Every agent writes its own script, and re-sends it at each version | `hub_measure(moves=["Arm x-30..60", "Drill spin"])`: Blender poses the model, the answer lists only what breaks (experimental) |
 | Shared helper code | Pasted into every call | `BLENDER_HUB_MODULES`: your kit is preloaded in every `hub_exec` and reloaded when the file changes |
 | Scene facts and asset libraries | Yes | Yes: `hub_scene` (text) and `hub_assets` (Poly Haven, Sketchfab, Poly Pizza), imports owned by the agent |
+
+</details>
 
 ---
 
 ## Contents
 - [Requirements](#requirements)
-- [Install (humans)](#install-humans)
+- [Install (humans)](#install-humans) · [Updating](#updating)
 - [For AI assistants: install procedure](#for-ai-assistants-install-procedure)
 - [For AI assistants: how to use the tools](#for-ai-assistants-how-to-use-the-tools)
 - [Tool reference](#tool-reference)
 - [The app (BlenderHub.exe)](#the-app-blenderhubexe)
 - [Window mode (optional)](#window-mode-optional)
+- [Shared modules](#shared-modules-your-kit-in-every-hub_exec)
 - [Configuration](#configuration)
 - [Recovery](#recovery)
 - [Testing](#testing)
-- [How it works / limits](#how-it-works--limits)
+- [Token budget](#token-budget)
+- [Design and limits](#design-and-limits)
 - [Security](#security)
 
 ## Requirements
@@ -40,7 +103,7 @@ Built for Claude (Desktop / Code) and any MCP client. Windows only. No dependenc
 - **Blender 4.2+** (tested on 5.3). Auto-detected from Program Files, Steam, PATH or the `.blend` file association; or set `BLENDER_EXE`.
 - RAM: about **230 MB per worker** and no video memory; one shared render worker (~2 GB RAM, ~1.1 GB VRAM after an EEVEE sheet) that closes itself after 3 minutes without photos; ~275 MB for the app window. A Blender *window* costs ~2.4 GB + ~1.2 GB VRAM each. How many Blenders may run together follows from your computer, and a tenth of the RAM (1.5 GB at least) always stays free (see [Configuration](#configuration)).
 - For the app: Microsoft Edge (part of Windows) with WebGL2. The agents do not need it.
-- For `solid`/`rendered` sheets: a GPU/OpenGL session, as before (`cycles` works without one).
+- For `solid`/`rendered` sheets: a GPU/OpenGL session (`cycles` works without one).
 
 ## Install (humans)
 ```powershell
@@ -49,6 +112,10 @@ cd Blender-Hub
 powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Test
 ```
 Then **quit Claude Desktop completely** (tray icon → Quit) and open it again. The tools appear as `hub_*`.
+
+`-ClaudeDesktop` covers the chat and the **Code** tab of Claude Desktop. `claude` in a terminal does not read that configuration: use `-ClaudeCode` for it.
+
+Keep the cloned folder where it is: the config points to it. Every config file is backed up before it is written (`<file>.bak-blender-hub-<timestamp>`).
 
 Other clients:
 ```powershell
@@ -76,13 +143,18 @@ Manual entry (any MCP client that uses `mcpServers`):
 ```
 Use **`pythonw.exe`** (next to `python.exe`): it talks MCP over stdio exactly the same, but never opens a console. With `python.exe` some clients (Claude Desktop among them) sometimes show an empty black "python.exe" window for the hub. The installer picks `pythonw.exe` when it exists and answers over stdio (otherwise it registers `python.exe` and warns).
 
-**The app is optional.** The hub does all the work; the app only shows it. With the app, Blender runs without its window and you watch every job in the app. Without it, each session opens a Blender window, as before 0.15. You can also ask your agent for a window in the prompt at any time (`gui=true`): the job stays in the app too. `BLENDER_HUB_GUI_DEFAULT` decides for both cases: `1` = always a window, `0` = never unless asked.
+**The app is optional.** The hub does all the work; the app only shows it. With the app, Blender runs without its window and you watch every job in the app. Without it, each session opens a Blender window. You can also ask your agent for a window in the prompt at any time (`gui=true`): the job stays in the app too. `BLENDER_HUB_GUI_DEFAULT` decides for both cases: `1` = always a window, `0` = never unless asked.
 
 Unless you pass `-NoApp`, the installer also builds `app\BlenderHub.exe` on your machine with the C# compiler that ships with Windows (no binary is downloaded or stored in this repository) and puts the **Blender Hub** icon on the desktop.
 
+<details>
+<summary>Uninstall: only the app, or everything</summary>
+
 **Uninstall only the app** like any other program: Windows *Settings > Apps > Installed apps > Blender Hub > Uninstall* (or `powershell -ExecutionPolicy Bypass -File install.ps1 -App -Uninstall`). Models, history and `.blend` files stay, the hub goes on working, and from then on each job opens a Blender window again. `powershell -ExecutionPolicy Bypass -File install.ps1 -App` brings the app back. When the installer was started from inside Claude Desktop from the Microsoft Store (by an agent, for example), Windows does not see the entry until you open **Blender Hub** once from the desktop.
 
-Uninstall everything: `powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Uninstall` (or `-ClaudeCode` / `-Cursor`; add `-Config "<path>"` if several Claude Desktop configs exist). Every config file is backed up before it is written (`<file>.bak-blender-hub-<timestamp>`). Uninstalling also removes the desktop icon, `BlenderHub.exe` and `launcher.json` (add `-NoApp` to keep them, e.g. when another client still uses the hub); autosaves and archives stay in the state folder. Keep the cloned folder where it is: the config points to it.
+Uninstall everything: `powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Uninstall` (or `-ClaudeCode` / `-Cursor`; add `-Config "<path>"` if several Claude Desktop configs exist). Uninstalling also removes the desktop icon, `BlenderHub.exe` and `launcher.json` (add `-NoApp` to keep them, e.g. when another client still uses the hub); autosaves and archives stay in the state folder.
+
+</details>
 
 ### Updating
 1. Finish or save open work (`hub_save`): Blenders that are already open keep the old version until they close, and the app shows no live preview for them.
@@ -106,7 +178,7 @@ Follow these steps exactly. Stop and tell the user if a step fails; do not impro
    powershell -ExecutionPolicy Bypass -File install.ps1 -Check
    ```
    Expect `[ OK ] Windows + Python ...` and `[ OK ] Blender X.Y at <path>`. If Blender is not found, ask the user for the full path to `blender.exe` (not `blender-launcher.exe`) and add `-Blender "<path>"` to every command below.
-2. **Ask the user which client to register**: Claude Desktop (`-ClaudeDesktop`), Claude Code (`-ClaudeCode`) or Cursor (`-Cursor`). Editing a client's config is the user's decision; do not pick one silently. Ask also whether they want **the app** (recommended: Blender without its window, ~2 GB less RAM per job, all jobs in one place) or a Blender window per session; for windows add `-NoApp` to the command of step 3. For Claude Desktop, ask the user to **quit it first** (tray icon → Quit): it may rewrite its config file while running.
+2. **Ask the user which client to register**: Claude Desktop, including its Code tab (`-ClaudeDesktop`), Claude Code in a terminal (`-ClaudeCode`) or Cursor (`-Cursor`). Editing a client's config is the user's decision; do not pick one silently. Ask also whether they want **the app** (recommended: Blender without its window, ~2 GB less RAM per job, all jobs in one place) or a Blender window per session; for windows add `-NoApp` to the command of step 3. For Claude Desktop, ask the user to **quit it first** (tray icon → Quit): it may rewrite its config file while running.
 3. **Smoke-test and register** in one command (the test runs first; nothing is registered if it fails):
    ```powershell
    powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Test -Yes
@@ -119,7 +191,7 @@ Follow these steps exactly. Stop and tell the user if a step fails; do not impro
    - `is not valid JSON` / `is not a JSON object`: the client's config is broken; show the user the path, nothing was changed.
 4. **Restart the client** — new MCP servers load only at startup:
    - Claude Desktop: tray icon → Quit, open it again, then confirm the `blender-hub` entry is still in the config file.
-   - Claude Code: start a new session; `claude mcp list` (or `/mcp`) must show `blender-hub`.
+   - Claude Code (terminal): start a new session; `claude mcp list` (or `/mcp`) must show `blender-hub`.
    - Cursor: restart or reload the window, then enable `blender-hub` in Settings → MCP.
 5. **Verify after restart:**
    1. `hub_list_workers()` → `{}` on a fresh install.
@@ -178,6 +250,7 @@ hub_release(worker, token, done=True)   # approved: saves and closes its Blender
 - **Live by default:** the user follows the model in the app, or in a Blender window if the app is not installed; nothing extra to call and no tokens spent. `hub_view(collection=...)` sets what `hub_screenshot` frames (and what the app's *Follow* button follows). Pass `gui=true` only when the user asks for a real Blender window; the app shows that job too. For a job that already runs without one: `hub_stop_worker(name, token)` (the work is saved), `hub_restart_worker(name, gui=true)`, then `hub_lease` and `hub_note` again.
 - **One Blender per model, also across reviews:** the next review goes on where the last one stopped, in the same Blender. Keep it while you wait for a review, or hand `worker` + `token` to the reviewer. After a `hub_release`, `hub_acquire` with the **same label** (review numbers such as `r2` at its end do not count; `v2` does) or the same `blend` returns that Blender (`continues`: last label, agents, objects); use the same `agent` name to change its objects. A Blender that went on to another model (emptied for other work, saved under the name of another one, or another file opened) answers only to that one; save each prop before you build the next. Name the model in the label: ones like `test` or `model` find nothing. If that Blender was closed less than a day ago it is opened again (`reopened`), at the limit in the place of an idle one; `same_work_closed` tells how to open older work. When its scene was cleared, by a script that failed halfway for example, or only its camera and lights are left, `continues` has `emptied`: the file that still has the model. The newest work wins: a copy that a reviewer opened, and where at most something was hidden, moved or a camera added, is not handed out instead of the work of somebody who went on meanwhile; `newer` names other work on the same model that is not in what you got, or another model that somebody made under the same name, or apart from this one (a reviewer who imports the exported `.fbx` into an empty Blender does not take the place of the builder); it says how to open it, also when somebody is at work there and its file is up to date. `file_changed` says that somebody, you for example, saved the `.blend` outside the hub since: `hub_acquire(blend=...)` opens that version. A save or export that replaces it keeps it beside the new one as `<name>.changed-<date>.blend` and says so. `free_with_work` lists other open Blenders that nobody uses, `same_work_open_in` one that somebody still holds with this work. When nothing is called like the label, the name of the work's own file counts (`lighthouse.blend` for "Lighthouse r2"); work whose whole name is in the label ("fix the stone well") and a file whose Blender went on to something else are only named: in `free_with_work` while that Blender is open, in `same_work_closed` when it is closed. In the history a name with words added ("axe", "ruby axe") is the same model; `hub_acquire("ruby axe")` gives an empty Blender, and `hub_acquire("axe")` may give the variant, when that is the newest work: `file` in the answer then names the file of the original. Open either one by `blend`. For a second, empty Blender use another label.
 - **When the model is approved** and nobody will edit it any more: `hub_release(done=true)` saves the work and closes its Blender, with or without a window, also when your lease ended meanwhile (not while another session works there or after it changed the scene, nor if the work could not be saved). The answer says where the work was `saved` (that path stays good), and `not_in` when your own `.blend` is older: `hub_save` (or export again) before `done` if that file is the deliverable. `left_out` in the answer of `hub_export_collection` names objects that do not go into the file: the first time everything that stays out, later what is new (yours go to `Agent_<you>`), and every time everything when most of the scene stays out; not a floor, what is hidden from renders or what is drawn as wire. Nothing is said when less than half of the scene goes into a file that is not called like the model: that is a part of it. When what goes in takes the same space as all the rest (the parts joined, a low poly, a body without its armor) `left_out` comes without a warning: you know which it is. `no_longer_in_file` names parts that the replaced file had and that are still in the scene: the file has lost them. Export the collection that has all parts of that file, or `hub_save` to the same path, which writes the whole scene, so not for one piece of a kit. `not_in` repeats both, but for the list of a first export with most of the model (saved and not changed since says nothing; exporting or rendering after the save is no change, also through a temporary copy with a mesh of its own, `t.data = o.data.copy()`, that is deleted again). The same label or `blend` opens it again within a day; later, `same_work_closed` says how. Between reviews use plain `hub_release`. What is forgotten closes by itself after saving: a background worker after 2 h, a window after 1 h without a lease, a change or the user in it.
+- **Save tokens:** review with one `hub_turntable` instead of several screenshots, call `hub_screenshot` only when you need to see what the user sees, use the user's preloaded kit if there is one (see [Shared modules](#shared-modules-your-kit-in-every-hub_exec)) and `script=` for long builds, and keep `result` small (return counts and names, not whole meshes). A turntable of an unchanged model answers `unchanged` without an image: the earlier sheet still holds; pass `force=true` if it is no longer in your context.
 - **Errors are actionable**: `your lease expired` → `hub_lease(worker, mode=<your original mode>, label=...)` for a new token, then pass `agent_key` in your next `hub_exec` / `hub_turntable` / `hub_export_collection`; if the error names another job that has the Blender now, or says that your lease is over, `hub_acquire` with your label instead (`holds` in the answer of `hub_lease` names work that is not under your label); `requires a valid lease token ... was RECYCLED ...` → `hub_restore_archive(archive)`; `already exists: resuming it requires its agent_key` → use your key, or `hub_agent_key` with a token that still uses the agent.
 - Never stop or kill a worker another session is using; the hub refuses, so do not try to work around it.
 
@@ -218,16 +291,31 @@ Optional (see [Install](#install-humans)). Opens by itself when an agent starts 
 - **Bench:** one card per job in progress with a live 3D preview, the current step, triangles, parts, the running creation time and the number of reviews. Below, **Recent**: what was finished while you were not looking, marked *New* until you open it. What you did not open yet stays for a week; what you did, for a day.
 - **History:** every model the agents ever made, newest first, with search by model, agent or file name. Each keeps its last shape in 3D, latest photo, agents, activity, creation date, total creation time and reviews. *Delete from history* removes the record, never a `.blend`. Models made before 0.15 are listed with what is known of them (date, agent and photo; not their time).
 - **Model:** click a card. Views: *Texture* (and *Unlit*), *No texture*, *Wireframe* (and *See through*), *Rendered* (Blender's materials under the hub's review light) and *Emissive*. List of parts (new ones green, changed ones amber; hide, isolate, frame), activity log with what each command changed, and the latest photo the agent took.
-- **Camera:** right button turns, **WASD** flies, **Q/E** down/up, **Shift** slow, wheel zooms, middle button pans, **Alt + left button** orbits, **F** frames.
+- **Grid, axes and view gizmo,** as in Blender, on Blender's grey background: button *Grid* or **G**. The spacing follows the zoom (powers of ten). Click a ball of the gizmo to look from that side, click it again for the opposite one, drag it to orbit; **numpad 1 / 3 / 7** are front, right and top, with **Ctrl** the opposite. The view stays in perspective. *Rendered* keeps the grey of the hub's sheets and *Emissive* a black background, to compare and to judge the glow.
+- **Camera:** right button turns, **WASD** flies, **Q/E** down/up, **Shift** slow, wheel zooms, middle button pans, **Alt + left button** orbits, **F** frames, **1** to **5** change the view.
 - English and Portuguese.
+
+![History page of the app: finished models with their agents, dates, creation time and reviews](docs/images/history.png)
+
+*The history: every model with its agents, date, size, creation time and reviews.*
 
 **Creation time** is the time agents worked on the model, added up over every session, agent and review, also when somebody takes an old model up again a month later. Agents working on it at the same time count once, and it stops when nobody does anything for 5 minutes. **Reviews** counts the times a delivered model was worked on again or photographed by another agent; a review number in the label (`castle r3`) counts as that number. The hub records both by itself, also while the app is closed or not installed, and it costs no tokens.
 
+<details>
+<summary>How does it know the model again?</summary>
+
 How does it know the model again? Files the hub saves carry a small custom property, `hub_model` (a random id, the creation date, the time and the number of reviews; no names or paths), on the scene or the exported collection. A renamed copy is the same model, and so is whatever is saved to the model's own file; a copy whose label **and** file name both say something else becomes a new one (until it is saved back to the file it came from: then it was a step on the way); a model rebuilt by its script under the same label goes on as that model. Several models built one after the other in one lease get an entry each when each is saved to a `.blend` of its own (or exported to one with `hub_export_collection`), also characters made of parts with the same names, or from one base file that is opened again for each (call it `..._base`, `..._rig` or `..._template` when the same lease makes it); files that differ only by a number, such as `rock_1` and `rock_2` or `rock1` and `rock2`, count as versions of one model: give each variant its own label and lease. An exported part that is put into another model leaves its own entry as it is; if it was made for that model (same name, or begun within a day and not used in another one before), the work on it counts there too. A part opened by its file is an entry of its own, also under the name of the whole.
+
+</details>
+
+<details>
+<summary>How it stays light, and why quality is the same</summary>
 
 How it stays light: a worker extracts its geometry only while someone looks, sends only what changed (an update of a 320k-triangle scene takes ~0.16 s; a material that mixes several images is painted once, ~0.15 s per 1K picture, and gives way to commands), and the app draws with its own small WebGL renderer, stopping when nothing moves. It costs **no tokens**. The view is for following the work; the agent's own sheets (EEVEE/Cycles, shown in the side panel) remain the reference for final quality. Procedural node materials are shown approximated and say so.
 
 Quality is not affected: it is the same Blender. Sheets rendered by the shared render worker are **pixel-identical** to those of the job's own Blender (checked by `tests/test_app.py`); what cannot travel through a file copy exactly (unbaked simulations, unkeyed edits on animated values, scripted drivers, Python handlers, linked libraries, several scenes) is rendered by the job's own Blender instead.
+
+</details>
 
 | Measured on Blender 5.3 (RTX 3070) | Blender windows (0.14) | Without windows (0.15) |
 |---|---|---|
@@ -244,12 +332,15 @@ python examples\demo_live.py          # opens a Blender window; two agents build
 python examples\demo_live.py --close  # close it
 ```
 The demo uses your real pool: its worker `live` takes one slot of the limit until you close it.
+<details>
+<summary>Window mode in detail: safety, live redraws and the panel</summary>
+
 Commands are served by a timer (≤ 30 ms per tick), so the UI stays responsive and you can orbit while agents work. Extra safety in window mode:
 - your Edit/Sculpt mode is exited before an agent command (otherwise leaving Edit Mode would overwrite the agent's mesh change);
 - autosave ~5 s after any change, including your own manual edits (not during animation playback); 20 autosaves kept;
 - closing with the window's X asks "Save?" as usual; pool recycling never closes a window.
 
-**Live while a command runs.** Blender only redraws between commands, so a long `hub_exec` or a turntable used to show nothing until it ended. The worker now redraws the 3D view during the command, only at safe points: after each top-level `bpy.ops` call returns (renders included), on the agent's own frame changes, when `link(ob)` adds an object, and after every turntable view (the panel shows `turntable 5/12`). Never inside an operator, a render, bake or composite job, a file load or undo, or outside Object Mode (drawing there can crash Blender: drawing from inside a render crashes the Vulkan backend). Throttled to at least `BLENDER_HUB_LIVE_EVERY` s apart (0.25; `0` turns it off) and to about a quarter of the time (the gap grows with the draw's own cost on big scenes); turntable draws are skipped while a viewport is in Material Preview / Rendered (it would start its own GPU render). Scripts that only set properties can call `refresh()` in `hub_exec`. Redraw time counts against the `hub_exec` timeout. This costs no tokens: nothing is sent back to the agent.
+**Live while a command runs.** Blender only redraws between commands, so a long `hub_exec` or a turntable would show nothing until it ends. The worker therefore redraws the 3D view during the command, only at safe points: after each top-level `bpy.ops` call returns (renders included), on the agent's own frame changes, when `link(ob)` adds an object, and after every turntable view (the panel shows `turntable 5/12`). Never inside an operator, a render, bake or composite job, a file load or undo, or outside Object Mode (drawing there can crash Blender: drawing from inside a render crashes the Vulkan backend). Throttled to at least `BLENDER_HUB_LIVE_EVERY` s apart (0.25; `0` turns it off) and to about a quarter of the time (the gap grows with the draw's own cost on big scenes); turntable draws are skipped while a viewport is in Material Preview / Rendered (it would start its own GPU render). Scripts that only set properties can call `refresh()` in `hub_exec`. Redraw time counts against the `hub_exec` timeout. This costs no tokens: nothing is sent back to the agent.
 
 In window mode **you own everything**: your manual edits are not reported as violations.
 
@@ -266,6 +357,8 @@ wall  ·  active, last command 12s ago  ·  lease 'garden wall' shared          
 - At most 8 agents are listed (running first, then the most recent); the rest are summarized as `+N more`.
 
 The same lines are in `hub_list_workers` (`overlay`, plus `agents_info` as data). Turn the panel off with `BLENDER_HUB_OVERLAY=0`.
+
+</details>
 
 ## Shared modules (your kit in every hub_exec)
 Point `BLENDER_HUB_MODULES` at Python files and every worker loads them into the `hub_exec` namespace — no more pasting a 2000-line helper kit into each call:
@@ -292,7 +385,7 @@ Environment variables (set them in the MCP entry's `env`):
 | `BLENDER_HUB_SHARED_RENDER` | `1` | background jobs send their sheets to one shared render worker; `0` = each renders in its own process |
 | `BLENDER_HUB_RENDER_IDLE` | `180` | seconds without a sheet until the shared render worker leaves |
 | `BLENDER_HUB_PORT_BASE` | `9881` | first worker port (9876 is always skipped) |
-| `BLENDER_HUB_MAX_WORKERS` | from the computer | pool limit: what fits in three quarters of the RAM (~0.7 GB per job; at least 4 GB stay for the rest), at most the processor threads minus 2. E.g. 32 GB and 20 threads: 18 |
+| `BLENDER_HUB_MAX_WORKERS` | from the computer | pool limit: what fits in three quarters of the RAM (~0.7 GB set aside per job, more than an idle one uses; at least 4 GB stay for the rest), at most the processor threads minus 2. E.g. 32 GB and 20 threads: 18 |
 | `BLENDER_HUB_MIN_FREE_MB` | a tenth of the RAM, 1500 at least | RAM that stays free: below it no other Blender starts (an idle one is saved and closed to make room) |
 | `BLENDER_HUB_IDLE` | `7200` | background worker exits after N s with no lease and no command |
 | `BLENDER_HUB_AUTOSAVE` | `5` | seconds after a change until the autosave (longer on files that take long to save); images painted in memory are saved too |
@@ -312,10 +405,18 @@ Environment variables (set them in the MCP entry's `env`):
 python tests\test_suite.py --max-workers 10 --jobs 20    # add --part core|life|window|mcp to run the parts side by side
 python tests\test_app.py                                  # or render | robust | safe | live | export | server | rig | joints | photo | scatter | sources | kits | images | paint | reviews | again | closed | which | record | history | models | files | sets | mixups | newest | apart | rounds | between | rush | beside | handover | notices | saveback | pictures | names
 ```
-`test_app.py` covers working without a window: shared sheets identical to local ones, the render worker killed halfway, unsaved images across a crash, in `hub_save` and through export and merge, hidden and instanced objects, the live model, materials against Blender's own render, the app's server, the history (clock, reviews, parts, crashes), which model is which (`which_model.py`: 135 cases, `random_days.py`: days of made-up work, both without Blender; `sets`, `files`, `mixups`, `newest`, `apart`, `rounds`, `beside`, `handover`, `notices`, `saveback`, `names` and, with several sessions at the same instant, `between` and `rush` with it), Blenders reused, closed and opened again, and the motion test (known angles and depths, more than 90 machines and bodies with a known answer, exact restoration of the scene). `test_suite.py` uses its own state folder and ports **9981+**, so it never touches real workers or your Blender. It starts up to 10 Blenders (needs ~3 GB of RAM besides what always stays free, a tenth of the total), briefly opens a few visible Blender windows (window-mode checks), and takes 4 to 8 minutes in one piece. 166 checks: pool, identity, leases, 18 kinds of cross-agent changes, false-alarm cases, watchdog, kill, autosave/restore, measure accuracy, turntable (solid, x-ray, wireframe, EEVEE, Cycles, scene camera, timeline), image capture, scene facts, asset libraries (skipped offline), window mode, MCP stdio protocol. Results go to `tests/results/`.
+<details>
+<summary>What the tests cover</summary>
+
+`test_app.py` covers working without a window: shared sheets identical to local ones, the render worker killed halfway, unsaved images across a crash, in `hub_save` and through export and merge, hidden and instanced objects, the live model, materials against Blender's own render, the app's server, the history (clock, reviews, parts, crashes), which model is which (`which_model.py`: 135 cases, `random_days.py`: days of made-up work, both without Blender; `sets`, `files`, `mixups`, `newest`, `apart`, `rounds`, `beside`, `handover`, `notices`, `saveback`, `names` and, with several sessions at the same instant, `between` and `rush` with it), Blenders reused, closed and opened again, and the motion test (known angles and depths, more than 90 machines and bodies with a known answer, exact restoration of the scene). `test_suite.py` uses its own state folder and ports **9981+**, so it never touches real workers or your Blender. It starts up to 10 Blenders (needs ~3 GB of RAM besides what always stays free, a tenth of the total), briefly opens a few visible Blender windows (window-mode checks), and takes 4 to 8 minutes in one piece. 168 checks: pool, identity, leases, 18 kinds of cross-agent changes, false-alarm cases, watchdog, kill, autosave/restore, measure accuracy, turntable (solid, x-ray, wireframe, EEVEE, Cycles, scene camera, timeline), image capture, scene facts, asset libraries (skipped offline), window mode, MCP stdio protocol. Results go to `tests/results/`.
+
+</details>
 
 ## Token budget
-Images cost tokens by pixel count and stay in the conversation, so the hub keeps them small; text replies are compact JSON. Measured with `python tests/token_budget.py` (a typical modeling session: 1 acquire, 1 note, 25 exec, 4 turntables, 4 screenshots, 2 status calls; each reply counted once — images stay in the conversation, so their real cumulative cost is higher, which makes the image savings matter more):
+Images cost tokens by pixel count and stay in the conversation, so the hub keeps them small; text replies are compact JSON. Measured with `python tests/token_budget.py` (a typical modeling session: 1 acquire, 1 note, 25 exec, 4 turntables, 4 screenshots, 2 status calls; each reply counted once — images stay in the conversation, so their real cumulative cost is higher, which makes the image savings matter more). Version 0.15.0: **~11,900 tokens**.
+
+<details>
+<summary>Measurements per tool, and compared with the standard Blender MCP add-on</summary>
 
 | | 0.9.0 | 0.10.0 | 0.11.0 → 0.13.0 |
 |---|---|---|---|
@@ -348,9 +449,11 @@ Not in the session totals: repeated reviews (every review is counted as a new im
 - **`hub_exec(script=..., args=...)`**: keep a build script in a file and edit only what changes between attempts instead of re-sending hundreds of lines of code each time (the code an agent writes usually costs more than any reply).
 - **Replies without the lease block** while the lease is healthy (it appears when it expires in < 5 min or is lost): `hub_exec` replies ~22 → ~10 tokens.
 
+</details>
+
 Tips for agents: review with one `hub_turntable` instead of several screenshots, call `hub_screenshot` only when you need to see what the user sees, use the preloaded kit (`K`) and `script=` for long builds, and keep `result` small (return counts and names, not whole meshes).
 
-## How it works / limits
+## Design and limits
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the guarantees and the known limits (no undo in background Blender, C calls cannot be interrupted, scene-wide settings are shared, detection cost ≈ 45 ms per command with 20k vertices owned by others).
 
 ## Security

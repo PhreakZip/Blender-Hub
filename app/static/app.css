@@ -1,4 +1,4 @@
-:root{--bg:#131416;--panel:#1c1e21;--panel2:#24272b;--line:#2c2f33;--text:#e9e7e1;--dim:#9a9c9f;--accent:#f2c14e;--add:#6fcf97;--err:#e5716a;--stage:#1b1c1e;
+:root{--bg:#131416;--panel:#1c1e21;--panel2:#24272b;--line:#2c2f33;--text:#e9e7e1;--dim:#9a9c9f;--accent:#f2c14e;--add:#6fcf97;--err:#e5716a;--stage:#3f3f3f;
 --num:"Bahnschrift","Segoe UI Variable Display","Segoe UI",sans-serif;--body:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
 *{box-sizing:border-box;margin:0}
 [hidden]{display:none!important}
@@ -29,7 +29,7 @@ h1,h2,.num{font-family:var(--num);font-weight:600;font-stretch:90%}
 .card:hover{border-color:#5a5e64}
 .shot{position:relative;aspect-ratio:4/3;background:var(--stage)}
 .shot canvas{width:100%;height:100%;display:block}
-.shot .none{position:absolute;inset:0;background:var(--stage);display:grid;place-items:center;color:var(--dim);padding:24px;text-align:center}
+.shot .none{position:absolute;inset:0;background:var(--stage);display:grid;place-items:center;color:#c9cacc;padding:24px;text-align:center}
 .state{position:absolute;left:10px;top:10px;background:#131416d9;border-radius:3px;padding:3px 9px 3px 8px;font-size:13px;display:flex;align-items:center;gap:7px}
 .state::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--dim)}
 .busy::before{background:var(--accent);animation:pulse 1.4s ease-in-out infinite}.think::before{background:var(--text)}.stuck{color:var(--err)}.stuck::before{background:var(--err)}.done::before{background:var(--add)}
@@ -56,10 +56,22 @@ h1,h2,.num{font-family:var(--num);font-weight:600;font-stretch:90%}
 .empty{height:70%;display:grid;place-content:center;text-align:center;gap:6px;color:var(--dim)}
 .empty b{font:600 22px var(--num);color:var(--text)}
 #model{flex:1;display:grid;grid-template-columns:1fr 320px;min-height:0}
-#stage{position:relative;min-width:0;overflow:hidden;background:var(--stage)}
+#stage{container-type:inline-size;position:relative;min-width:0;overflow:hidden;background:var(--stage)}
 #gl{position:absolute;inset:0;width:100%;height:100%;outline:none;touch-action:none}
 #modes{position:absolute;left:14px;top:14px;display:flex;flex-wrap:wrap;gap:8px;pointer-events:none}
 #modes>*{pointer-events:auto}
+.gridded #modes{right:112px}
+#gizmo{position:absolute;right:14px;top:14px;width:84px;height:84px;border-radius:50%;cursor:grab;touch-action:none;isolation:isolate}
+#gizmo:hover{background:#ffffff18}
+#gizmo [data-a=X]{--a:#f63652;--ink:#58131d}#gizmo [data-a=Y]{--a:#6fa41c;--ink:#283b0b}#gizmo [data-a=Z]{--a:#2f84e3;--ink:#102f51}
+.arm{position:absolute;left:42px;top:41px;height:2px;background:var(--a);transform-origin:0 50%;pointer-events:none}
+.ball{position:absolute;left:33px;top:33px;width:18px;height:18px;padding:0;border:0;border-radius:50%;background:var(--a);color:var(--ink);font:700 11px/18px var(--body);text-align:center}
+.ball.neg{background:color-mix(in srgb,var(--a) 38%,#3f3f3f);border:2px solid var(--a);color:#fff;font-size:10px;line-height:14px}
+.ball.neg span{opacity:0}.ball.neg:hover span,.ball.neg:focus-visible span{opacity:1}
+.ball:hover{box-shadow:0 0 0 1px #fff}.ball.neg:hover{border-color:var(--a)}
+#gizmo .ball:focus-visible{outline:2px solid #fff;outline-offset:1px}
+@container (max-width:620px){.seg button{padding:7px 8px}}
+@container (max-width:520px){.gridded #modes{right:14px}#gizmo{top:auto;bottom:64px}}
 .seg{display:flex;background:#131416e6;border:1px solid var(--line);border-radius:4px;overflow:hidden}
 .seg button{border:0;border-radius:0;background:none;padding:7px 13px;color:var(--dim)}
 .seg button+button{border-left:1px solid var(--line)}

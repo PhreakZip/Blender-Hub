@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.16.0 — 2026-12-26
+- **The app shows the grid, the X and Y axes and Blender's view gizmo** (button *Grid* or G, remembered; on by default). The gizmo turns with the camera; its balls and numpad 1 / 3 / 7 (Ctrl: opposite) go to the straight views around the model, a drag on it orbits. The grid is hidden behind the model, never flickers with a base that lies on the floor, and fits a ring as well as a city. A still model still costs nothing.
+- **Blender's grey (`#3f3f3f`) is the background** of the previews and of the Texture, No texture and Wireframe views; it was almost black. Rendered and Emissive keep theirs.
+- Fixed: under a client from the Microsoft Store (Claude Desktop) the app said that the photo of a delivered model was no longer on disk, and an asset file that had been downloaded before was refused as unsafe.
+- Fixed: a Blender that closed faster than its answer travelled was reported as an error by `hub_stop_worker` and `hub_release(done=true)`, although its work was saved.
+- README rewritten for people who see the hub for the first time: pictures of the app, a quick start, how it works and which install switch covers which Claude. Details for readers who look for them are folded.
+
 ## 0.15.0 — 2026-12-25
 Modeling without Blender's window, followed in one light app.
 - **Blender Hub app** (`app/`): a bench with a live 3D preview per job and a model view with texture, no texture, wireframe, rendered and emissive modes, parts list, activity and a Roblox-style camera (right button + WASD). Updates arrive right after each command and cost no tokens. `BlenderHub.exe` is compiled on your machine by the installer; no binary in the repository, no new dependency.
