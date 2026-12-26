@@ -723,6 +723,16 @@ def made_on(w, c):
         b, s = w.acq(f"Knight armor {n}", P(f"r15_base_{n}.blend")); s.ex(10, B("plate")); s.export(P(f"knight_armor_{n}.blend"), only=["plate"]); c.eq(how, s.rel(True), None); closed(w)
         b, s = w.acq(f"Knight armor {n} r2", P(f"knight_armor_{n}.blend")); s.ex(5, M); s.export(P(f"knight_armor_{n}.blend")); s.rel(True); closed(w)
         c.eq("two models " + how, sorted(m[:2] for m in models(w) if n in m[0]), [(f"Knight armor {n}", 15), (f"R15 base {n}", 5)])
+@case("[686]", "armor on a character, begun in one round and delivered by an export in the next one")
+def made_in_rounds(w, c):
+    for how in ("opened", "still open"):
+        for n, parts in (("two", ("plate", "helmet")), ("many", ("plate", "helmet", "belt", "greaves"))):
+            n += how[:5]; b, s = w.acq(f"R15 base {n}"); s.ex(5, B("body", "head", "arm")); s.hub_save(P(f"r15_base_{n}.blend")); s.rel(how == "opened")
+            if how == "opened": closed(w)
+            b, s = w.acq(f"Knight armor {n}", P(f"r15_base_{n}.blend")); s.ex(10, B(*parts)); s.rel(); w.t += 600
+            b, s = w.acq(f"Knight armor {n} r2"); s.ex(5, M); s.export(P(f"knight_armor_{n}.blend"), only=list(parts)); s.rel(True); closed(w)
+            b, s = w.acq(f"Knight armor {n} r3", P(f"knight_armor_{n}.blend")); s.ex(5, M); s.export(P(f"knight_armor_{n}.blend")); s.rel(True); closed(w)
+            c.eq(f"two models, {n}", sorted(m[:2] for m in models(w) if n in m[0]), [(f"Knight armor {n}", 20), (f"R15 base {n}", 5)])
 @case("[618]", "names that end in a word of reviews")
 def review_words(w, c):
     for x in ("wall art", "oil rig", "kitchen scale", "golem rig"): c.eq(x, H.shorter_name(x + " final review"), x)

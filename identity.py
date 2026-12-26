@@ -180,7 +180,7 @@ class Log:
         c = self.chapter(cut, "user" if user else "opened", None if user else lease, mark=self.book.real(mark) if mark and objs else None,
                          anchor=set(objs), have=dict(objs), names=list(objs.values()), inner=inner, first=None if inner else sorted(objs.values()), was_at=mtime if inner else None, piece=piece and self.book.real(piece[0]), of=piece[1] if piece else 0)
         self._most_of_it(c)
-        c.known = dict(objs)
+        c.known = {u: [n] for u, n in objs.items()}
         if not inner:
             self.wrote[key(path)] = mtime
             c.files = [Obj(path=key(path), full=path, at=now, kind="open", lease=lease, moved=True, mtime=mtime)]
@@ -199,10 +199,10 @@ class Log:
             c.sure = mid
         return self.who()
 
-    def saving(self, now, path, lease, export=False, agent=None, whole=False, every=False, left=None, had=(), theirs=(), helpers=(), part=False):
+    def saving(self, now, path, lease, export=False, agent=None, whole=False, every=False, left=None, had=(), theirs=(), helpers=(), part=False, copy=False):
         """save_pre. Returns the id that goes into the file. Everything about models that change hands is here.
         whole: an export of the model, not of a part. every: nothing that is here is missing in it. left: {uid: name} of what an export leaves out.
-        part: the file is called like the model, but most of it stays out."""
+        part: the file is called like the model, but most of it stays out. copy: and that takes the same space, so it may be the same once more."""
         c = self.now
         if c is None or c.empty is not None:                # an empty scene is saved: the file is remembered, no model yet
             c = self.chapter(now if c is None else c.empty, "built", lease, moved=True)
@@ -211,9 +211,9 @@ class Log:
         if export:   # what the file that is replaced had, is still here, and does not go into the new one
             was = next((x for y in reversed(self.chapters) for x in reversed(y.files) if x.path == k), None)
             f.part = part
-            f.rest = [n for u, n in (left or {}).items() if whole and (part or was is None) and u not in theirs and u not in helpers and not is_floor(n)]   # the first time: all that stays out
-            known = getattr(c, "known", None) or {}          # what it was called when the file was opened or written
-            f.lost = [n for u, n in (left or {}).items() if (n in had or known.get(u) in had or was and n in getattr(was, "lost", ())) and not is_floor(n)]
+            f.rest = [n for u, n in (left or {}).items() if whole and (part or copy or was is None) and u not in theirs and u not in helpers and not is_floor(n)]   # the first time: all that stays out
+            known = getattr(c, "known", None) or {}          # every name that it had in a file
+            f.lost = [n for u, n in (left or {}).items() if (n in had or any(x in had for x in known.get(u, ())) or was and n in getattr(was, "lost", ())) and not is_floor(n)]
         owner = self.book.owner(k)
         if export and f.lost and (was and (was.kind == "open" or self.all_of_it(was)) or owner and owner == c.id):   # still the file of this model, only broken
             f.whole = whole = True
@@ -228,6 +228,9 @@ class Log:
         # this lease, and the rounds before it that did not save it under a name yet: not those that came for the file that was opened
         origin = [x for x in (c.id and self.book.title(c.id), *(file_name(x.full) for x in c.files if x.kind == "open")) if x]
         mine = {lease} | ({n for n in c.by if not (self.label(n) and any(H.related(self.label(n), x) for x in origin))} if c.how == "opened" and not named else set())
+        rounds = self.rounds(c, lease)
+        if min(c.by, default=lease) not in rounds:           # its reviews: they came for this too, on what was other work before
+            mine |= rounds
         first = me and self.leases[min(mine)]
         if (c.sealed or c.mark or me and c.start < me.at) and not self.knows(c.id, path):   # it was a model before this lease or this save
             told = self.names(c.id, but=mine)
@@ -260,12 +263,13 @@ class Log:
             c.sealed, c.last = c.id, list(c.names)
             for x in self.chapters:
                 x.kept = True
-        if not export:
+        if not export or copy:
             c.out = []
         elif whole:   # what is new here since its last file and not in this one: the first time nothing is known, and a floor may stay out
             before = len(c.files) > 1 or c.how in ("opened", "fork")
             c.out = [n for u, n in (left or {}).items() if u not in theirs and u not in helpers and not is_floor(n) and (n in c.out or before and u not in c.anchor)]
-        c.anchor, c.since, c.known = set(c.have), None, dict(c.have)
+        known = getattr(c, "known", None) or {}
+        c.anchor, c.since, c.known = set(c.have), None, {u: [*(x for x in known.get(u, ()) if x != n), n] for u, n in c.have.items()}
         return c.id
 
     def saved(self, now, mtime):
@@ -299,6 +303,16 @@ class Log:
     # ---- help
     def label(self, n):
         return self.leases[n].label if n is not None else None
+
+    def rounds(self, c, lease):
+        """This lease and those right before it that had its name: Knight armor, Knight armor r2."""
+        out, L = {lease}, words(self.label(lease) or "")
+        for n in reversed(c.by):
+            if n != lease:
+                if not L or words(self.label(n) or "") != L:
+                    break
+                out.add(n)
+        return out
 
     def names(self, mid, but=()):
         """What a model is called: title and labels of its earlier sessions, labels and files of its chapters here (without what the leases `but` said)."""
@@ -531,7 +545,7 @@ class Log:
             out.maybe[out.last_file.path] = out.last_file.mtime
         out.free = not c.have or c.empty is not None
         at, on_disk = c.changed_at if c.empty is None and c.changed_at else c.was_at, [f for f in c.files if f.kind in ("save", "open") and f.mtime is not None]
-        out.changed = [max([at or 0, *(f.mtime for f in c.files if f.mtime is not None and (f.kind == "open" or self.all_of_it(f)))]), bool(at) and (c.empty is not None or c.changed_at is not None)]   # how new the work is, and whether somebody did it here
+        out.changed = [max([at or 0, *(f.mtime for f in c.files if f.mtime is not None and (f.kind == "open" or self.all_of_it(f)))]), bool(at) and (c.empty is not None or c.changed_at is not None), at or 0]   # how new the work is, whether somebody did it here, and when
         if c.empty is not None and c.whole and on_disk:
             out.whole = on_disk[-1].full                          # nothing was lost with the scene
         else:
@@ -560,6 +574,7 @@ class Log:
         at = {n: i for i, n in enumerate(used)}
         def flat(c):
             d = {k: v for k, v in c.__dict__.items() if k not in ("have", "anchor", "left", "known")}
+            d["known"] = {c.have[u]: v for u, v in (getattr(c, "known", None) or {}).items() if u in c.have and v != [c.have[u]]}
             return dict(d, by=[at[n] for n in c.by], lease=at.get(c.lease), empty_by=at.get(c.empty_by), not_about=[at[n] for n in c.not_about if n in at], files=[dict(f.__dict__, lease=at.get(f.lease)) for f in c.files])
         return {"leases": [dict(self.leases[n].__dict__, company=False) for n in used], "chapters": [flat(c) for c in cs], "wrote": dict(list(self.wrote.items())[-40:])}
 
@@ -575,6 +590,8 @@ class Log:
         for x in self.chapters:                                   # a file with more than this scene leads to itself, not here
             x.files = [f for f in x.files if f.mtime is None or f.mtime <= saved_at or (c.changed_at or 0) <= saved_at]
         c.have, c.anchor, c.names = dict(objs), set(objs), list(objs.values()) or c.names
+        known = getattr(c, "known", None) or {}
+        c.known = {u: known.get(n, [n]) for u, n in objs.items()}
         c.changed_at = c.changed_at and min(c.changed_at, saved_at)
         self.who()
 

@@ -701,14 +701,14 @@ def _snapshot(agent, exclusive):
         colls[coll.name] = (own, coll.name in bpy.context.scene.collection.children,
                             tuple(sorted(o.name for o in coll.objects)), tuple(sorted(c.name for c in coll.children)),
                             coll.hide_render)
-    return {"objs": objs, "mats": mats, "colls": colls, "uids": {n: d[n].session_uid for d, names in ((bpy.data.objects, objs), (bpy.data.materials, mats), (bpy.data.collections, colls)) for n in names}}
+    return {"objs": objs, "mats": mats, "colls": colls, "uids": {(k, n): d[n].session_uid for k, d, names in (("object", bpy.data.objects, objs), ("material", bpy.data.materials, mats), ("collection", bpy.data.collections, colls)) for n in names}}
 
 
 def _diff(agent, before):
     out, now = [], {x.session_uid: x.name for d in (bpy.data.objects, bpy.data.materials, bpy.data.collections) for x in d}
 
     def gone(kind, name, own, what="deleted"):
-        called = now.get(before["uids"].get(name))
+        called = now.get(before["uids"].get((kind, name)))
         return {kind: called, "owner": own, "what": f"renamed, was {name}"} if called else {kind: name, "owner": own, "what": what}
 
     for name, (own, h) in before["objs"].items():
@@ -756,6 +756,7 @@ def _away(violations, token, by_agent):
             e.update(names=names, total=len(names), at=time.strftime("%Y-%m-%d %H:%M"))
             if gone:
                 e["deleted"] = list(dict.fromkeys(e.get("deleted", []) + gone))
+                e["kinds"] = dict(e.get("kinds") or {}, **{str(v[k]): k for v in his if "deleted" in v["what"] for k in ("collection", "material", "object") if v.get(k)})
             if gone:
                 said.append(f"you deleted {_few(gone, 8)}, made by {who}")
             if names and _names_of(his) and (token, who) not in AWAY:
@@ -787,11 +788,13 @@ def _pop_notices(token, agent=None, all_=False):
     """agent: who asks. Several may use one token (a reviewer who was handed it): what is for another one waits for them.
     all_: the work is saved or approved, and these requests name no agent: whatever waits is shown, and still waits."""
     with LOCK:
-        here = [a for a, t in AGENTS.items() if t == token]
-        mine = [a for a in here if a == agent] if agent or len(here) > 1 else here
-        if PARTS.get(token, {}).get("mode") == "exclusive":
+        here, p = [a for a, t in AGENTS.items() if t == token], PARTS.get(token, {})
+        mine = [a for a in here if a == agent or all_ or not agent and len(here) == 1]
+        if p.get("mode") == "exclusive":
             mine.append(BASE)
-        out = [n for a in here if all_ for n in NOTICES.get(a, [])] if all_ else [n for a in mine for n in NOTICES.pop(a, [])]
+        if all_ and p.get("after"):  # approved after the lease had ended
+            mine = list(NOTICES)
+        out = [n for a in mine for n in (NOTICES.get(a, []) if all_ else NOTICES.pop(a, []))]
     if not all_ and any("names" in n for n in out):
         _save_keys()
     return [x for x in map(_brief, out) if x]
@@ -801,10 +804,10 @@ def _brief(n):
     """A notice as it is told. What was deleted and is there again was only changed."""
     if "names" not in n:
         return n
-    there = lambda x: any(x in d for d in (bpy.data.objects, bpy.data.materials, bpy.data.collections))
+    there = lambda x: x in {"material": bpy.data.materials, "collection": bpy.data.collections}.get((n.get("kinds") or {}).get(x), bpy.data.objects)
     gone = [x for x in n.get("deleted") or () if not there(x)]
-    names = list(dict.fromkeys(n["names"] + [x for x in n.get("deleted") or () if there(x)]))
-    n = {k: v for k, v in n.items() if k not in ("names", "total", "deleted")}
+    names = list(dict.fromkeys(n["names"] + [x for x in n.get("deleted") or () if x not in gone]))
+    n = {k: v for k, v in n.items() if k not in ("names", "total", "deleted", "kinds")}
     return dict(n, **({"names": names[:5], "total": len(names)} if names else {}), **({"deleted": gone[:20]} if gone else {})) if names or gone else None
 
 
@@ -1249,7 +1252,7 @@ def cmd_lease(req):
         if after and GRANTED.get(STATUS.get("changer"), 0) > GRANTED[after]:  # closing with a token that is over
             raise PermissionError(f"{STATUS.get('changer_label') or 'another session'!r} changed this scene after you: if it is done too, hub_stop_worker(name) closes it")
         tok = secrets.token_hex(12)
-        PARTS[tok] = {"label": label, "full": full, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label}
+        PARTS[tok] = {"label": label, "full": full, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label, "after": bool(after)}
         if label != "stop":
             GRANTED[_khash(tok)] = max(GRANTED.values(), default=0) + 1
             GRANTED_HERE.append(1)
@@ -1280,6 +1283,7 @@ def cmd_renew(req):
 
 def cmd_release(req):
     tok = req["token"]
+    notes = _pop_notices(tok, all_=True) if req.get("done") else []  # approved, but others still work here
     with LOCK:
         p = PARTS.pop(tok, None)
         if p:
@@ -1292,7 +1296,7 @@ def cmd_release(req):
             _settle()
         with contextlib.suppress(Exception):
             _told()
-    return {"released": True}
+    return {"released": True, **({"notices": notes} if notes else {})}
 
 
 def cmd_info(req):
@@ -4127,7 +4131,7 @@ def cmd_export_collection(req):
                 shared = PARTS.get(STATUS.get("busy_token"), {}).get("mode") == "shared"
             theirs = {o.session_uid for o in bpy.data.objects if _obj_owner(o) not in (None, BASE, req["_agent"])} if shared else set()
             helpers = {o.session_uid for o in bpy.data.objects if o.hide_render or o.display_type in ("WIRE", "BOUNDS")}
-            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll), had=had, theirs=theirs, helpers=helpers, copy=_same_space(mine, left.keys() - helpers - theirs))
+            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll), had=had, theirs=theirs, helpers=helpers, copy=_same_space(mine, {u for u, n in left.items() if not _track.I.is_floor(n)} - helpers - theirs))
             if mark:
                 coll["hub_model"] = mark  # the file holds no scene to carry it
     tmp = f"{os.path.splitext(path)[0]}.hub-{os.getpid()}.blend"  # beside it: its own file may be the one that is open here
@@ -4139,6 +4143,7 @@ def cmd_export_collection(req):
                 del coll["hub_model"]
         with bpy.data.libraries.load(tmp) as (src, _):
             names = set(src.images)
+        _appended_images()
         kept = _images_beside(path, names)  # before the file: see _save_images
         _keep_changed(path)
         os.replace(tmp, path)
@@ -4159,6 +4164,14 @@ def cmd_export_collection(req):
             if not mine and all_:
                 kept = dict(kept, warning=f"{coll.name} is empty, and so is {os.path.basename(path)}: {back}")
     return dict({"path": path, "objects": len(coll.all_objects)}, **kept)
+
+
+def _appended_images():
+    """Something was appended from a file that has painted pixels beside it: a script brings only the empty picture."""
+    for lib in bpy.data.libraries:
+        src = os.path.abspath(bpy.path.abspath(lib.filepath))
+        if os.path.exists(_images_index(src)):
+            _load_images(src, {i.name: i for i in bpy.data.images if i.source == "GENERATED" and i.size[0] and not i.is_dirty and not i.library})
 
 
 def _same_space(a, b):
@@ -4253,6 +4266,7 @@ def cmd_merge(req):
             for o in loose:
                 c.objects.link(o)
             loaded.append(c)
+            twice += [k for k, v in here if k == plain(c.name) and 2 * len(inside(c) & v) > len(inside(c))][:1]
         kids = {ch.name for c in loaded for ch in c.children}
         for c in loaded:
             if "hub_owner" in c:
@@ -4274,9 +4288,8 @@ def cmd_save(req):
     if not copy and not exclusive:
         raise PermissionError("save without copy changes everyone's file: requires an exclusive lease")
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    _appended_images()
     libs = [x for x in bpy.data.libraries if not x.users_id and os.path.normcase(os.path.abspath(bpy.path.abspath(x.filepath))) == os.path.normcase(path)]
-    if libs and os.path.exists(_images_index(path)):  # appended without its painted pixels: they are only beside that file
-        _load_images(path, {i.name: i for i in bpy.data.images if i.source == "GENERATED" and i.size[0] and not i.is_dirty})
     kept = _images_beside(path)  # before the file: see _save_images
     for lib in libs:
         bpy.data.libraries.remove(lib)  # its objects were appended from this file, and Blender would not write it
@@ -5627,7 +5640,9 @@ def _loop_once(block=True):
     if token:
         _renew(token)  # long work does not let the lease expire right after
         resp["lease"] = _lease_view(token)
-        notes = _pop_notices(token, req.get("_agent"), req.get("cmd") == "save")
+        with LOCK:
+            several = sum(t == token for t in AGENTS.values()) > 1
+        notes = [] if req.get("cmd") == "quit" else _pop_notices(token, req.get("_agent"), req.get("cmd") == "save" and several)  # quit tells it itself
         if notes:
             resp["notices"] = notes
     resp["ms"] = round((time.perf_counter() - t0) * 1000, 2)

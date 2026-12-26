@@ -636,7 +636,8 @@ class _State:
     def __init__(self, name, st, same, at, open=False, busy=False, archive=None):
         self.name, self.st, self.same, self.at, self.open, self.busy, self.archive, self.label = name, st, same, at, open, busy, archive, ""
         self.mid = st.get("model_id")
-        self.when, self.worked = st.get("changed") or (0, False)
+        self.when, self.worked, self.did = [*(st.get("changed") or (0, False)), None][:3]
+        self.did = self.when if self.did is None else self.did  # without a save that changed nothing
         self.when, self.base, self.exported = self.when or at, st.get("base"), st.get("exported") or {}
         # what a reviewer brought into an empty Blender to look at (the exported .fbx): never saved, and nobody else worked there
         self.look = not self.base and not st.get("saved") and bool(st.get("labels")) and all(map(_is_review, st["labels"]))
@@ -663,12 +664,12 @@ class _State:
     def lacks(self, other):
         """Does the other one have work that is not in this one? They went apart at the file that one of them was opened from.
         Not a copy where nothing of the model changed: a reviewer hid a part or added a camera."""
-        return bool(other.worked) and (bool(other.base and other.base[2]) or bool(self.base) and not other.base and other.when > self.base[1] + 0.01)
+        return bool(other.worked) and (bool(other.base and other.base[2]) or bool(self.base) and not other.base and other.did > self.base[1] + 0.01)
 
     def in_it(self, other):
         """Was the other one opened from a file that was saved here, and nothing done here since that version?"""
         path, at = other.st.get("began") or (None, 0)  # and when that version was written
-        return self.when <= at + 0.01 and any(os.path.normcase(p) == path for p in self.st.get("wrote") or {})
+        return self.did <= at + 0.01 and any(os.path.normcase(p) == path for p in self.st.get("wrote") or {})
 
     def files(self):
         """What the files of this work are called; not the one it was only opened from."""
@@ -1394,10 +1395,10 @@ class Hub:
                     return "not a lease of" in why and closed_before() or {"released": True, "closed": False, "why": why}
             if "other live leases" not in why:
                 raise
-            r = self.call(name, "release", token=token)
+            r = self.call(name, "release", token=token, done=True)
             if not r.get("ok"):
                 raise RuntimeError(r.get("error"))
-            return {"released": True, "closed": False, "why": why.split("PermissionError: ", 1)[-1]}
+            return {"released": True, "closed": False, "why": why.split("PermissionError: ", 1)[-1], **{k: v for k, v in (r.get("result") or {}).items() if k == "notices"}}
 
     def _put_away(self, name, saved):
         """Approved work moves to its archive at once: the path the agent gets stays good when the next job takes the name."""
