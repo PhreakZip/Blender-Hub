@@ -646,7 +646,7 @@ class _State:
     def beside(self, others):
         """A copy that somebody opened from a file, and that is still what the file has (something moved, a camera added), must not win over the
         work of whoever went on since it was opened. When nobody did, it is the newest there is."""
-        own = [o.when for o in others if o.worked and not o.look and not o.base] if self.look else []
+        own = [o.when for o in others if o.worked and not o.look and (not o.base or o.base[2])] if self.look else []
         if own:
             self.rank = (min(own) - 1, *self.rank[1:])
         origin = [o.when - 0.001 for o in others if o.gave(self)]  # delivered with hub_export_collection: the Blender it came from has all that the file has, and perhaps more
@@ -664,6 +664,10 @@ class _State:
         """Does the other one have work that is not in this one? They went apart at the file that one of them was opened from.
         Not a copy where nothing of the model changed: a reviewer hid a part or added a camera."""
         return bool(other.worked) and (bool(other.base and other.base[2]) or bool(self.base) and not other.base and other.when > self.base[1] + 0.01)
+
+    def in_it(self, other):
+        """Was the other one opened from a file that was saved here, and nothing done here since?"""
+        return any(os.path.normcase(p) == other.st.get("began") and self.when <= t + 0.01 for p, t in (self.st.get("wrote") or {}).items())
 
     def files(self):
         """What the files of this work are called; not the one it was only opened from."""
@@ -1192,15 +1196,15 @@ class Hub:
             other = max((s for s in akin if s.name not in before and s.st.get("restored") != best.name and now - s.at < 86400 and (best.lacks(s) or went_on(s))), key=lambda s: s.rank, default=None)
             hint = other and told(other, "also has changes that are not in this one")
             if not hint and not blend:  # two people asked for the same thing
-                other = max((s for s in akin if s.same and s.worked and (s.mid != best.mid or not s.base and not best.base and s.st.get("restored") != best.name) and s.name not in before and now - s.at < 86400), key=lambda s: s.rank, default=None)
+                other = max((s for s in akin if s.same and s.worked and (s.mid != best.mid or not s.base and not best.base and s.st.get("restored") != best.name and not s.in_it(best)) and s.name not in before and now - s.at < 86400), key=lambda s: s.rank, default=None)
                 if other:
                     file = next((p.replace("\\", "/") for p in reversed(list(other.st.get("wrote") or {})) if os.path.normcase(p) in (other.st.get("saved") or {})), None)
-                    hint = told(other, ("is another model of this name" if other.mid != best.mid else "was made apart from this one") + (f" ({file})" if file else ""))
+                    hint = told(other, ("is another model of this name" if other.mid != best.mid else "was made apart from this one" + ", later" * (other.when > best.when)) + (f" ({file})" if file else ""))
             part = next((s for s in states if s is not best and (s.gave(best) or (0, True))[1] is False), None)
             hint = hint or part and told(part, f"is what {os.path.basename(best.base[0])} was exported from, and has more than that file")
         if want and not blend and best.files() and want not in best.files() and _work_name(best.last)[:150] != want:  # it went on as a variant ("ruby axe"): the file of that name is older, and not what is here
             by, here = best.st.get("named") or {}, next(iter(best.files().values()))
-            own_file = next((p for p in reversed(list(best.st.get("wrote") or {})) if want in (_work_name(_stem(p)), _work_name(by.get(p) or "")[:150]) and os.path.normcase(p) not in best.st["saved"] and os.path.exists(p) and not _autosave_folder(p)), None)
+            own_file = next((p for p, _ in sorted((best.st.get("wrote") or {}).items(), key=lambda x: (_work_name(_stem(x[0])) == want, x[1]), reverse=True) if want in (_work_name(_stem(p)), _work_name(by.get(p) or "")[:150]) and os.path.normcase(p) not in best.st["saved"] and os.path.exists(p) and not _autosave_folder(p)), None)
             if own_file and _parts(here) - _parts(own_file) - _parts(want):  # golem_textured.blend is a step of the golem
                 own_file = own_file.replace("\\", "/")
                 best.file_of = f"{_title_of(label)!r} itself is {own_file}, this is {here}: hub_acquire(blend={own_file!r}) opens the first"

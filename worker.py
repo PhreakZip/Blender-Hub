@@ -140,11 +140,12 @@ def _load_keys():
                 STATUS["log"] = data.get("log")
                 GRANTED.update({str(k): int(v) for k, v in (data.get("granted") or {}).items()})
                 STATUS.update({k: data[k] for k in KEPT if data.get(k) is not None})
+                NOTICES.update(data.get("away") or {})
             else:  # older format: just the key dictionary
                 KEYS.update(data)
 
 
-KEPT = ("changer", "changer_label", "used", "full_save", "emptied", "whole", "solid", "changed", "base", "restored", "shape0", "wrote", "named", "exported")  # of STATUS, across a restart
+KEPT = ("changer", "changer_label", "used", "full_save", "emptied", "whole", "solid", "changed", "base", "restored", "shape0", "wrote", "named", "began", "exported")  # of STATUS, across a restart
 
 
 def _save_keys():
@@ -155,7 +156,8 @@ def _save_keys():
         tmp = ARGS["keys"] + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump({"keys": KEYS, "reissues": REISSUES, "labels": STATUS["labels"], "log": TRACK.dump() if TRACK else STATUS.get("log"),
-                       **{k: dict(list((STATUS.get(k) or {}).items())[-20:]) for k in ("saved", "vouched")}, "granted": dict(list(GRANTED.items())[-40:]), **{k: STATUS.get(k) for k in KEPT}}, f)
+                       **{k: dict(list((STATUS.get(k) or {}).items())[-20:]) for k in ("saved", "vouched")}, "granted": dict(list(GRANTED.items())[-40:]), **{k: STATUS.get(k) for k in KEPT},
+                       "away": {a: x for a, x in ((a, [n for n in ns if "names" in n]) for a, ns in NOTICES.items()) if x}}, f)
         os.replace(tmp, ARGS["keys"])
 
 
@@ -409,7 +411,7 @@ def _mesh_hash(me, ob=None):
     return _h(*parts)
 
 
-TWINS = {"width": "width_pct", "width_pct": "width", "angle": "factor", "factor": "angle"}      # two names of one value: Bevel, Simple Deform
+TWINS = {"mute": "enabled", "enabled": "mute", "width": "width_pct", "width_pct": "width", "angle": "factor", "factor": "angle"}      # two names of one value: any constraint, Bevel, Simple Deform
 
 
 def _still_props(x, moving):
@@ -734,22 +736,39 @@ def _diff(agent, before):
 
 
 def _away(violations, token, by_agent):
-    """Alone here, on what others made and left: the task, most of the time. One line, once; and one for each of them when they come back."""
-    owners = sorted({str(v["owner"]) for v in violations})
+    """Alone here, on what others made and left: the task, most of the time. One line, once, but whatever is deleted is always said; and one for each of them when they come back."""
+    owners, said = sorted({str(v["owner"]) for v in violations}), []
     with LOCK:
         for who in owners:
-            names = [str(v.get("object") or v.get("material") or v.get("collection")) for v in violations if str(v["owner"]) == who]
+            his = [v for v in violations if str(v["owner"]) == who]
             box = NOTICES.setdefault(who, [])
             e = next((n for n in box if n.get("by") == by_agent and "names" in n), None)
             if not e:
                 e = {"owner": who, "what": "changed while you were away", "by": by_agent, "names": [], "total": 0}
                 box.append(e)
-            new = [n for n in dict.fromkeys(names) if n not in e["names"]]
-            e.update(names=e["names"] + new, total=len(e["names"]) + len(new), at=time.strftime("%H:%M:%S"))
-        new = [o for o in owners if (token, o) not in AWAY]
-        AWAY.update((token, o) for o in new)
-    n = len([v for v in violations if str(v["owner"]) in new])
-    return new and f"you changed {n} thing{'s' * (n > 1)} made by {', '.join(new)}, who is not here now: fine if that is your task (said once)"
+            gone, names = _names_of(his, True), _names_of(his)
+            names = list(dict.fromkeys([n for n in e["names"] if n not in gone] + names))
+            e.update(names=names, total=len(names), at=time.strftime("%H:%M:%S"))
+            if gone:
+                e["deleted"] = list(dict.fromkeys(e.get("deleted", []) + gone))
+            if gone:
+                said.append(f"you deleted {_few(gone, 8)}, made by {who}")
+            if names and _names_of(his) and (token, who) not in AWAY:
+                AWAY.add((token, who))
+                said.append(f"you changed {_few(_names_of(his), 5)}, made by {who}{'' if AGENTS.get(who) == token else ', who is not here now'}: fine if that is your task (said once)")
+    if NOTICES:
+        _save_keys()
+    return "; ".join(said)
+
+
+def _names_of(violations, gone=False):
+    """What was deleted, or else changed. That a collection has other objects now says nothing more, when they are named."""
+    named = [(str(v.get("object") or v.get("material") or v.get("collection")), "deleted" in v["what"]) for v in violations if v["what"] != "objects added/removed from collection"]
+    return list(dict.fromkeys(n for n, d in named if d == gone)) or ([str(v["collection"]) for v in violations] if not gone and not named else [])
+
+
+def _few(names, most):
+    return ", ".join(names[:most]) + (f", ... {len(names)} in all" if len(names) > most else "")
 
 
 def _deliver(violations, by_agent):
@@ -759,15 +778,20 @@ def _deliver(violations, by_agent):
             NOTICES[v["owner"]] = NOTICES[v["owner"]][-50:]
 
 
-def _pop_notices(token):
+def _pop_notices(token, agent=None):
+    """agent: who asks. Several may use one token (a reviewer who was handed it): what is for another one waits for them."""
     with LOCK:
         mine = [a for a, t in AGENTS.items() if t == token]
+        if agent or len(mine) > 1:
+            mine = [a for a in mine if a == agent]
         if PARTS.get(token, {}).get("mode") == "exclusive":
             mine.append(BASE)
         out = []
         for a in mine:
-            out += [dict(n, names=n["names"][:5]) if "names" in n else n for n in NOTICES.pop(a, [])]
-        return out
+            out += [dict(n, names=n["names"][:5], **({"deleted": n["deleted"][:20]} if n.get("deleted") else {})) if "names" in n else n for n in NOTICES.pop(a, [])]
+    if any("names" in n for n in out):
+        _save_keys()
+    return out
 
 
 def _world_bmesh(ob, depsgraph):
@@ -4079,15 +4103,15 @@ def cmd_export_collection(req):
     # Never write a Scene datablock (crashed Blender 5.2.3); write the collection only.
     if TRACK:
         with contextlib.suppress(Exception):
-            mine, all_, had = {o.session_uid for o in coll.all_objects}, _things(), set()
+            mine, all_, had = _goes_along(coll), _things(), set()
             left = {u: n for u, n in all_.items() if u not in mine}
             if left and os.path.exists(path):
-                with contextlib.suppress(Exception), bpy.data.libraries.load(path) as (src, _):
-                    had = set(src.objects)
+                had = _names_in(path)
             with LOCK:
                 shared = PARTS.get(STATUS.get("busy_token"), {}).get("mode") == "shared"
             theirs = {o.session_uid for o in bpy.data.objects if _obj_owner(o) not in (None, BASE, req["_agent"])} if shared else set()
-            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll), had=had, theirs=theirs)
+            helpers = {o.session_uid for o in bpy.data.objects if o.hide_render or o.display_type in ("WIRE", "BOUNDS")}
+            mark = TRACK.saving(time.time(), path, _lease_n(), req["_agent"], export=True, left=left, whole=len(mine & all_.keys()) / max(1, len(all_)), every=not _left_behind(coll), had=had, theirs=theirs, helpers=helpers)
             if mark:
                 coll["hub_model"] = mark  # the file holds no scene to carry it
     tmp = f"{os.path.splitext(path)[0]}.hub-{os.getpid()}.blend"  # beside it: its own file may be the one that is open here
@@ -4109,15 +4133,49 @@ def cmd_export_collection(req):
         with contextlib.suppress(Exception):
             TRACK.saved(time.time(), path, os.path.getmtime(path))
             _told()
-            f, few = TRACK.log.now.files[-1], lambda names: names[:8] + [f"... {len(names)} in all"] * (len(names) > 8)
+            f, few, back = TRACK.log.now.files[-1], lambda names: names[:8] + [f"... {len(names)} in all"] * (len(names) > 8), "hub_save(path=...) writes the whole model"
             if f.lost:
-                kept = dict(kept, no_longer_in_file=few(f.lost), warning=f"{os.path.basename(path)} had them, and they are still in the scene: if they belong in it, hub_save(path=...) writes the whole model")
+                kept = dict(kept, no_longer_in_file=few(f.lost), warning=f"{os.path.basename(path)} had them, and they are still in the scene: if they belong in it, {back}")
             elif TRACK.log.all_of_it(f):  # what is new here and not in this collection; the first time whatever stays out, but no floor and no helper
-                helper = lambda o: o is None or o.hide_render or o.display_type in ("WIRE", "BOUNDS")
-                out = TRACK.log.now.out or [n for n in f.rest if not helper(bpy.data.objects.get(n))]
+                out = TRACK.log.now.out or f.rest
                 if out:
-                    kept = dict(kept, left_out=few(out))
+                    kept = dict(kept, left_out=few(out), **({"warning": f"most of the model is not in {os.path.basename(path)}: {back}"} if f.part else {}))
+            if not mine and all_:
+                kept = dict(kept, warning=f"{coll.name} is empty, and so is {os.path.basename(path)}: {back}")
     return dict({"path": path, "objects": len(coll.all_objects)}, **kept)
+
+
+def _goes_along(coll):
+    """uids of all objects that Blender writes with a collection, also those that are not in it: a rig, a parent, a live cutter, what is instanced."""
+    uses = {}
+    for x, users in bpy.data.user_map().items():
+        for u in users:
+            uses.setdefault(u, []).append(x)
+    seen, todo = {coll}, [coll]
+    while todo:
+        for x in uses.get(todo.pop(), ()):
+            if x not in seen:
+                seen.add(x)
+                todo.append(x)
+    return {x.session_uid for x in seen if isinstance(x, bpy.types.Object)}
+
+
+def _names_in(path):
+    """The objects of a .blend. Blender does not read the file that is open here: a copy of it."""
+    look = path
+    try:
+        if bpy.data.filepath and os.path.normcase(os.path.abspath(bpy.data.filepath)) == os.path.normcase(path):
+            look = os.path.join(tempfile.gettempdir(), f"hub-look-{os.getpid()}.blend")
+            shutil.copyfile(path, look)
+        with bpy.data.libraries.load(look) as (src, _):
+            return set(src.objects)
+    except Exception as e:
+        print(f"[hub] {path} cannot be read: {e}")
+        return set()
+    finally:
+        if look != path:
+            with contextlib.suppress(OSError):
+                os.remove(look)
 
 
 def _left_behind(coll):
@@ -4183,6 +4241,8 @@ def cmd_save(req):
         raise PermissionError("save without copy changes everyone's file: requires an exclusive lease")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     kept = _images_beside(path)  # before the file: see _save_images
+    for lib in [x for x in bpy.data.libraries if not x.users_id and os.path.normcase(os.path.abspath(bpy.path.abspath(x.filepath))) == os.path.normcase(path)]:
+        bpy.data.libraries.remove(lib)  # its objects were appended from this file, and Blender would not write it
     bpy.ops.wm.save_as_mainfile(filepath=path, copy=copy)  # _saving and _saved do the rest, also for a script that saves by itself
     return dict({"path": path}, **kept)
 
@@ -4449,7 +4509,7 @@ def _told():
                 h.base[2] = 2 if form != STATUS["shape0"][0] else int(place != STATUS["shape0"][1])
             except Exception:  # what cannot be compared may be work
                 h.base[2] = 2
-    told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[:1] * (len(h.labels) > 8) + h.labels[-(8 - (len(h.labels) > 8)):], "exported": h.exported, "not_in": h.not_in, "emptied": h.emptied[-8:], "whole": h.whole, "base": h.base, "wrote": dict(list(h.wrote.items())[-20:]), "named": dict(list(h.named.items())[-20:])}
+    told = {"saved": h.files, "vouched": h.vouched, "maybe": h.maybe, "labels": h.labels[:1] * (len(h.labels) > 8) + h.labels[-(8 - (len(h.labels) > 8)):], "exported": h.exported, "not_in": h.not_in, "emptied": h.emptied[-8:], "whole": h.whole, "base": h.base, "wrote": dict(list(h.wrote.items())[-20:]), "named": dict(list(h.named.items())[-20:]), "began": h.began}
     mid, was = TRACK.id, STATUS.get("model_id")
     if mid != was:
         STATUS["model_id"] = mid
@@ -5026,7 +5086,7 @@ def _status(app=False):
             "busy_s": round(time.time() - STATUS["busy_since"], 1) if STATUS["busy_since"] else None,
             "busy_overdue_s": round(time.time() - STATUS["busy_deadline"], 1) if STATUS["busy"] and STATUS["busy_deadline"] else None,
             "queue": JOBS.qsize(), "participants": parts, "agents": agents, "owners": owners, "key_reissues": reissues,
-            "modules": _modules_view(), "emptied": _emptied(), "model_id": STATUS.get("model_id"), "changed": STATUS.get("changed"), "base": STATUS.get("base"), "wrote": STATUS.get("wrote") or {}, "named": STATUS.get("named") or {}, "exported": STATUS.get("exported") or {}, "restored": STATUS.get("restored"), "leased": bool(GRANTED_HERE),
+            "modules": _modules_view(), "emptied": _emptied(), "model_id": STATUS.get("model_id"), "changed": STATUS.get("changed"), "base": STATUS.get("base"), "wrote": STATUS.get("wrote") or {}, "named": STATUS.get("named") or {}, "began": STATUS.get("began"), "exported": STATUS.get("exported") or {}, "restored": STATUS.get("restored"), "leased": bool(GRANTED_HERE),
             "agents_info": _agents_info_view(), "labels": STATUS["labels"], **{k: STATUS.get(k) or {} for k in ("saved", "vouched", "maybe")},
             "overlay": _overlay_lines(),
             "commands": STATUS["commands"], "objects": STATUS["objects"], "autosave": STATUS["autosave_path"],
@@ -5530,7 +5590,7 @@ def _loop_once(block=True):
     if token:
         _renew(token)  # long work does not let the lease expire right after
         resp["lease"] = _lease_view(token)
-        notes = _pop_notices(token)
+        notes = _pop_notices(token, req.get("_agent"))
         if notes:
             resp["notices"] = notes
     resp["ms"] = round((time.perf_counter() - t0) * 1000, 2)
