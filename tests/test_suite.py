@@ -1488,7 +1488,7 @@ def wrap_up():
     R["log_errors"] = logs
     H.kill_all_unsafe()
     time.sleep(1)
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq blender.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
+    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq blender.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace").stdout
     R["blender_processes_end"] = out.count("blender.exe")
     R["free_mb_end"] = free_mb()
     R["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
