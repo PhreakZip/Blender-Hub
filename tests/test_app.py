@@ -5003,6 +5003,14 @@ def part_handover(hub, H):
     r = mine(a, "Ana", "knight.blend", "K")
     d = rel(a, done=True)
     check("every time, but the approval does not call it a lack", r.get("left_out") == ["belt", "greaves", "helmet", "plate"] and "warning" not in r and not d.get("not_in"), (r, d))
+    a = acq("Shed")
+    ex(a, CLEAR + parts("wall", "door"))
+    mine(a, "Ana", "shed.blend")
+    rel(a, done=True)
+    b = acq("Shed r2")
+    ex(b, "o = bpy.data.objects['door']; o.name = 'door_old'; o.hide_render = True; bpy.data.collections['Agent_Ana'].objects.unlink(o)\n" + LINK % (["door_old"],) + parts("door"))
+    e = [mine(b, "Ana", "shed.blend"), mine(b, "Ana", "shed.blend"), rel(b, done=True)]
+    check("a part built again, the old one put aside and hidden: nothing is missing", e[0]["objects"] == 2 and not any(k in x for x in e for k in ("no_longer_in_file", "left_out", "not_in")), e)
     a = acq("Mug")
     ex(a, CLEAR + parts("mug", "handle") + LINK % (["mug", "handle"],))
     mine(a, "Ana", "mug.blend", "K")
@@ -5039,6 +5047,19 @@ def part_notices(hub, H):
     check("once", not [n for n in ex(c, "result = 1", raw=True).get("notices") or [] if n.get("deleted")])
 
     save(c, "pine0.blend")
+
+    # approved after the lease had ended, by the one who changed it
+    b = acq("Jar")
+    ex(b, CLEAR + parts("glass", "cap"))
+    rel(b)
+    b = acq("Jar r2")
+    ex(b, "bpy.data.objects.remove(bpy.data.objects['cap'])", agent="Kim")
+    rel(b)
+    d = rel(b, done=True)
+    check("whoever approves later is not told what he did himself", d.get("closed") and not d.get("notices"), d)
+    b = acq("Jar r3")
+    check("the owner still is", [n["deleted"] for n in ex(b, "result = 1", raw=True).get("notices") or [] if n.get("deleted")] == [["cap"]])
+    rel(b, done=True)
 
     # a material with the name of its object
     b = acq("Lantern")
@@ -5276,6 +5297,23 @@ def part_saveback(hub, H):
         c = acq(f"Look at {f}", f)
         check(f"appended and {how}: the painted pixels go along", os.path.exists(P(f) + ".images.json") and ex(c, "result = [round(x) for x in bpy.data.images['paint'].pixels[:3]]") == [1, 0, 0], r)
         rel(c, done=True)
+    # two props whose pictures have the same name, and an own one that is not painted
+    PIC = "im = bpy.data.images.new('tex', 8, 8); im.%s; m = bpy.data.materials.new('m'); m.use_nodes = True; m.node_tree.nodes.new('ShaderNodeTexImage').image = im; bpy.data.objects[%r].data.materials.append(m)\n"
+    for n, c in (("barrel", "1, 0, 0"), ("crate", "0, 1, 0")):
+        a = acq(n)
+        ex(a, CLEAR + parts(n) + PIC % (f"pixels.foreach_set([{c}, 1] * 64)", n))
+        save(a, n + ".blend")
+        rel(a, done=True)
+    b = acq("Market set")
+    ex(b, CLEAR + parts("table") + PIC % ("generated_color = (0, 0, 1, 1)", "table"))
+    ex(b, "".join(f"with bpy.data.libraries.load({P(n + '.blend')!r}) as (s, d): d.objects = [{n!r}]\nbpy.context.scene.collection.objects.link(d.objects[0])\n" for n in ("crate", "barrel")))
+    save(b, "market.blend")
+    rel(b, done=True)
+    days_later()
+    c = acq("Look at the market", "market.blend")
+    r = ex(c, "result = {o.name: [round(x) for x in next(n.image for n in o.data.materials[0].node_tree.nodes if n.type == 'TEX_IMAGE').pixels[:3]] for o in bpy.data.objects if o.type == 'MESH'}")
+    check("each one keeps its own picture", r == {"barrel": [1, 0, 0], "crate": [0, 1, 0], "table": [0, 0, 1]}, r)
+    rel(c, done=True)
     b = acq("Yard")
     ex(b, CLEAR + f"with bpy.data.libraries.load({P('cart.blend')!r}, link=True) as (s, d): d.objects = ['bed']\nbpy.context.scene.collection.objects.link(d.objects[0])")
     save(b, "yard.blend")

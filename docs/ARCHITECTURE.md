@@ -116,6 +116,7 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
 
 ## Known limits (by design)
 - The history cannot tell a review by a person, or work done in Blender without the hub: neither counts.
+- A prop that a script appends twice from one file gets its painted, unpacked pictures only for the last copy: Blender forgets where the first one came from. `hub_merge` or a duplicate is right.
 - Scene-wide settings (units, world, frame range) are shared without ownership.
 - Any session can restore an archive or, with an exclusive lease, reissue the key of an agent with no live token — broad on purpose (recover work of an agent that vanished), and always recorded. Lease labels are informative, not authentication.
 - Kill-by-time deadlines: `exec` uses its own `timeout`, turntable 1800 s, every other command a fixed 600 s.

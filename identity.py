@@ -213,7 +213,8 @@ class Log:
             f.part = part
             f.rest = [n for u, n in (left or {}).items() if whole and (part or copy or was is None) and u not in theirs and u not in helpers and not is_floor(n)]   # the first time: all that stays out
             known = getattr(c, "known", None) or {}          # every name that it had in a file
-            f.lost = [n for u, n in (left or {}).items() if (n in had or any(x in had for x in known.get(u, ())) or was and n in getattr(was, "lost", ())) and not is_floor(n)]
+            went = {n for u, n in c.have.items() if u not in (left or {})}   # built again: the old one is only put aside, hidden
+            f.lost = [n for u, n in (left or {}).items() if (n in had or any(x in had and not (x in went and u in helpers) for x in known.get(u, ())) or was and n in getattr(was, "lost", ())) and not is_floor(n)]
         owner = self.book.owner(k)
         if export and f.lost and (was and (was.kind == "open" or self.all_of_it(was)) or owner and owner == c.id):   # still the file of this model, only broken
             f.whole = whole = True

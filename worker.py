@@ -96,6 +96,7 @@ finally:
 LOCK = threading.RLock()       # PARTS/AGENTS/KEYS/NOTICES/PENDING/STATUS between network and main thread
 PARTS = {}                     # token -> {"label", "mode", "ttl", "expires"}
 EXPIRED = {}                   # token -> when it expired
+USED = {}                      # hash of a token that is over -> the agents that used it
 GRANTED = {}                   # hash of a token -> its turn (1, 2, 3...), also after its lease ended and after a restart
 SHARED = set()                 # tokens of shared leases
 GRANTED_HERE = []              # leases since this process began
@@ -178,7 +179,8 @@ def _gc_leases():
         for tok in [k for k, p in PARTS.items() if p["expires"] <= t and PENDING.get(k, 0) == 0 and k not in away]:
             EXPIRED[tok] = t
             STATUS["ended"] = {"why": "expired", "at": time.time(), "label": _own_label(PARTS.pop(tok))}
-            for ag in [a for a, o in AGENTS.items() if o == tok]:
+            USED[_khash(tok)] = [a for a, o in AGENTS.items() if o == tok]
+            for ag in USED[_khash(tok)]:
                 AGENTS.pop(ag)  # the name stays bound to the agent_key
         for tok in [k for k, v in EXPIRED.items() if t - v > 86400]:
             EXPIRED.pop(tok)
@@ -793,7 +795,7 @@ def _pop_notices(token, agent=None, all_=False):
         if p.get("mode") == "exclusive":
             mine.append(BASE)
         if all_ and p.get("after"):  # approved after the lease had ended
-            mine = list(NOTICES)
+            mine = [BASE, *USED.get(p["after"], NOTICES)]
         out = [n for a in mine for n in (NOTICES.get(a, []) if all_ else NOTICES.pop(a, []))]
     if not all_ and any("names" in n for n in out):
         _save_keys()
@@ -1252,7 +1254,7 @@ def cmd_lease(req):
         if after and GRANTED.get(STATUS.get("changer"), 0) > GRANTED[after]:  # closing with a token that is over
             raise PermissionError(f"{STATUS.get('changer_label') or 'another session'!r} changed this scene after you: if it is done too, hub_stop_worker(name) closes it")
         tok = secrets.token_hex(12)
-        PARTS[tok] = {"label": label, "full": full, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label, "after": bool(after)}
+        PARTS[tok] = {"label": label, "full": full, "mode": mode, "ttl": ttl, "expires": _now() + ttl, "auto_label": auto_label, "after": after}
         if label != "stop":
             GRANTED[_khash(tok)] = max(GRANTED.values(), default=0) + 1
             GRANTED_HERE.append(1)
@@ -1288,7 +1290,8 @@ def cmd_release(req):
         p = PARTS.pop(tok, None)
         if p:
             STATUS["ended"] = {"why": "released", "at": time.time(), "label": _own_label(p)}
-        for ag in [a for a, o in AGENTS.items() if o == tok]:
+        USED[_khash(tok)] = [a for a, o in AGENTS.items() if o == tok]
+        for ag in USED[_khash(tok)]:
             AGENTS.pop(ag)
         nobody = not PARTS
     if nobody and TRACK and ARGS["role"] != "render":  # the next hub_acquire asks right now what this Blender has
@@ -4167,11 +4170,18 @@ def cmd_export_collection(req):
 
 
 def _appended_images():
-    """Something was appended from a file that has painted pixels beside it: a script brings only the empty picture."""
+    """Something was appended from a file that has painted pixels beside it: a script brings only the empty picture.
+    Blender knows which picture of which file each one was, whatever it is called here."""
+    came = {}
+    for i in bpy.data.images:
+        r = i.library_weak_reference
+        if r and i.source == "GENERATED" and i.size[0] and not i.is_dirty and not i.library:
+            came.setdefault(os.path.normcase(os.path.abspath(bpy.path.abspath(r.filepath))), {})[r.id_name[2:]] = i
     for lib in bpy.data.libraries:
         src = os.path.abspath(bpy.path.abspath(lib.filepath))
-        if os.path.exists(_images_index(src)):
-            _load_images(src, {i.name: i for i in bpy.data.images if i.source == "GENERATED" and i.size[0] and not i.is_dirty and not i.library})
+        his = came.get(os.path.normcase(src))
+        if his and os.path.exists(_images_index(src)):
+            _load_images(src, his)
 
 
 def _same_space(a, b):
