@@ -4451,7 +4451,7 @@ def _tools(hub, H):
 
     def by_user(name, new="by_user"):
         """The user changes a file in a Blender without the hub."""
-        subprocess.run([hub.BLENDER, "-b", P(name), "--python-expr", f"import bpy; bpy.ops.mesh.primitive_cube_add(); bpy.context.object.name = {new!r}; bpy.ops.wm.save_mainfile()"], capture_output=True, creationflags=0x08000000)
+        subprocess.run([hub.BLENDER, "-b", P(name), "--python-expr", f"import bpy; bpy.ops.mesh.primitive_cube_add(); bpy.context.object.name = {new!r}; bpy.ops.wm.save_mainfile()"], capture_output=True, creationflags=hub.hub_system.NO_WINDOW)
     return call, book, days_later, CUBE, P, ex, acq, rel, save, inside, by_user
 
 
@@ -4923,7 +4923,7 @@ def part_beside(hub, H):
 
 def _by_blender(hub, path, code):
     """A file that no hub made."""
-    subprocess.run([hub.BLENDER, "-b", "--factory-startup", "--python-expr", f"import bpy\n{code}bpy.ops.wm.save_as_mainfile(filepath={path!r})"], capture_output=True, creationflags=0x08000000)
+    subprocess.run([hub.BLENDER, "-b", "--factory-startup", "--python-expr", f"import bpy\n{code}bpy.ops.wm.save_as_mainfile(filepath={path!r})"], capture_output=True, creationflags=hub.hub_system.NO_WINDOW)
 
 
 def part_handover(hub, H):
@@ -5688,6 +5688,7 @@ def part_names(hub, H):
     a = acq("Watermill")
     ex(a, CLEAR + CUBE % "wheel")
     save(a, "watermill.blend")
+    time.sleep(.05)  # what comes within 10 ms of a save counts as saved, and a fast computer is that fast
     ex(a, CUBE % "roof")
     rel(a, done=True)
     days_later()

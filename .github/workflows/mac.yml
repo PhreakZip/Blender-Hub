@@ -14,6 +14,7 @@ env:
   PYTHONUNBUFFERED: "1"
   PYTHONIOENCODING: utf-8
   BLENDER_HUB_MIN_FREE_MB: "500"  # 7 GB of RAM: nobody else needs it here
+  BLENDER_HUB_MAX_WINDOWS: "4"
   BLENDER_HUB_MAX_WORKERS: "10"  # and 3 processor threads: the hub would stop at 2
 jobs:
   test:
@@ -26,7 +27,8 @@ jobs:
           - { name: system, install: true, parts: "system macapp server which previews" }
           - { name: suite, suite: "core life mcp window", parts: "" }
           - { name: pictures, parts: "render live export photo images paint pictures scatter kits sources" }
-          - { name: work, parts: "rig joints robust safe history record reviews names notices again models closed files sets mixups newest apart rounds between rush beside handover saveback" }
+          - { name: work, parts: "rig joints robust safe history record reviews names notices again models" }
+          - { name: sessions, parts: "closed files sets mixups newest apart rounds between rush beside handover saveback" }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v5
@@ -45,8 +47,8 @@ jobs:
       - name: Suite
         if: matrix.suite
         run: |
-          bad=0; for p in ${{ matrix.suite }}; do python3 tests/ci_report.py "suite $p" python3 tests/test_suite.py --part $p --max-workers 5 --jobs 10 || bad=1; done; exit $bad
+          for p in ${{ matrix.suite }}; do python3 tests/ci_report.py "suite $p" python3 tests/test_suite.py --max-workers 5 --jobs 10 --part $p || bad=1; done; exit ${bad:-0}
       - name: Parts
         if: always() && matrix.parts != ''
         run: |
-          bad=0; for p in ${{ matrix.parts }}; do python3 tests/ci_report.py "$p" python3 tests/test_app.py $p || bad=1; done; exit $bad
+          python3 tests/ci_report.py "${{ matrix.name }}" --each "${{ matrix.parts }}" python3 tests/test_app.py
