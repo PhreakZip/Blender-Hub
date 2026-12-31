@@ -14,16 +14,22 @@ Blender Hub is an MCP server for Claude (Desktop and Code), Cursor and any other
 - **Agents don't overwrite each other silently.** A change to someone else's work is reported to both.
 - **Work is kept.** Autosaves, archives and a history of every model.
 
-Windows 10/11, Python 3.10+, Blender 4.2+, no pip packages. The app is optional: without it, or when you ask for one, a job opens a normal Blender window.
+Windows 10/11 or a Mac with Apple Silicon (new, see [macOS](#macos)), Python, Blender 4.2+, no pip packages. The app is optional: without it, or when you ask for one, a job opens a normal Blender window.
 
 ## Quick start
-In a folder you will keep:
+In a folder you will keep, on **Windows**:
 ```powershell
 git clone https://github.com/PhreakZip/Blender-Hub.git
 cd Blender-Hub
 powershell -ExecutionPolicy Bypass -File install.ps1 -ClaudeDesktop -Test
 ```
-Quit Claude Desktop completely (tray icon → Quit), open it again and ask:
+On a **Mac**:
+```bash
+git clone https://github.com/PhreakZip/Blender-Hub.git ~/Blender-Hub
+cd ~/Blender-Hub
+bash install.sh --claude-desktop --test
+```
+Quit Claude Desktop completely (Windows: tray icon → Quit; Mac: Cmd+Q), open it again and ask:
 
 > Use Blender Hub to model a small lighthouse.
 
@@ -75,11 +81,11 @@ More about the bench, the history and the camera: [The app](#the-app-blenderhube
 
 ## Contents
 - [Requirements](#requirements)
-- [Install (humans)](#install-humans) · [Updating](#updating)
+- [Install (humans)](#install-humans) · [macOS](#macos) · [Updating](#updating)
 - [For AI assistants: install procedure](#for-ai-assistants-install-procedure)
 - [For AI assistants: how to use the tools](#for-ai-assistants-how-to-use-the-tools)
 - [Tool reference](#tool-reference)
-- [The app (BlenderHub.exe)](#the-app-blenderhubexe)
+- [The app](#the-app-blenderhubexe)
 - [Window mode (optional)](#window-mode-optional)
 - [Shared modules](#shared-modules-your-kit-in-every-hub_exec)
 - [Configuration](#configuration)
@@ -90,11 +96,11 @@ More about the bench, the history and the camera: [The app](#the-app-blenderhube
 - [Security](#security)
 
 ## Requirements
-- **Windows 10/11** (the hub uses Windows file locks and process APIs).
-- **Python 3.10+** on PATH (`py -3` or `python`). No pip packages.
-- **Blender 4.2+** (tested on 5.3). Auto-detected from Program Files, Steam, PATH or the `.blend` file association; or set `BLENDER_EXE`.
+- **Windows 10/11**, or **macOS on Apple Silicon** (M1 or newer; Intel Macs are not tested).
+- **Python 3.10+** on PATH (`py -3` or `python`); on a Mac 3.9+: Homebrew's, the one from python.org or Apple's (`xcode-select --install`). No pip packages.
+- **Blender 4.2+** (tested on 5.3). Auto-detected from Program Files, Steam, PATH or the `.blend` file association, on a Mac from the Applications folders, Steam or Spotlight; or set `BLENDER_EXE`.
 - RAM: about **230 MB per worker** and no video memory; one shared render worker (~2 GB RAM, ~1.1 GB VRAM after an EEVEE sheet) that closes itself after 3 minutes without photos; ~275 MB for the app window. A Blender *window* costs ~2.4 GB + ~1.2 GB VRAM each. How many Blenders may run together follows from your computer, and a tenth of the RAM (1.5 GB at least) always stays free (see [Configuration](#configuration)).
-- For the app: Microsoft Edge (part of Windows) with WebGL2. The agents do not need it.
+- For the app: Microsoft Edge (part of Windows) with WebGL2; on a Mac nothing. The agents do not need it.
 - For `solid`/`rendered` sheets: a GPU/OpenGL session (`cycles` works without one).
 
 ## Install (humans)
@@ -148,6 +154,24 @@ Uninstall everything: `powershell -ExecutionPolicy Bypass -File install.ps1 -Cla
 
 </details>
 
+### macOS
+The same hub, tools and app. Every command is `bash install.sh` with the options in lower case: `-ClaudeDesktop` is `--claude-desktop`, `-NoApp` is `--no-app`.
+```bash
+bash install.sh --claude-desktop --test      # smoke test, then register; builds the app too
+bash install.sh --claude-code                # claude mcp add (user scope)
+bash install.sh --cursor                     # ~/.cursor/mcp.json
+bash install.sh --check                      # only checks Python and Blender
+bash install.sh --app                        # only (re)build the app
+bash install.sh --claude-desktop --no-app    # without the app: a Blender window per session
+bash install.sh --app --uninstall            # remove only the app, or move it to the Trash
+bash install.sh --claude-desktop --uninstall # remove everything but your work
+```
+- **Clone into a folder such as `~/Blender-Hub`**, not Desktop, Documents, Downloads or iCloud: macOS asks each program for permission to read those.
+- **The app** is **Blender Hub** in `~/Applications` (also in Launchpad and Spotlight): a window of its own, not a browser tab. It is built on your Mac with a tool of macOS from a text file of this repository and signed for this Mac only. Nothing is downloaded, so there is no warning about an unknown developer.
+- **The state folder** is `~/Library/Application Support/blender-hub`.
+- **Memory:** a Mac has no video memory of its own, so a Blender window counts with about 3.7 GB.
+- **How it was tested:** on the Apple Silicon Macs of GitHub, at every change ([macOS workflow](.github/workflows/mac.yml)), not yet on a Mac in daily use. If something is wrong, please open an issue with the text of the installer.
+
 ### Updating
 1. Finish or save open work (`hub_save`): Blenders that are already open keep the old version until they close, and the app shows no live preview for them.
 2. `git pull` in the cloned folder.
@@ -159,6 +183,8 @@ Uninstall everything: `powershell -ExecutionPolicy Bypass -File install.ps1 -Cla
 
 ## For AI assistants: install procedure
 Follow these steps exactly. Stop and tell the user if a step fails; do not improvise workarounds that change system settings.
+
+**On a Mac** the steps are the same with other commands: `bash install.sh` instead of `powershell -ExecutionPolicy Bypass -File install.ps1`, and the options in lower case (`-ClaudeDesktop -Test -Yes` is `--claude-desktop --test --yes`). Clone into a folder such as `~/Blender-Hub`, never into Desktop, Documents or Downloads. Blender is `/Applications/Blender.app` (`--blender` takes the `.app`), a client is quit with Cmd+Q, and `[ OK ] app ready` means **Blender Hub** in `~/Applications`. What follows about the Microsoft Store does not apply.
 
 0. **Clone into a permanent folder and run everything from inside it.** The client config stores absolute paths to this folder's `hub.py` and to the Python that ran the installer; moving or deleting either breaks the server (re-run the installer after a move).
    ```powershell
@@ -278,7 +304,7 @@ For fully independent tasks (10 different assets), give each agent its own **exc
 | `hub_list_archives` / `hub_restore_archive` | Work archived when it was approved, or when a worker was recycled or its name reused, newest first (`name`: of the worker or of the work); restore it into a new worker with its agent keys. `hub_acquire` with its label is the usual way back. |
 
 ## The app (BlenderHub.exe)
-Optional (see [Install](#install-humans)). Opens by itself when an agent starts working (without taking the keyboard from you), or from the **Blender Hub** desktop shortcut. Close it whenever you like: the agents go on, and it does not reopen on its own for 8 hours.
+Optional (see [Install](#install-humans)). Opens by itself when an agent starts working (without taking the keyboard from you), or from the **Blender Hub** desktop shortcut; on a Mac from `~/Applications`, Launchpad or Spotlight. Close it whenever you like: the agents go on, and it does not reopen on its own for 8 hours.
 
 - **Bench:** one card per job in progress with a live 3D preview, the current step, triangles, parts, the running creation time and the number of reviews. Below, **Recent**: what was finished while you were not looking, marked *New* until you open it. What you did not open yet stays for a week; what you did, for a day.
 - **History:** every model the agents ever made, newest first, with search by model, agent or file name. Each keeps its last shape in 3D, latest photo, agents, activity, creation date, total creation time and reviews. *Delete from history* removes the record, never a `.blend`. Models made before 0.15 are listed with what is known of them (date, agent and photo; not their time); `python previews.py` gives them their 3D shape from their autosaves.
@@ -367,7 +393,7 @@ Environment variables (set them in the MCP entry's `env`):
 | Variable | Default | Meaning |
 |---|---|---|
 | `BLENDER_EXE` | auto-detect | Blender executable |
-| `BLENDER_HUB_STATE` | `%LOCALAPPDATA%\blender-hub` | registry, logs, autosaves, archives, renders, history (3D copies of 2 GB at most in all: the models that rested longest lose theirs, not their record) |
+| `BLENDER_HUB_STATE` | `%LOCALAPPDATA%\blender-hub`; Mac: `~/Library/Application Support/blender-hub` | registry, logs, autosaves, archives, renders, history (3D copies of 2 GB at most in all: the models that rested longest lose theirs, not their record) |
 | `BLENDER_HUB_MAX_WINDOWS` | from the computer | cap on open windows: what fits in three quarters of the RAM (~2.4 GB each) and four fifths of the video memory (~1.3 GB each) |
 | `BLENDER_HUB_WINDOW_IDLE` | `3600` | a window saves and closes after N s with no lease, no command, no change by hand and not in front; `0` = never |
 | `BLENDER_HUB_MODULES` | — | `NAME=PATH;...` Python files preloaded into every `hub_exec` (see Shared modules) |
@@ -395,7 +421,7 @@ Environment variables (set them in the MCP entry's `env`):
 ## Testing
 ```powershell
 python tests\test_suite.py --max-workers 10 --jobs 20    # add --part core|life|window|mcp to run the parts side by side
-python tests\test_app.py                                  # or render | robust | safe | live | export | server | rig | joints | photo | scatter | sources | kits | images | paint | reviews | again | closed | which | record | history | models | files | sets | mixups | newest | apart | rounds | between | rush | beside | handover | notices | saveback | pictures | names | previews
+python tests\test_app.py                                  # or render | robust | safe | live | export | server | rig | joints | photo | scatter | sources | kits | images | paint | reviews | again | closed | which | record | history | models | files | sets | mixups | newest | apart | rounds | between | rush | beside | handover | notices | saveback | pictures | names | previews | system | macapp
 ```
 <details>
 <summary>What the tests cover</summary>

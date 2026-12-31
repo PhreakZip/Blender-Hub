@@ -31,7 +31,7 @@ import contextlib
 from history import is_generic as _is_generic, title_of as _title_of, related as _related, shorter_name as _shorter_name, work_name as _work_name, other_reading as _other_reading
 from identity import words as _words
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKER = os.path.join(HERE, "worker.py")
 sys.path.insert(0, HERE)

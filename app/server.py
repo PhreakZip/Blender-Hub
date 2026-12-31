@@ -35,7 +35,7 @@ import history  # noqa: E402
 import hub_system  # noqa: E402
 sys.path.pop(0)
 STATIC = os.path.join(HERE, "static")
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 TITLE = "Blender Hub"
 QUIET_AFTER_CLOSE_S = 8 * 3600   # the user closed the app: agents do not pop it up again for this long
 RECENT, UNSEEN = 12, 60          # finished models under the live ones: those opened already (a day), and those nobody opened yet (a week)

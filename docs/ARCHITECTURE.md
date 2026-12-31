@@ -114,6 +114,21 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
 - `BlenderHub.exe` writes its own entry for the user (`HKCU\...\Uninstall\BlenderHub`, no administrator rights) when it is installed and each time it is opened. An installer started by a Microsoft Store app writes to a private copy of the registry that Windows does not read; it notices that and says so, and the first start from the desktop makes the entry.
 - Windows runs `BlenderHub.exe --uninstall`, which asks, renames itself (a running `.exe` cannot be deleted; if that fails it is in use and nothing is touched), takes its own entry off the list and hands over to `install.py --app --uninstall`: it deletes the `.exe`, closes the window of this installation, removes the icon (only if it points to this folder) and `launcher.json`. Without a working Python the `.exe` does all of it itself, except closing the window. `hub.app_installed` is asked at every call, so running hubs change to windows at once.
 
+## Windows and macOS
+`hub_system.py` holds everything the two do differently; the hub, the worker, the app and the installer import it.
+
+| | Windows | macOS |
+|---|---|---|
+| Locks | `msvcrt.locking` | `flock` (not `lockf`: it is per process, two threads would both get it) |
+| Is this PID our Blender? | program and creation time from kernel32 | the same from `libproc`; a child that ended and was not collected counts as gone |
+| Free RAM | `GlobalMemoryStatusEx` | what no program holds, from `vm_stat`: "free" pages alone are always close to none |
+| A child that outlives the client | leaves the job of the client | `start_new_session` |
+| One path | `normcase` | lower case, one way to write accents, `/private/var` = `/var` |
+| A port that was just used | free at once | `SO_REUSEADDR`, or it is taken for half a minute |
+| Window of the app | Edge in app mode, `BlenderHub.exe` | `Blender Hub.app` |
+
+**Blender Hub.app** is `app/launcher/BlenderHub.js`, built with `osacompile` (part of macOS) and signed ad hoc on the user's Mac. It opens a window with a web view and asks `server.py --address` for the page, which starts the server when there is none. An agent's start uses `open -g`, which leaves the keyboard where it is; macOS keeps the program to one, and opened again its window comes to the front. No permission of macOS is needed for any of it. The app is installed while the bundle named in `app/launcher.json` exists: moved to the Trash it is uninstalled. The Python to use is read from `launcher.json` at each start, because the signed bundle may not change.
+
 ## Known limits (by design)
 - The history cannot tell a review by a person, or work done in Blender without the hub: neither counts.
 - Painted pictures that are not packed live beside their `.blend`; the hub puts them in when the file is opened and when something is linked or appended from it. A picture that was painted anew in the `.blend` since (packed, or saved to a file of another name) counts as it is there; packing or unpacking what it had is no painting. One whose own file was written again under the same name does not count: the kept pixels do. A Blender that has no `blend_import_post` handler gets them only at the save, and there not for what was linked and then made local, nor for all but the last copy of a picture that was appended several times.
@@ -123,4 +138,4 @@ MCP client (Claude Desktop/Code, Cursor...) --stdio--> hub.py (MCP server, state
 - Kill-by-time deadlines: `exec` uses its own `timeout`, turntable 1800 s, every other command a fixed 600 s.
 - A single autosave copy taking more than 180 s could lose the name reservation.
 - The window cap is checked before a window boots but not atomically with it: two sessions opening windows at the same instant can exceed it by one.
-- Windows only.
+- Windows and macOS on Apple Silicon. On a disk of a Mac that tells upper from lower case, two files whose names differ only in that count as one.

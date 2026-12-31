@@ -13,10 +13,11 @@ concurrency:
 env:
   PYTHONUNBUFFERED: "1"
   PYTHONIOENCODING: utf-8
+  BLENDER_HUB_MIN_FREE_MB: "500"  # 7 GB of RAM: nobody else needs it here
 jobs:
   test:
     runs-on: macos-26
-    timeout-minutes: 75
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
@@ -24,11 +25,10 @@ jobs:
           - { name: system, probe: true, parts: "system macapp server which previews" }
           - { name: suite, suite: "core life mcp", parts: "" }
           - { name: pictures, parts: "render live export photo images paint pictures scatter kits sources" }
-          - { name: motion, parts: "rig joints robust safe history record reviews names notices" }
-          - { name: work, parts: "again models closed files sets mixups newest apart rounds between rush beside handover saveback" }
+          - { name: work, parts: "rig joints robust safe history record reviews names notices again models closed files sets mixups newest apart rounds between rush beside handover saveback" }
     name: ${{ matrix.name }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Blender
         run: |
           set -e
@@ -48,7 +48,7 @@ jobs:
       - name: Suite
         if: matrix.suite
         run: |
-          bad=0; for p in ${{ matrix.suite }}; do python3 tests/ci_report.py "suite $p" python3 tests/test_suite.py --part $p --max-workers 3 --jobs 8 || bad=1; done; exit $bad
+          bad=0; for p in ${{ matrix.suite }}; do python3 tests/ci_report.py "suite $p" python3 tests/test_suite.py --part $p --max-workers 5 --jobs 10 || bad=1; done; exit $bad
       - name: Parts
         if: always() && matrix.parts != ''
         run: |

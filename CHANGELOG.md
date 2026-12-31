@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.18.0 — 2026-12-30
+- **macOS on Apple Silicon:** the hub, Blender without its window, live windows, the app and the installer (`bash install.sh --claude-desktop --test`). The app is a window of its own, built on the Mac out of a text file of this repository: **Blender Hub** in `~/Applications`. Tested on GitHub's Apple Silicon Macs at every change.
+- Nothing changes on Windows. What the two systems do differently is in one file, `hub_system.py`.
+- Notes and error messages with folders of a Mac or Linux (`/Users/...`, `~/...`) reach the app's page without the folder, as those of Windows did.
+
 ## 0.17.0 — 2026-12-26
 - **3D previews for the models made before 0.15:** `python previews.py` opens the autosaves of every model of the history that has no 3D copy, several Blenders at a time and without a window, and keeps its last shape, triangles and parts. The `.blend` files are only read. 277 models took about two minutes.
 - **The history loads at once:** the previews on the screen took up to 17 s with many finished models, now under a second. The browser put every piece on its disk before the page got it (up to 0.4 s each); and each card is drawn once, when all of it is there, not again for every piece of every card.
