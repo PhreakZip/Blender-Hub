@@ -1,0 +1,22 @@
+name: macOS
+on:
+  push:
+    branches: [mac]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Blender
+        run: |
+          set -e
+          V=5.3.1; B=blender-$V-macos-arm64.dmg; U=https://download.blender.org/release/Blender5.3
+          curl -fsSLO $U/$B; curl -fsSL $U/blender-$V.sha256 | grep " $B" | shasum -a 256 -c
+          hdiutil attach -nobrowse -quiet -mountpoint /tmp/bl $B; ditto /tmp/bl/Blender.app /Applications/Blender.app; hdiutil detach -quiet /tmp/bl
+          echo "BLENDER_EXE=/Applications/Blender.app/Contents/MacOS/Blender" >> $GITHUB_ENV
+      - name: Probe
+        run: /usr/bin/python3 tests/mac_probe.py
