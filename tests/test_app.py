@@ -5601,7 +5601,8 @@ def part_names(hub, H):
     ex(a, CUBE % "Band", agent="Olga")
     rel(a)
     c = acq("Wooden crate r2")
-    check("the second one hears that his own is there too", c["worker"] == a["worker"] and f"in {b['worker']} was made apart from this one" in str(c["continues"].get("newer")), c)
+    # one model made twice, or two of one name when the second began before the first was in the history: he hears it either way
+    check("the second one hears that his own is there too", c["worker"] == a["worker"] and any(f"in {b['worker']} {x}" in str(c["continues"].get("newer")) for x in ("was made apart from this one", "is another model of this name")), c)
     rel(c)
     for w in list(H.workers()):
         H.stop_worker(w)
