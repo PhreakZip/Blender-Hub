@@ -848,7 +848,8 @@ for rel in ('ok/Q:a.txt', 'ok/../../a.txt'):
 result = out
 """), "zip safety")
     check("zip downloads: members escaping the folder (.., sibling prefix, absolute) are refused, nothing half-extracted is kept; a good zip extracts; a file downloaded before is found again under a Store client",
-          zt and zt["result"] == ["refused"] * 4 + [True, True, True, "refused", "refused"], zt and zt["result"])
+          zt and zt["result"] == ["refused"] * 4 + [True, True, True, "accepted" if MAC else "refused", "refused"], zt and zt["result"])
+    # (Q:a.txt: another disk on Windows, a name like any other on a Mac)
     # asset libraries: network needed (skipped and reported, not failed, when offline)
     try:
         import urllib.request

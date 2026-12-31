@@ -915,6 +915,32 @@ def part_server(hub, H):
         http_(port, "GET", "/api/ping?open=1", tok)
         b = json.loads(http_(port, "GET", "/api/ping", tok)[1])["client"]
         check("a second start asks the server to stay", (a, b) == (False, True), (a, b))
+        away = dict(Sec_Fetch_Site="cross-site", Sec_Fetch_Mode="navigate", Sec_Fetch_Dest="document")
+        got = [http_(port, "GET", "/", **away)[0], http_(port, "GET", "/", **dict(away, Sec_Fetch_Mode="no-cors", Sec_Fetch_Dest="script"))[0], http_(port, "GET", "/api/ping", tok, **away)[0]]
+        check("the page can be opened from a file (a Mac without the app); nothing else from outside", got == [200, 403, 403], got)
+        kept, prefs = [], os.path.join(STATE, "app-prefs.json")
+        for i in range(6):  # the page goes on asking while the program ends: an agent works, there is news twice a second
+            stop = threading.Event()
+
+            def page():
+                rev = 0
+                while not stop.is_set():
+                    s, d, _ = http_(port, "POST", "/api/state", tok, {"since": rev, "visible": True, "watch": {}, "wait": .3 if rev else 0})
+                    if s != 200:
+                        return
+                    rev = json.loads(d)["rev"]
+            th = threading.Thread(target=page)
+            th.start()
+            time.sleep(.5 + i * .05)
+            subprocess.run([sys.executable, os.path.join(ROOT, "app", "server.py"), "--bye", "--state", STATE], timeout=20)
+            time.sleep(.05)
+            stop.set()
+            th.join()
+            time.sleep(1.2)
+            kept.append(bool(json.load(open(prefs)).get("closed_at")))
+            http_(port, "GET", "/api/ping?open=1", tok)
+        s = http_(port, "POST", "/api/state", tok, {"since": 0, "visible": True, "watch": {}, "wait": 0})[0]
+        check("closed while an agent works: it stays closed, until the user opens it", kept == [True] * 6 and s == 200, (kept, s))
         # not visible -> the worker stops being watched
         http_(port, "POST", "/api/state", tok, {"since": 0, "visible": False})
         # the Blender process goes away: the last model stays
@@ -2284,7 +2310,7 @@ i, u, p, b = N('NodeGroupInput'), N('NodeGroupOutput'), N('GeometryNodeInstanceO
 b.inputs[0].default_value = k_; L(i.outputs[0], p.inputs[0]); L(b.outputs[0], p.inputs['Instance']); L(p.outputs[0], u.inputs[0]); o.modifiers.new('g', 'NODES').node_group = g
 for x in k_.all_objects: x.location.y += 7
 """
-    for name, off in (("collections", "[setattr(c, k, True) for c in [a, *a.children_recursive] for k in ('hide_viewport', 'hide_render')]"), ("objects", "[setattr(c, k, True) for c in a.all_objects for k in ('hide_viewport', 'hide_render')]")):
+    for name, off in (("collections", "[setattr(c, k, True) for c in [a, *a.children_recursive] for k in ('hide_viewport', 'hide_render')]"), ("objects", "[setattr(c, k, True) for c in list(a.all_objects) for k in ('hide_viewport', 'hide_render')]")):
         f, told = [], []
         for how in ("[setattr(x, k, True) for x in [q] for k in ('hide_viewport', 'hide_render')]; hide('M')", off):
             new(KIT_TOOLS + "a = group('M', True); k_ = group('Kit', a); " + house + spread + "\nbpy.context.view_layer.update(); " + how)

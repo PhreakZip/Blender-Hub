@@ -382,7 +382,7 @@ class Bench:
         self.client_at = 0.0
         self.visible_until = 0.0
         self.had_client = False
-        self.bye_at = 0.0
+        self.bye_at = self.over_until = 0.0
         self.stopping = False
         self.lib = Library()
         self.scanned = 0.0
@@ -660,7 +660,9 @@ class Handler(BaseHTTPRequestHandler):
         if origin and origin != f"http://{me}":
             return False
         if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
-            return False
+            # only the empty page may be opened from elsewhere (open_window, a Mac without the app); all that it shows needs the key
+            if api or self.headers.get("Sec-Fetch-Mode") != "navigate" or self.headers.get("Sec-Fetch-Dest") != "document":
+                return False
         if api:
             got = self.headers.get("Authorization") or ""
             return secrets.compare_digest(got.encode(), f"Bearer {self.token}".encode())
@@ -679,7 +681,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path.endswith("?open=1"):  # a window is about to open on this server: stay
                 if b.stopping:
                     return self._send(503, {"error": "closing"})
-                b.client_at, b.bye_at = time.time(), 0.0
+                b.client_at, b.bye_at, b.over_until = time.time(), 0.0, 0.0
             return self._send(200, {"app": "blender-hub", "version": VERSION, "client": time.time() - b.client_at < 15})
         if len(parts) == 2 and parts[0] == "blob" and BLOB_RE.fullmatch(parts[1]):
             try:
@@ -738,6 +740,8 @@ class Handler(BaseHTTPRequestHandler):
         b = self.bench
         if self.path == "/api/state":
             now = time.time()
+            if now < b.over_until:
+                return self._send(503, {"error": "closed"})
             first = not b.had_client or b.bye_at or now - b.client_at > 30  # after a bye: it was a reload
             b.bye_at = 0.0
             b.client_at, b.had_client = now, True
@@ -796,6 +800,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, {})
         if self.path == "/api/bye":
             b.bye_at = time.time()
+            b.over_until = time.time() + 5 if req.get("end") else 0.0  # the program is ending: a last request of its page is no return
             b.client_at = time.time() - 25  # a reload comes back within seconds
             b.visible_until = 0
             b.set_want({})
@@ -1017,7 +1022,7 @@ def bye():
     import urllib.request
     a = _load(APP_FILE, {})
     if a.get("port"):
-        q = urllib.request.Request(f"http://127.0.0.1:{a['port']}/api/bye", data=b"{}", headers={"Authorization": f"Bearer {a['token']}", "Content-Type": "application/json"})
+        q = urllib.request.Request(f"http://127.0.0.1:{a['port']}/api/bye", data=b'{"end": true}', headers={"Authorization": f"Bearer {a['token']}", "Content-Type": "application/json"})
         with contextlib.suppress(OSError):
             urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q, timeout=2).close()
 
