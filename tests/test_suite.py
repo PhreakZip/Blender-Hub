@@ -19,6 +19,7 @@ import contextlib
 import base64
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+MAC = sys.platform == "darwin"
 ROOT = os.path.dirname(HERE)
 sys.path.insert(0, ROOT)
 # --part: independent pieces with their own state and ports, so they can run at the same time
@@ -832,7 +833,7 @@ fn['_extract_zip'](os.path.join(d, 'g.zip'), os.path.join(d, 'good'))
 out.append(os.path.isfile(os.path.join(d, 'good', 'ok', 'a.txt')) and not os.path.exists(os.path.join(d, 'good.part')))
 out.append(not os.path.exists(os.path.join(d, 'x')))
 # a client from the Microsoft Store: a file that exists resolves to another root than the folder it is in
-real, os.path.realpath = os.path.realpath, lambda p, **k: 'Z:' + os.path.abspath(p)[2:] if os.path.isfile(p) else os.path.abspath(p)
+real, os.path.realpath = os.path.realpath, lambda p, **k: ('Z:' + os.path.abspath(p)[2:] if os.name == 'nt' else '/private' + os.path.abspath(p)) if os.path.isfile(p) else os.path.abspath(p)
 try:
     out.append(os.path.isfile(fn['_safe_join'](os.path.join(d, 'good'), 'ok/a.txt')))
 except ValueError:
@@ -979,7 +980,7 @@ bpy.data.images.remove(img)
     def crash(name, cmd, **k):  # it dies before it could save
         if cmd != "quit":
             return call(name, cmd, **k)
-        subprocess.run(["taskkill", "/PID", str(k["_w"]["pid"]), "/F"], capture_output=True)
+        __import__("hub_system").kill(k["_w"]["pid"])
         raise ConnectionResetError(10054, "reset")
     H.call = lost
     try:
@@ -1255,7 +1256,7 @@ bpy.app.timers.register(_edit_like_user, first_interval=8.0)
     # the user closes the window (process gone, registry entry cleaned): restart keeps the window mode
     wk = H.workers().get("window1") or {}
     if wk.get("pid"):
-        subprocess.run(["taskkill", "/PID", str(wk["pid"]), "/F"], capture_output=True)
+        __import__("hub_system").kill(wk["pid"])
         time.sleep(1.5)
     H.workers(clean=True)
     rr = _safe(lambda: H.restart_worker("window1"))
@@ -1336,7 +1337,7 @@ def part_mcp():
     copy, got = os.path.join(os.environ["BLENDER_HUB_STATE"], "copy"), []
     shutil.rmtree(copy, ignore_errors=True)
     os.makedirs(os.path.join(copy, "app"))
-    for f in ("hub.py", "history.py", "blender_paths.py", os.path.join("app", "server.py")):
+    for f in ("hub.py", "hub_system.py", "history.py", "identity.py", "blender_paths.py", os.path.join("app", "server.py")):
         shutil.copyfile(os.path.join(ROOT, f), os.path.join(copy, f))
     exe, cfg = os.path.join(copy, "app", "BlenderHub.exe"), os.path.join(copy, "app", "launcher.json")
     for has, env in (("", None), ("exe", None), ("json", None), ("state", None), ("exe", "1"), ("", "0")):
@@ -1345,12 +1346,12 @@ def part_mcp():
                 os.remove(f)
         if has:
             with open(exe if has == "exe" else cfg, "w") as f:
-                f.write('{"app": true}' if has == "json" else '{"state": "x"}')
+                f.write(json.dumps({"app": True, "bundle": copy} if has == "json" else {"state": "x"}))
         e = {k: v for k, v in os.environ.items() if k != "BLENDER_HUB_GUI_DEFAULT"}
         got.append(subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hub; print(hub._gui_arg({}), hub._gui_arg({'gui': True}), hub._gui_arg({'gui': False}))",
                                    copy], capture_output=True, text=True, env=dict(e, **({"BLENDER_HUB_GUI_DEFAULT": env} if env else {}))).stdout.split())
     check("gui default: a window without the app, the background with it; the variable and gui= decide over that",
-          got == [[x, "True", "False"] for x in ("True", "False", "False", "True", "True", "False")], got)
+          got == [[x, "True", "False"] for x in ("True", "True" if MAC else "False", "False", "True", "True", "False")], got)
     check("gui: true and false, also as text",
           hubmod._gui_arg({}) is False and hubmod._gui_arg({"gui": False}) is False and hubmod._gui_arg({"gui": True}) is True
           and hubmod._gui_arg({"gui": "false"}) is False and hubmod._gui_arg({"gui": "true"}) is True)
@@ -1480,7 +1481,7 @@ bpy.data.scenes.remove(s); result = [bpy.context.scene.name == bpy.context.windo
     fallback = inst.mcp_python(os.path.join(fake_dir, "python.exe"))
     shutil.rmtree(fake_dir, ignore_errors=True)
     check("installer registers pythonw.exe, which answers initialize + tools/list over stdio; a broken pythonw falls back to python.exe",
-          reg.lower().endswith("pythonw.exe") and inst.server_entry("C:/b.exe")["command"] == reg
+          (reg == sys.executable if MAC else reg.lower().endswith("pythonw.exe")) and inst.server_entry("C:/b.exe")["command"] == reg
           and [x.get("id") for x in pw_lines] == [1, 2] and len(pw_lines[1]["result"]["tools"]) == len(hubmod.TOOLS)
           and fallback == os.path.join(fake_dir, "python.exe"), (reg, [x.get("id") for x in pw_lines], fallback))
     check("mcp: hub_assets filters are validated before reaching the worker",
@@ -1527,8 +1528,8 @@ def wrap_up():
     R["log_errors"] = logs
     H.kill_all_unsafe()
     time.sleep(1)
-    out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq blender.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace").stdout
-    R["blender_processes_end"] = out.count("blender.exe")
+    out = subprocess.run(["pgrep", "-x", "Blender"] if MAC else ["tasklist", "/FI", "IMAGENAME eq blender.exe", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace").stdout
+    R["blender_processes_end"] = len(out.split()) if MAC else out.count("blender.exe")
     R["free_mb_end"] = free_mb()
     R["finished"] = time.strftime("%Y-%m-%d %H:%M:%S")
     n_ok = sum(1 for cc in R["checks"].values() if cc["ok"])

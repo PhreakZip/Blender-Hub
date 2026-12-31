@@ -2,6 +2,7 @@
 
     pythonw app/server.py --open              # what BlenderHub.exe runs: start (or focus) the app
     pythonw app/server.py --auto --state DIR  # what the hub runs when an agent starts working
+    python  app/server.py --address           # what Blender Hub.app (Mac) asks: starts the server if needed, prints the address
     python  app/server.py --serve             # server only, prints the address (tests, any browser)
 
 It is a VIEWER. It reads the hub's registry, asks each worker for its status and its model (worker.py: live_watch /
@@ -31,10 +32,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import history  # noqa: E402
+import hub_system  # noqa: E402
 sys.path.pop(0)
 STATIC = os.path.join(HERE, "static")
 VERSION = "0.17.0"
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TITLE = "Blender Hub"
 QUIET_AFTER_CLOSE_S = 8 * 3600   # the user closed the app: agents do not pop it up again for this long
 RECENT, UNSEEN = 12, 60          # finished models under the live ones: those opened already (a day), and those nobody opened yet (a week)
@@ -83,7 +84,7 @@ def state_dir():
     """The hub's state folder. An MCP client installed from the Microsoft Store gets a private %LOCALAPPDATA%, so a
     program started from the desktop would look in the wrong place: the installer writes the real path in launcher.json."""
     d = _arg("--state") or _load(os.path.join(HERE, "launcher.json"), {}).get("state") or os.environ.get("BLENDER_HUB_STATE") \
-        or os.path.join(os.environ.get("LOCALAPPDATA", HERE), "blender-hub")
+        or hub_system.default_state_dir()
     os.makedirs(d, exist_ok=True)
     return os.path.realpath(d)
 
@@ -130,7 +131,7 @@ def _blob_path(bid):
     return os.path.join(CACHE, "blobs", bid[2:4], bid)
 
 
-FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?![ (])(?:(?!\.[A-Za-z]\w{1,5}[\s,;.)]| \((?![^()\\/]*\)[\\/]))[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
+FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w.~])~?/(?=(?:Users|private|var|tmp|Volumes|Applications|Library|opt|home)/)|(?<![:/\w.])~/|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?![ (])(?:(?!\.[A-Za-z]\w{1,5}[\s,;.)]| \((?![^()\\/]*\)[\\/]))[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
 
 
 def _no_folders(text):
@@ -805,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = False
+    allow_reuse_address = not hub_system.WINDOWS  # on Windows it would let two servers listen at one port
     request_queue_size = 64  # the page asks for many pieces at once: a full queue would make the browser wait and try again
 
     def handle_error(self, *a):  # a page that navigates away mid-answer is not an error
@@ -830,19 +831,26 @@ def _running(stay=False):
 
 def _command(pid):
     """The command line of another process of this user, or ''."""
-    k, buf = ctypes.windll.kernel32, ctypes.create_string_buffer(66000)  # a UNICODE_STRING (16 bytes) and its text
-    k.OpenProcess.restype = ctypes.c_void_p
-    h = k.OpenProcess(0x1000, False, pid)
-    if not h:
-        return ""
-    bad = ctypes.windll.ntdll.NtQueryInformationProcess(ctypes.c_void_p(h), 60, buf, ctypes.sizeof(buf), None)
-    k.CloseHandle(ctypes.c_void_p(h))
-    return "" if bad else buf.raw[16:16 + int.from_bytes(buf.raw[:2], "little")].decode("utf-16-le", "replace")
+    return hub_system.command_line(pid)
+
+
+def _bundle():
+    """Blender Hub.app, the window of the app on a Mac (built by install.py), or None."""
+    b = _load(os.path.join(HERE, "launcher.json"), {}).get("bundle")
+    return b if hub_system.MAC and b and os.path.isdir(b) else None
+
+
+def _mac_app():
+    """The process of Blender Hub.app: macOS keeps it to one, with one window."""
+    b = _bundle()
+    return [pid for pid, line in hub_system.processes() if line.startswith(os.path.join(b, "Contents", "MacOS") + "/")] if b else []
 
 
 def _app_windows():
     """The windows open_window() made for this state folder: another installation has its own, with the same title. Known by
     the profile or the key in the address: a hub under a Microsoft Store app calls the same folder by another path."""
+    if hub_system.MAC:
+        return _mac_app()
     u = ctypes.windll.user32
     path, key = os.path.join(STATE, "app-window").lower(), _load(PREFS, {}).get("token")
     found = []
@@ -866,7 +874,11 @@ def _app_windows():
 def close_windows():
     """The app is being uninstalled. Two copies of the hub can share a state folder: the window is of the one that serves it."""
     line = _command(_load(APP_FILE, {}).get("pid") or 0).lower()
-    if "server.py" in line and os.path.abspath(__file__).lower() not in line.replace("/", "\\"):
+    if "server.py" in line and os.path.abspath(__file__).lower() not in (line if hub_system.MAC else line.replace("/", "\\")):
+        return
+    if hub_system.MAC:
+        for pid in _mac_app():
+            hub_system.end(pid)
         return
     for h in _app_windows():
         ctypes.windll.user32.PostMessageW(ctypes.c_void_p(h), 0x10, None, None)  # WM_CLOSE
@@ -874,6 +886,8 @@ def close_windows():
 
 def _focus_window():
     """Brings an open app window to the front. True if there was one."""
+    if hub_system.MAC:
+        return bool(_mac_app()) and _open_mac(_bundle())
     u = ctypes.windll.user32
     found = _app_windows()
     for h in found[:1]:
@@ -908,8 +922,17 @@ def _edge():
     return shutil.which("msedge")
 
 
+def _open_mac(what, quiet=False):
+    """quiet: "open -g" leaves the keyboard where it is."""
+    return subprocess.run(["/usr/bin/open", *(["-g"] if quiet else []), what], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
 def open_window(port, token, quiet):
     url = f"http://127.0.0.1:{port}/#{token}"
+    if hub_system.MAC:  # Blender Hub.app asks for the address itself (--address); without it, the browser shows the same page
+        if not (_bundle() and _open_mac(_bundle(), quiet)):
+            _open_mac(url, quiet)
+        return
     exe = _edge()
     if not exe:  # no Edge: the default browser shows the same page
         os.startfile(url)
@@ -970,31 +993,46 @@ def serve(window, quiet=False):
                 os.remove(APP_FILE)
 
 
+def address():
+    """The address of the page, for Blender Hub.app. The server is started when there is none and goes on by itself."""
+    run = _running(stay=True)
+    if not run:
+        hub_system.leave([hub_system.quiet_python(), os.path.abspath(__file__), "--behind", "--state", STATE])
+        t0 = time.time()
+        while not run and time.time() - t0 < 20:
+            time.sleep(0.1)
+            run = _running(stay=True)
+    if not run:
+        raise RuntimeError(f"the server did not start: see app.log in {STATE}")
+    print(f"http://127.0.0.1:{run['port']}/#{run['token']}", flush=True)
+
+
 def main():
     if "--close" in sys.argv:
         return close_windows()
+    if "--address" in sys.argv:
+        return address()
     if "--serve" in sys.argv:
         return serve(window=False)
     auto = "--auto" in sys.argv
     if auto and time.time() - (_load(PREFS, {}).get("closed_at") or 0) < QUIET_AFTER_CLOSE_S:
         return
-    import msvcrt
+    behind = "--behind" in sys.argv  # the window that asked for the address is there already
     lock = open(os.path.join(STATE, "app.lock"), "a+")  # two starts at the same moment: one server
     for _ in range(100):
         try:
-            lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            hub_system.lock(lock)
             break
         except OSError:
             time.sleep(0.1)
             run = _running(stay=not auto)
             if run:
-                if not auto and not _focus_window():
+                if not auto and not behind and not _focus_window():
                     open_window(run["port"], run["token"], False)
                 return
     else:
         return
-    serve(window=True, quiet=auto)
+    serve(window=not behind, quiet=auto)
 
 
 if __name__ == "__main__":

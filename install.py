@@ -1,4 +1,4 @@
-"""Blender Hub installer (Windows).
+"""Blender Hub installer (Windows and macOS).
 
 Registers hub.py as an MCP server for Claude Desktop, Claude Code and/or Cursor, after checking
 Python, Blender and (optionally) running a smoke test. Safe to run again: it updates the entry.
@@ -16,7 +16,8 @@ Options:
     --name NAME      MCP server name (default: blender-hub)
     --module N=PATH  load a Python file into every hub_exec as `N`; repeat the flag for several
                      (install.ps1: -Module "K=a.py","L=b.py"), e.g. --module K=C:\kits\kit.py
-    --app            only (re)build app\\BlenderHub.exe, its desktop icon and its entry in Windows' list of apps
+    --app            only (re)build the app: app\\BlenderHub.exe, its desktop icon and its entry in Windows' list of apps;
+                     on a Mac, Blender Hub in ~/Applications
                      (with --uninstall: only remove them)
     --no-app         do not build the app, which is optional: without it each session opens a Blender window
                      (with --uninstall: leave it, e.g. another client still uses the hub)
@@ -40,12 +41,19 @@ import tempfile
 import subprocess
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUN = f'powershell -ExecutionPolicy Bypass -File "{os.path.join(HERE, "install.ps1")}"'  # works from any folder
+sys.path.insert(0, HERE)
+from hub_system import MAC, SUPPORT, WINDOWS, NO_WINDOW, path_key, quiet_python  # noqa: E402
+# works from any folder
+RUN = f'bash "{os.path.join(HERE, "install.sh")}"' if MAC else f'powershell -ExecutionPolicy Bypass -File "{os.path.join(HERE, "install.ps1")}"'
 HUB = os.path.join(HERE, "hub.py")
 MIN_BLENDER = (4, 2)
 TESTED_BLENDER = "5.3"
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _MCP_PYTHON = {}
+
+
+def flag(name):
+    """An option as the installer of this system writes it: -NoApp for install.ps1, --no-app for install.sh."""
+    return "--" + re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower() if MAC else "-" + name
 
 
 def _speaks_mcp(exe):
@@ -74,7 +82,7 @@ def mcp_python(base=None):
         return _MCP_PYTHON[exe]
     w = os.path.join(os.path.dirname(exe), "pythonw.exe")
     pick = exe
-    if os.name == "nt" and os.path.isfile(w):
+    if WINDOWS and os.path.isfile(w):
         if _speaks_mcp(w):
             pick = w
         else:
@@ -94,25 +102,40 @@ def fail(msg):
 
 
 # ---------------------------------------------------------------- checks
+def _apple_silicon():
+    """Also when this Python is one for Intel, which macOS translates."""
+    return subprocess.run(["/usr/sbin/sysctl", "-n", "hw.optional.arm64"], capture_output=True, text=True).stdout.strip() == "1"
+
+
 def check_platform():
-    if os.name != "nt":
-        fail("Blender Hub currently supports Windows only (it uses msvcrt file locks and kernel32 process APIs).")
-    if sys.version_info < (3, 10):
-        fail(f"Python 3.10+ is required (this is {sys.version.split()[0]}).")
+    if not WINDOWS and not MAC:
+        fail("Blender Hub supports Windows and macOS.")
+    need = (3, 9) if MAC else (3, 10)  # 3.9: the one that comes with Apple's Command Line Tools
+    if sys.version_info < need:
+        fail(f"Python {need[0]}.{need[1]}+ is required (this is {sys.version.split()[0]}).")
+    if MAC:
+        import platform
+        chip = _apple_silicon()
+        say(f"macOS {platform.mac_ver()[0]} ({'Apple Silicon' if chip else 'Intel'}) + Python {sys.version.split()[0]} ({sys.executable})", "ok")
+        if not chip:
+            say("this Mac has an Intel processor: Blender Hub is only tested on Apple Silicon", "warn")
+        kept = [d for d in ("Desktop", "Documents", "Downloads", "Library/Mobile Documents") if path_key(HERE).startswith(path_key(os.path.join(os.path.expanduser("~"), d)) + "/")]
+        if kept:
+            say(f"this folder is inside {kept[0]}: macOS asks each program for permission to read it. A folder such as ~/Blender-Hub does not have that", "warn")
+        return
     say(f"Windows + Python {sys.version.split()[0]} ({sys.executable})", "ok")
 
 
 def check_blender(path):
-    sys.path.insert(0, HERE)
-    from blender_paths import find_blender, candidates
-    exe = os.path.abspath(path) if path else find_blender()
+    from blender_paths import find_blender, candidates, executable
+    exe = os.path.abspath(executable(path)) if path else find_blender()
     if exe and os.path.basename(exe).lower().startswith("blender-launcher"):
         fail(f"{exe} is the Blender launcher; pass blender.exe from the same folder instead.")
     if not exe or not os.path.isfile(exe):
         found = candidates()
         if path:
-            fail(f"no Blender at {exe} (given with --blender)." + (f" Found on this PC: {found}" if found else ""))
-        fail("Blender not found. Install Blender 4.2+ or pass --blender \"C:\\path\\to\\blender.exe\"."
+            fail(f"no Blender at {exe} (given with --blender)." + (f" Found on this computer: {found}" if found else ""))
+        fail("Blender not found. Install Blender 4.2+ or pass " + ("--blender /path/to/Blender.app." if MAC else "--blender \"C:\\path\\to\\blender.exe\".")
              + (f" Candidates seen: {found}" if found else ""))
     try:
         out = subprocess.run([exe, "-b", "--factory-startup", "--python-expr",
@@ -128,6 +151,8 @@ def check_blender(path):
         fail(f"Blender {m.group(0).split()[-1]} is too old: 4.2+ required.")
     note = "" if f"{ver[0]}.{ver[1]}" == TESTED_BLENDER else f" (tested on {TESTED_BLENDER}; others should work)"
     say(f"Blender {m.group(0).split()[-1]} at {exe}{note}", "ok")
+    if MAC and _apple_silicon() and "arm64" not in subprocess.run(["/usr/bin/file", exe], capture_output=True, text=True).stdout:
+        say("this Blender is the one for Intel processors: it runs, but slowly. Get the Apple Silicon one from blender.org", "warn")
     return exe
 
 
@@ -176,7 +201,7 @@ def keep_env(old, entry, args):
         say("kept from the previous entry: " + ", ".join(kept), "info")
     if env.get("BLENDER_HUB_GUI_DEFAULT") == "1" and not args.windows:
         say("BLENDER_HUB_GUI_DEFAULT=1 is still set: agents open a Blender window each, also with the app. Use "
-            f"--follow-app ({RUN} -FollowApp, with your client) to work without windows and watch in the app", "warn")
+            f"--follow-app ({RUN} {flag('FollowApp')}, with your client) to work without windows and watch in the app", "warn")
     return dict(entry, env=env)
 
 
@@ -220,7 +245,13 @@ def write_mcp_json(path, name, entry, yes, remove=False, key="mcpServers", args=
     say(f"{'removed' if remove else 'wrote'} '{name}' in {path}", "ok")
 
 
+def _desktop_config():
+    return os.path.join(SUPPORT if MAC else os.environ.get("APPDATA", ""), "Claude", "claude_desktop_config.json")
+
+
 def claude_desktop_configs():
+    if MAC:
+        return [p for p in [_desktop_config()] if os.path.exists(p)]
     appdata, local = os.environ.get("APPDATA", ""), os.environ.get("LOCALAPPDATA", "")
     found = [os.path.join(appdata, "Claude", "claude_desktop_config.json")]
     found += glob.glob(os.path.join(local, "Packages", "Claude_*", "LocalCache", "Roaming", "Claude", "claude_desktop_config.json"))
@@ -238,12 +269,12 @@ def do_claude_desktop(args, entry):
             if args.uninstall:
                 say("no Claude Desktop config found: nothing to remove", "warn")
                 return
-            path = os.path.join(os.environ.get("APPDATA", ""), "Claude", "claude_desktop_config.json")
+            path = _desktop_config()
             say(f"no Claude Desktop config found; creating {path}", "warn")
         else:
             fail("several Claude Desktop configs found; choose one with --config:\n  " + "\n  ".join(cfgs))
     write_mcp_json(path, args.name, entry, args.yes, remove=args.uninstall, args=args)
-    say("quit Claude Desktop completely (tray icon -> Quit) and open it again so it "
+    say(f"quit Claude Desktop completely ({'Cmd+Q' if MAC else 'tray icon -> Quit'}) and open it again so it "
         + ("drops" if args.uninstall else "loads") + " the server", "info")
 
 
@@ -254,7 +285,8 @@ def do_cursor(args, entry):
 
 
 def do_claude_code(args, entry):
-    claude = shutil.which("claude")
+    claude = shutil.which("claude") or next((p for p in map(os.path.expanduser, ("~/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude",
+                                                                                "~/.claude/local/claude")) if MAC and os.access(p, os.X_OK)), None)
     if not args.uninstall:
         try:
             with open(os.path.join(os.path.expanduser("~"), ".claude.json"), encoding="utf-8") as f:
@@ -269,7 +301,7 @@ def do_claude_code(args, entry):
             cmd += ["-e", f"{k}={v}"]
         cmd += ["--", entry["command"], HUB]
     if not claude:
-        say("`claude` CLI not on PATH. Run this yourself:\n  " + subprocess.list2cmdline(cmd), "warn")
+        say("`claude` CLI not on PATH. Run this yourself:\n  " + (__import__("shlex").join(cmd) if MAC else subprocess.list2cmdline(cmd)), "warn")
         return
     cmd[0] = claude
     if not args.uninstall:  # idempotent: drop an old entry with the same name first
@@ -286,26 +318,43 @@ def do_claude_code(args, entry):
 DESKTOP = "$d=$env:BLENDER_HUB_DESKTOP; if(!$d){$d=[Environment]::GetFolderPath('Desktop')}; "  # the variable: only for the tests
 
 
+def _launcher(**more):
+    """app/launcher.json: what the app needs to start, and that it is installed."""
+    path, cfg = os.path.join(HERE, "app", "launcher.json"), {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        pass
+    cfg["python"] = quiet_python(mcp_python())  # the app never needs a console, whatever the MCP entry uses
+    cfg["state"] = os.environ.get("BLENDER_HUB_STATE") or _state_guess(cfg.get("state"))
+    cfg.update(more)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=1)
+    return cfg
+
+
+def _show_again(state):
+    """Closed, or removed, a moment ago: the next job shows the new app all the same."""
+    prefs = os.path.join(state, "app-prefs.json")
+    try:
+        with open(prefs, encoding="utf-8") as f:
+            p = json.load(f)
+        if p.get("closed_at"):
+            with open(prefs, "w", encoding="utf-8") as f:
+                json.dump(dict(p, closed_at=0), f)
+    except (OSError, ValueError, AttributeError):
+        pass
+
+
 def build_app(shortcut=True):
     """app\\BlenderHub.exe: compiled here with the C# compiler that ships with Windows (.NET Framework 4), so no
     binary is downloaded or stored in the repository. Without it, the shortcut starts the app with Python directly."""
+    if MAC:
+        return build_mac_app()
     app = os.path.join(HERE, "app")
     exe = os.path.join(app, "BlenderHub.exe")
-    python = mcp_python()
-    w = os.path.join(os.path.dirname(python), "pythonw.exe")  # the app never needs a console, whatever the MCP entry uses
-    cfg_path = os.path.join(app, "launcher.json")
-    cfg = {}
-    if os.path.isfile(cfg_path):
-        try:
-            with open(cfg_path, encoding="utf-8") as f:
-                cfg = json.load(f)
-        except (OSError, ValueError):
-            cfg = {}
-    cfg["python"] = w if os.path.isfile(w) else python
-    cfg["state"] = os.environ.get("BLENDER_HUB_STATE") or _state_guess(cfg.get("state"))
-    cfg["app"] = True  # the hub works without windows from now on (hub.app_installed)
-    with open(cfg_path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=1)
+    cfg = _launcher(app=True)  # the hub works without windows from now on (hub.app_installed)
     win = os.environ.get("WINDIR", r"C:\Windows")
     csc = next((p for p in (os.path.join(win, "Microsoft.NET", d, "v4.0.30319", "csc.exe") for d in ("Framework64", "Framework"))
                 if os.path.isfile(p)), None)
@@ -332,15 +381,7 @@ def build_app(shortcut=True):
         if r.returncode != 0:
             shortcut = False
             say(f"no desktop shortcut ({r.stderr.strip()[-200:]}); open {target} directly", "warn")
-    prefs = os.path.join(cfg["state"], "app-prefs.json")
-    try:  # closed, or removed, a moment ago: the next job shows the new app all the same
-        with open(prefs, encoding="utf-8") as f:
-            p = json.load(f)
-        if p.get("closed_at"):
-            with open(prefs, "w", encoding="utf-8") as f:
-                json.dump(dict(p, closed_at=0), f)
-    except (OSError, ValueError, AttributeError):
-        pass
+    _show_again(cfg["state"])
     say(f"app ready: {target}" + (" (icon 'Blender Hub' on the desktop)" if shortcut else ""), "ok")
     if not csc:
         return
@@ -349,6 +390,105 @@ def build_app(shortcut=True):
             "'Blender Hub' once from the desktop, and it also appears in Settings > Apps, where it can be uninstalled", "info")
     elif subprocess.run([exe, "--register"], creationflags=NO_WINDOW).returncode == 0:
         say("listed in Windows (Settings > Apps > Installed apps): uninstall the app there whenever you like", "ok")
+
+
+BUNDLE_ID = "io.github.phreakzip.blenderhub"
+
+
+def mac_bundle():
+    return os.path.join(os.environ.get("BLENDER_HUB_APPLICATIONS") or os.path.expanduser("~/Applications"), "Blender Hub.app")  # the variable: only for the tests
+
+
+def _bundle_home(bundle):
+    """The folder of the hub that this Blender Hub.app belongs to."""
+    try:
+        with open(os.path.join(bundle, "Contents", "Resources", "launcher.json"), encoding="utf-8") as f:
+            return json.load(f).get("home")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _tool(*cmd):
+    r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
+    if r.returncode != 0:
+        raise RuntimeError(f"{os.path.basename(cmd[0])}: {(r.stderr or r.stdout).strip()[-300:]}")
+    return r.stdout
+
+
+def build_bundle(bundle):
+    """Blender Hub.app: made here out of app/launcher/BlenderHub.js with osacompile, which comes with macOS. Nothing that was
+    downloaded, so Gatekeeper has nothing to ask. Python is read from app/launcher.json at each start: the bundle is signed
+    (for this computer only) and may not change."""
+    import plistlib
+    tmp = tempfile.mkdtemp(prefix="blender-hub-app-")
+    try:
+        new = os.path.join(tmp, "Blender Hub.app")
+        _tool("/usr/bin/osacompile", "-l", "JavaScript", "-s", "-o", new, os.path.join(HERE, "app", "launcher", "BlenderHub.js"))
+        res, plist = os.path.join(new, "Contents", "Resources"), os.path.join(new, "Contents", "Info.plist")
+        with open(os.path.join(res, "launcher.json"), "w", encoding="utf-8") as f:
+            json.dump({"home": HERE}, f)
+        with open(plist, "rb") as f:
+            d = plistlib.load(f)
+        for name in ("Assets.car", "applet.icns"):  # the picture of a script
+            if os.path.exists(os.path.join(res, name)):
+                os.remove(os.path.join(res, name))
+        shutil.copyfile(os.path.join(HERE, "app", "icon.icns"), os.path.join(res, "BlenderHub.icns"))
+        d = {k: v for k, v in d.items() if not k.endswith("UsageDescription") and k != "CFBundleIconName"}
+        d.update(CFBundleIdentifier=BUNDLE_ID, CFBundleName="Blender Hub", CFBundleDisplayName="Blender Hub", CFBundleIconFile="BlenderHub",
+                 CFBundleShortVersionString=_version(), CFBundleVersion=_version(), CFBundleAllowMixedLocalizations=True, NSHighResolutionCapable=True,
+                 NSAppTransportSecurity={"NSAllowsLocalNetworking": True})
+        with open(plist, "wb") as f:
+            plistlib.dump(d, f)
+        subprocess.run(["/usr/bin/xattr", "-cr", new], capture_output=True)  # a program of a downloaded client marks what it writes
+        _tool("/usr/bin/codesign", "--force", "--sign", "-", new)
+        subprocess.run([sys.executable, os.path.join(HERE, "app", "server.py"), "--close"], timeout=20, capture_output=True)
+        os.makedirs(os.path.dirname(bundle), exist_ok=True)
+        shutil.rmtree(bundle, ignore_errors=True)
+        shutil.move(new, bundle)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _have_app():
+    return _bundle_home(mac_bundle()) == HERE if MAC else os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe"))
+
+
+def _version():
+    with open(HUB, encoding="utf-8") as f:
+        return re.search(r'^VERSION = "([^"]+)"', f.read(), re.M).group(1)
+
+
+def build_mac_app():
+    bundle = mac_bundle()
+    cfg = _launcher()
+    try:
+        build_bundle(bundle)
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        say(f"could not build Blender Hub.app ({e}). The hub works without it: each session opens a Blender window", "warn")
+        return
+    _launcher(bundle=bundle)
+    _show_again(cfg["state"])
+    say(f"app ready: {bundle} (also in Launchpad and Spotlight). To uninstall only the app, move it to the Trash", "ok")
+
+
+def remove_mac_app():
+    try:
+        with open(os.path.join(HERE, "app", "launcher.json"), encoding="utf-8") as f:
+            bundle = json.load(f).get("bundle") or mac_bundle()
+    except (OSError, ValueError, AttributeError):
+        bundle = mac_bundle()
+    try:
+        subprocess.run([sys.executable, os.path.join(HERE, "app", "server.py"), "--close"], timeout=20, capture_output=True)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if _bundle_home(bundle) == HERE:  # another copy of the hub has its own
+        shutil.rmtree(bundle, ignore_errors=True)
+    try:
+        os.remove(os.path.join(HERE, "app", "launcher.json"))
+    except OSError:
+        pass
+    say("app removed; models, history and autosaves stay in the blender-hub state folder. From now on each job opens a Blender window "
+        "(if an entry has BLENDER_HUB_GUI_DEFAULT=0, not before you register it again with --no-app)", "ok")
 
 
 APPS_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\"
@@ -373,7 +513,7 @@ def _unregister():
     key = APPS_KEY + (os.environ.get("BLENDER_HUB_UNINSTALL_KEY") or "BlenderHub")
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
-            mine = os.path.normcase(winreg.QueryValueEx(k, "InstallLocation")[0]) == os.path.normcase(HERE)
+            mine = path_key(winreg.QueryValueEx(k, "InstallLocation")[0]) == path_key(HERE)
         if mine:
             winreg.DeleteKey(winreg.HKEY_CURRENT_USER, key)
             return not _private_registry()
@@ -392,6 +532,8 @@ def remove_app(after=0, tell=False):
     """The files built here, the app's window, the desktop icon (only if it points to this folder) and the entry in
     Windows' list of apps. Work and history are kept, and the hub opens Blender windows again (hub.app_installed).
     after: the process of BlenderHub.exe that asked for it; tell: there is no console, say it in a window."""
+    if MAC:
+        return remove_mac_app()
     app = os.path.join(HERE, "app")
     exe, tmp = os.path.join(app, "BlenderHub.exe"), os.path.join(app, "BlenderHub.tmp")
     if after:
@@ -443,6 +585,8 @@ def remove_app(after=0, tell=False):
 def _state_guess(known=None):
     """Where the hub keeps its state. Claude Desktop from the Microsoft Store has its own private %LOCALAPPDATA%;
     the hub corrects this by itself the first time an agent uses it."""
+    if MAC:
+        return known or os.path.join(SUPPORT, "blender-hub")
     local = os.environ.get("LOCALAPPDATA", "")
     seen = [p for p in [known or "", os.path.join(local, "blender-hub"),
                         *glob.glob(os.path.join(local, "Packages", "Claude_*", "LocalCache", "Local", "blender-hub"))]
@@ -552,8 +696,7 @@ def main():
         say("check only: nothing was changed", "ok")
         return
     if args.test and not args.uninstall:  # test first: register only a hub that works
-        have = os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe"))
-        smoke_test(blender, args.windows or args.no_app and not args.background and not have)
+        smoke_test(blender, args.windows or args.no_app and not args.background and not _have_app())
     did = False
     if args.claude_desktop:
         do_claude_desktop(args, entry)
@@ -570,11 +713,11 @@ def main():
         build_app()
     elif did and not args.uninstall and entry["env"].get("BLENDER_HUB_GUI_DEFAULT") == "0":
         say("BLENDER_HUB_GUI_DEFAULT=0: agents work without a window, also without the app. For a window per session without it: "
-            "run this again with -FollowApp instead of -Background (install.py: --follow-app)", "warn")
+            f"run this again with {flag('FollowApp')} instead of {flag('Background')} (install.py: --follow-app)", "warn")
     elif did and not args.uninstall and not args.windows:
         say("the app is still installed from before: agents work without windows. To go back to a Blender window per session: "
-            f"{RUN} -App -Uninstall" if os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe")) else
-            "without the app each session opens a Blender window. To add it later: " + RUN + " -App", "info")
+            f"{RUN} {flag('App')} {flag('Uninstall')}" if _have_app() else
+            f"without the app each session opens a Blender window. To add it later: {RUN} {flag('App')}", "info")
     if args.print_entry or not (did or args.test or args.uninstall):
         print(json.dumps({"mcpServers": {args.name: entry}}, indent=2))
         if not did:

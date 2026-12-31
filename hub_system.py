@@ -6,9 +6,11 @@ import ctypes
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
+import time
 import unicodedata
 
 WINDOWS = os.name == "nt"
@@ -26,14 +28,13 @@ def default_state_dir():
 
 # ---------------------------------------------------------------- paths
 def path_key(path):
-    """The same text for every way to write one path. Only text: the file need not exist."""
-    p = os.path.abspath(path)
-    return mac_key(p) if MAC else os.path.normcase(p)
+    """The same text for the ways to write one path. It still opens the same file, and the file need not exist."""
+    return mac_key(path) if MAC else os.path.normcase(path)
 
 
 def mac_key(p):
     """Disks of a Mac ignore case and how an accent is written, and /var, /tmp and /etc are links into /private."""
-    p = unicodedata.normalize("NFC", p).casefold()
+    p = unicodedata.normalize("NFC", os.fspath(p)).lower()
     return re.sub(r"^/private(?=/(?:var|tmp|etc)(?:/|$))", "", p)
 
 
@@ -60,6 +61,28 @@ else:
     def unlock(f):
         with contextlib.suppress(OSError):
             fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def locked(path, timeout, message, step=0.05):
+    """Holds the lock of this file, or raises TimeoutError(message)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    f = open(path, "a+")
+    t0 = time.time()
+    while True:
+        try:
+            lock(f)
+            break
+        except OSError:
+            if time.time() - t0 > timeout:
+                f.close()
+                raise TimeoutError(message)
+            time.sleep(step)
+    try:
+        yield
+    finally:
+        unlock(f)
+        f.close()
 
 
 # ---------------------------------------------------------------- processes
@@ -133,9 +156,38 @@ def kill(pid):
             os.kill(int(pid), signal.SIGKILL)
 
 
+def end(pid):
+    """Asks a program of the Mac to close."""
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.kill(int(pid), signal.SIGTERM)
+
+
+def processes():
+    """[(pid, command line)] of this user's programs on a Mac."""
+    out = subprocess.run(["/bin/ps", "-xww", "-o", "pid=,command="], capture_output=True, text=True, errors="replace", timeout=10).stdout
+    return [(int(a), b) for a, b in re.findall(r"^\s*(\d+) (.*)$", out, re.M)]
+
+
 def detached():
     """Arguments of Popen for a process that does not depend on this one or its console."""
     return {"creationflags": NO_WINDOW} if WINDOWS else {"start_new_session": True}
+
+
+def leave(cmd):
+    """Starts a program that goes on when the MCP client ends: not tied to its process job either, when the job allows it."""
+    for how in ([{"creationflags": NO_WINDOW | 0x01000000}, {"creationflags": NO_WINDOW}] if WINDOWS else [detached()]):
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, **how)
+            return collect(p)
+        except OSError:
+            continue
+
+
+def quiet_python(exe=None):
+    """The same Python without a console window: pythonw.exe on Windows, when there is one."""
+    exe = exe or sys.executable
+    w = os.path.join(os.path.dirname(exe), "pythonw.exe")
+    return w if WINDOWS and os.path.isfile(w) else exe
 
 
 def collect(p):
@@ -158,6 +210,13 @@ def command_line(pid):
     bad = ctypes.windll.ntdll.NtQueryInformationProcess(ctypes.c_void_p(h), 60, buf, ctypes.sizeof(buf), None)
     k.CloseHandle(ctypes.c_void_p(h))
     return "" if bad else buf.raw[16:16 + int.from_bytes(buf.raw[:2], "little")].decode("utf-16-le", "replace")
+
+
+def reuse_port(s):
+    """macOS keeps a port that was just used for half a minute; this one is ours again at once. Never on Windows: there it
+    would let two programs listen at the same port."""
+    if not WINDOWS:
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 
 
 # ---------------------------------------------------------------- memory

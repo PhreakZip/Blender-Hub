@@ -1,22 +1,55 @@
+# The hub on an Apple Silicon Mac. Every result is an annotation of the run (tests/ci_report.py).
 name: macOS
 on:
   push:
-    branches: [mac]
+    branches: [main, mac]
+    paths-ignore: ['**.md', 'docs/**']
   workflow_dispatch:
 permissions:
   contents: read
+concurrency:
+  group: mac-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  PYTHONUNBUFFERED: "1"
+  PYTHONIOENCODING: utf-8
 jobs:
-  probe:
+  test:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: system, probe: true, parts: "system macapp server which previews" }
+          - { name: suite, suite: "core life mcp", parts: "" }
+          - { name: pictures, parts: "render live export photo images paint pictures scatter kits sources" }
+          - { name: motion, parts: "rig joints robust safe history record reviews names notices" }
+          - { name: work, parts: "again models closed files sets mixups newest apart rounds between rush beside handover saveback" }
+    name: ${{ matrix.name }}
     steps:
       - uses: actions/checkout@v4
       - name: Blender
         run: |
           set -e
           V=5.3.1; B=blender-$V-macos-arm64.dmg; U=https://download.blender.org/release/Blender5.3
-          curl -fsSLO $U/$B; curl -fsSL $U/blender-$V.sha256 | grep " $B" | shasum -a 256 -c
+          curl -fsSLO --retry 5 $U/$B; curl -fsSL --retry 5 $U/blender-$V.sha256 | grep " $B" | shasum -a 256 -c
           hdiutil attach -nobrowse -quiet -mountpoint /tmp/bl $B; ditto /tmp/bl/Blender.app /Applications/Blender.app; hdiutil detach -quiet /tmp/bl
-          echo "BLENDER_EXE=/Applications/Blender.app/Contents/MacOS/Blender" >> $GITHUB_ENV
-      - name: Probe
-        run: /usr/bin/python3 tests/mac_probe.py
+      - name: What this Mac does
+        if: matrix.probe
+        continue-on-error: true
+        run: BLENDER_EXE=/Applications/Blender.app/Contents/MacOS/Blender python3 tests/mac_probe.py
+      - name: Installer
+        if: matrix.probe
+        run: |
+          python3 tests/ci_report.py "install.sh --check" bash install.sh --check
+          PATH=/usr/bin:/bin python3 tests/ci_report.py "Python of Apple" /usr/bin/python3 install.py --claude-desktop --test --yes --no-app
+          cat "$HOME/Library/Application Support/Claude/claude_desktop_config.json"
+      - name: Suite
+        if: matrix.suite
+        run: |
+          bad=0; for p in ${{ matrix.suite }}; do python3 tests/ci_report.py "suite $p" python3 tests/test_suite.py --part $p --max-workers 3 --jobs 8 || bad=1; done; exit $bad
+      - name: Parts
+        if: always() && matrix.parts != ''
+        run: |
+          bad=0; for p in ${{ matrix.parts }}; do python3 tests/ci_report.py "$p" python3 tests/test_app.py $p || bad=1; done; exit $bad

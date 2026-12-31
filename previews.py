@@ -12,6 +12,7 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -21,6 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import history  # noqa: E402
+import hub_system  # noqa: E402
+from hub_system import path_key  # noqa: E402
 
 MARK = "[preview] "
 LIMIT_S = 240  # one model
@@ -31,7 +34,7 @@ def bases(folder):
     """The other names of a folder. A client from the Microsoft Store has a private %LOCALAPPDATA%, so one folder has two paths of
     different depth, and a relative path in a file only fits the one that it was saved under."""
     out = [re.sub(r"(?i)[\\/]Packages[\\/][^\\/]+[\\/]LocalCache[\\/]Local(?=[\\/])", "", folder), os.path.realpath(folder)]
-    return [b for b in out if os.path.normcase(b) != os.path.normcase(folder)]
+    return [b for b in out if path_key(b) != path_key(folder)]
 
 
 def find_images(folder):
@@ -119,9 +122,10 @@ def missing(state, busy=()):
 
 def one(blender, state, mid, folder, config):
     env = dict(os.environ, BLENDER_USER_RESOURCES=config, PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8")  # the user's list of recent files stays as it is
-    flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if os.name == "nt" else 0
+    flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS if hub_system.WINDOWS else 0
+    nice = [] if hub_system.WINDOWS else ["/usr/bin/nice", "-n", "10"]
     try:
-        p = subprocess.run([blender, "-b", "--factory-startup", "-Y", "--python-exit-code", "3", "--python", os.path.abspath(__file__), "--", state, mid, folder],
+        p = subprocess.run([*nice, blender, "-b", "--factory-startup", "-Y", "--python-exit-code", "3", "--python", os.path.abspath(__file__), "--", state, mid, folder],
                            capture_output=True, env=env, creationflags=flags, timeout=LIMIT_S)
     except subprocess.TimeoutExpired:
         return {"error": f"took longer than {LIMIT_S} s"}
@@ -135,7 +139,16 @@ def one(blender, state, mid, folder, config):
 def state_dir():
     """As the app finds it: with a client from the Microsoft Store the folder is a private one, which the installer wrote down."""
     return os.environ.get("BLENDER_HUB_STATE") or (history.load(os.path.join(HERE, "app", "launcher.json")) or {}).get("state") \
-        or os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), "blender-hub")
+        or hub_system.default_state_dir()
+
+
+@contextlib.contextmanager
+def _folder():
+    d = tempfile.mkdtemp(prefix="blender-hub-previews-")
+    try:
+        yield d
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def main():
@@ -159,10 +172,10 @@ def main():
     from blender_paths import find_blender
     blender = find_blender()
     if not blender:
-        print("Blender was not found: set BLENDER_EXE to its blender.exe")
+        print("Blender was not found: set BLENDER_EXE to its program (blender.exe, or Blender.app on a Mac)")
         return 1
     t0, done, failed, size = time.time(), 0, [], 0
-    with tempfile.TemporaryDirectory(prefix="blender-hub-previews-", ignore_cleanup_errors=True) as config, ThreadPoolExecutor(max(1, a.jobs)) as pool:
+    with _folder() as config, ThreadPoolExecutor(max(1, a.jobs)) as pool:
         try:
             for (_, title, _), r in zip(todo, pool.map(lambda x: one(blender, state, x[0], x[2], config), todo)):
                 done += 1

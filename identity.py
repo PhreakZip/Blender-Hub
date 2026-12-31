@@ -7,6 +7,7 @@ Facts go in (lease, seen, opened, saving, saved, part); two questions come out:
 import os
 import re
 
+from hub_system import path_key
 import history as H   # clean, work_name, related, is_generic, own_names, title_of, new_id
 
 # Words of a file name that tell a stage or a place, not a model.
@@ -598,4 +599,4 @@ class Log:
 
 
 def key(path):
-    return os.path.normcase(os.path.abspath(path))
+    return path_key(os.path.abspath(path))

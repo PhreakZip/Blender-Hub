@@ -1,5 +1,5 @@
 """What a Mac really does, before the code depends on it. Run by .github/workflows/mac.yml; each result is an annotation."""
-import http.server, json, os, plistlib, shutil, subprocess, sys, tempfile, threading, time, traceback
+import json, os, subprocess, sys, time, traceback
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import hub_system as S
@@ -108,42 +108,7 @@ def blender_window():
     return next((x[5:] for x in r.splitlines() if x.startswith("PROBE")), "") or "NO RESULT " + r[-2500:]
 
 
-def native_app():
-    seen, bye = [], []
-
-    class H(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            b = b"""<title>x</title><body style="background:#a33"><script>const c=document.createElement('canvas').getContext('webgl2');
-            const say=()=>fetch('/api/say',{method:'POST',body:JSON.stringify({gl:c&&c.getParameter(c.VERSION),aniso:!!(c&&c.getExtension('EXT_texture_filter_anisotropic')),focus:document.hasFocus(),vis:document.visibilityState,w:innerWidth,lock:!!document.body.requestPointerLock,lang:navigator.language,ua:navigator.userAgent,hash:location.hash})});say();setInterval(say,1500)</script>"""
-            self.send_response(200); self.send_header("Content-Type", "text/html"); self.end_headers(); self.wfile.write(b)
-
-        def do_POST(self):
-            d = self.rfile.read(int(self.headers.get("Content-Length") or 0)); (bye if self.path == "/api/bye" else seen).append(d.decode()); self.send_response(204); self.end_headers()
-
-        def log_message(self, *a): pass
-    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H); threading.Thread(target=srv.serve_forever, daemon=True).start()
-    home = os.path.expanduser("~/Applications"); os.makedirs(home, exist_ok=True)
-    app = home + "/Blender Hub.app"; shutil.rmtree(app, ignore_errors=True)
-    R = {"compile": sh("/usr/bin/osacompile", "-l", "JavaScript", "-s", "-o", app, ROOT + "/app/launcher/BlenderHub.js")}
-    json.dump({"url": f"http://127.0.0.1:{srv.server_address[1]}/#key"}, open(app + "/Contents/Resources/launcher.json", "w"))
-    p = app + "/Contents/Info.plist"; d = plistlib.load(open(p, "rb")); R["plist"] = {k: str(v)[:60] for k, v in d.items() if "Usage" not in k}
-    d.update(CFBundleIdentifier="io.github.phreakzip.blenderhub", CFBundleName="Blender Hub", NSAppTransportSecurity={"NSAllowsLocalNetworking": True}, CFBundleAllowMixedLocalizations=True)
-    plistlib.dump(d, open(p, "wb")); R["sign"] = sh("/usr/bin/codesign", "--force", "-s", "-", app); R["resources"] = os.listdir(app + "/Contents/Resources")
-    sh("open", "-a", "TextEdit"); time.sleep(4)
-    front = lambda: sh("sh", "-c", "lsappinfo info -only name `lsappinfo front`")
-    procs = lambda: sh("pgrep", "-fl", "Blender Hub.app")
-    R["before"] = front(); R["open"] = sh("open", "-g", app); time.sleep(9); R["after_quiet"] = front(); R["quiet_page"] = seen[-1:]; R["procs"] = procs()
-    sh("open", app); time.sleep(4); R["after_open"] = front(); R["page"] = seen[-1:]; R["procs2"] = procs()
-    sh("screencapture", "-x", "/tmp/screen.png"); R["screen"] = os.path.exists("/tmp/screen.png") and os.path.getsize("/tmp/screen.png")
-    R["xattr"] = sh("xattr", "-r", app)[:200]; R["spctl"] = sh("spctl", "-a", "-vv", app)[:300]
-    pid = procs().split(" ")[0]
-    if pid.isdigit():
-        os.kill(int(pid), 15); time.sleep(2)
-    R["after_term"] = procs(); R["bye"] = bye; R["log"] = sh("sh", "-c", "log show --last 1m --predicate 'process == \"applet\"' --style compact | grep -i error | tail -5", t=60)[-600:]
-    return json.dumps(R)
-
-
 if __name__ == "__main__":
-    for f in (system, blender_background, blender_window, native_app):
+    for f in (system, blender_background, blender_window):
         if not sys.argv[1:] or f.__name__ in sys.argv[1:]:
             probe(f)

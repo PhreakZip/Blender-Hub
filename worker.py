@@ -91,6 +91,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import history as _history
     import track as _track
+    import hub_system
+    from hub_system import path_key
 finally:
     sys.path.pop(0)
 LOCK = threading.RLock()       # PARTS/AGENTS/KEYS/NOTICES/PENDING/STATUS between network and main thread
@@ -274,26 +276,8 @@ def _bind_agent(req, token):
 
 # ---------------------------------------------------------------- utilities
 def _rss_mb():
-    try:
-        from ctypes import wintypes
-
-        class PMC(ctypes.Structure):
-            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
-                        ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
-                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                        ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
-        pmc = PMC()
-        pmc.cb = ctypes.sizeof(PMC)
-        k32, psapi = ctypes.windll.kernel32, ctypes.windll.psapi
-        k32.GetCurrentProcess.restype = wintypes.HANDLE
-        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(PMC), wintypes.DWORD]
-        psapi.GetProcessMemoryInfo.restype = wintypes.BOOL
-        if not psapi.GetProcessMemoryInfo(k32.GetCurrentProcess(), ctypes.byref(pmc), pmc.cb):
-            return None, None
-        return round(pmc.WorkingSetSize / 1048576, 1), round(pmc.PeakWorkingSetSize / 1048576, 1)
-    except Exception:
-        return None, None
+    """(now, highest so far) RAM of this Blender in MB, or (None, None)."""
+    return hub_system.own_memory()
 
 
 def _owner(coll):
@@ -2324,9 +2308,9 @@ def _img_stamp(im):
     path = bpy.path.abspath(im.filepath, library=im.library)
     try:
         st = os.stat(path)
-        return (os.path.normcase(os.path.abspath(path)), st.st_mtime_ns, st.st_size)
+        return (path_key(os.path.abspath(path)), st.st_mtime_ns, st.st_size)
     except OSError:
-        return (os.path.normcase(os.path.abspath(path)), None, None)
+        return (path_key(os.path.abspath(path)), None, None)
 
 
 def _note_images():
@@ -2376,7 +2360,7 @@ def _memory_images():
 
 def _full(path):
     """Of a library: Blender writes it relative to the file and may have had it whole before."""
-    return os.path.normcase(os.path.abspath(bpy.path.abspath(path)))
+    return path_key(os.path.abspath(bpy.path.abspath(path)))
 
 
 def _own_picture(im):
@@ -3677,7 +3661,7 @@ _PATH_LOCKS = {}
 def _path_lock(path):
     """Downloads and unzips run in connection threads: two agents fetching the same asset take turns."""
     with LOCK:
-        return _PATH_LOCKS.setdefault(os.path.normcase(os.path.abspath(path)), threading.Lock())
+        return _PATH_LOCKS.setdefault(path_key(os.path.abspath(path)), threading.Lock())
 
 
 def _http_file(url, path, headers=None, timeout=120):
@@ -4256,7 +4240,7 @@ def _names_in(path):
     """The objects of a .blend. Blender does not read the file that is open here: a copy of it."""
     look = path
     try:
-        if bpy.data.filepath and os.path.normcase(os.path.abspath(bpy.data.filepath)) == os.path.normcase(path):
+        if bpy.data.filepath and path_key(os.path.abspath(bpy.data.filepath)) == path_key(path):
             look = os.path.join(tempfile.gettempdir(), f"hub-look-{os.getpid()}.blend")
             shutil.copyfile(path, look)
         with bpy.data.libraries.load(look) as (src, _):
@@ -4283,7 +4267,7 @@ def _left_behind(coll):
 
 def _keep_changed(path):
     """The file that is about to be replaced is not as this Blender last read or wrote it: somebody else's work. It stays beside it, under a name that no save uses."""
-    had = TRACK and TRACK.log.wrote.get(os.path.normcase(os.path.abspath(path)))
+    had = TRACK and TRACK.log.wrote.get(path_key(os.path.abspath(path)))
     with contextlib.suppress(OSError):
         at = os.path.getmtime(path)
         if had and at > had + 0.01:
@@ -4344,7 +4328,7 @@ def cmd_save(req):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     for x in _bring_images():
         _tell(x)
-    libs = [x for x in bpy.data.libraries if not x.users_id and os.path.normcase(os.path.abspath(bpy.path.abspath(x.filepath))) == os.path.normcase(path)]
+    libs = [x for x in bpy.data.libraries if not x.users_id and path_key(os.path.abspath(bpy.path.abspath(x.filepath))) == path_key(path)]
     kept = _images_beside(path)  # before the file: see _save_images
     for lib in libs:
         bpy.data.libraries.remove(lib)  # its objects were appended from this file, and Blender would not write it
@@ -4501,8 +4485,8 @@ def _read_mark(block):
 
 def _in_autosave(path=None):
     path = path or bpy.data.filepath
-    p = os.path.normcase(os.path.abspath(path)) if path else ""
-    return p.startswith(os.path.normcase(os.path.abspath(os.path.join(ARGS["state"], "autosave"))) + os.sep)
+    p = path_key(os.path.abspath(path)) if path else ""
+    return p.startswith(path_key(os.path.abspath(os.path.join(ARGS["state"], "autosave"))) + os.sep)
 
 
 def _new_shape(known=False):
@@ -4863,7 +4847,7 @@ def _track_end(req, resp):
     if cmd in TOUCHES_SCENE and STATUS.get("touched"):
         _observe(now, lease, agent)
     pic, base = STATUS.get("picture"), os.path.join(os.path.abspath(ARGS["state"]), "renders") + os.sep
-    if pic and os.path.normcase(os.path.abspath(pic["file"])).startswith(os.path.normcase(base)):
+    if pic and path_key(os.path.abspath(pic["file"])).startswith(path_key(base)):
         pic = {"at": pic["at"], "file": os.path.abspath(pic["file"])[len(base):].replace("\\", "/")}
         if pic not in TRACK.pics[-1:]:  # photos are rare: on disk at once
             TRACK.pics, TRACK.saved_at = TRACK.pics[-59:] + [pic], 0.0
@@ -5318,6 +5302,7 @@ def _booted(path, piece=None):
 def main():
     global RUNNING
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    hub_system.reuse_port(sock)
     try:
         sock.bind((ARGS["host"], ARGS["port"]))
     except OSError as e:
@@ -5328,7 +5313,7 @@ def main():
     sock.settimeout(0.5)
     _load_keys()  # before anything writes that file again
     d, own = os.path.split(os.path.dirname(os.path.abspath(bpy.data.filepath))) if bpy.data.filepath else ("", "")
-    if own and own != ARGS["name"] and os.path.normcase(d) == os.path.normcase(os.path.join(os.path.abspath(ARGS["state"]), "autosave")):
+    if own and own != ARGS["name"] and path_key(d) == path_key(os.path.join(os.path.abspath(ARGS["state"]), "autosave")):
         STATUS["restored"] = own  # the archive this work was opened from
     STATUS.update(file=bpy.data.filepath or None, objects=len(bpy.data.objects) if bpy.data.filepath else 0)
     threading.Thread(target=_serve, args=(sock,), daemon=True).start()  # from now on others see it: with work in it, not as a free one
@@ -5509,6 +5494,7 @@ def _redraw_views():
 
 
 def _gui_start(sock):
+    hub_system.stay_awake()
     def boot():
         # Reloading the empty scene closes the welcome screen (splash), which covered the viewport.
         # The queue is only served after that.
@@ -5620,14 +5606,7 @@ def _gui_quit():
 
 def _in_front():
     """Is the user in this Blender's window right now? Then it does not close by itself."""
-    try:
-        import ctypes
-        u, pid = ctypes.windll.user32, ctypes.c_ulong()
-        u.GetForegroundWindow.restype = ctypes.c_void_p
-        u.GetWindowThreadProcessId(ctypes.c_void_p(u.GetForegroundWindow()), ctypes.byref(pid))
-        return pid.value == os.getpid()
-    except (ImportError, AttributeError, OSError):
-        return False
+    return hub_system.in_front()
 
 
 def _loop_once(block=True):
@@ -5657,7 +5636,7 @@ def _loop_once(block=True):
                 if STATUS.get("track_error") != str(e):
                     STATUS["track_error"] = str(e)
                     print(f"[hub-worker] history: {type(e).__name__}: {e}", flush=True)
-        if ARGS["role"] == "render" and _rss_mb()[0] > RENDER_MAX_MB:  # nothing queued: give the memory back
+        if ARGS["role"] == "render" and (_rss_mb()[0] or 0) > RENDER_MAX_MB:  # nothing queued: give the memory back
             RUNNING = False
             return
         used = max(STATUS["last_activity"], STATUS.get("hand_at") or 0)

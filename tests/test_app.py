@@ -23,10 +23,11 @@ import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+MAC = sys.platform == "darwin"
 ROOT = os.path.dirname(HERE)
-PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "which", "record", "history", "models", "files", "sets", "mixups", "newest", "apart", "rounds", "between", "rush", "beside", "handover", "notices", "saveback", "pictures", "names", "previews"]
+PARTS = ["render", "robust", "safe", "live", "export", "server", "rig", "photo", "images", "joints", "scatter", "sources", "kits", "paint", "reviews", "again", "closed", "which", "record", "history", "models", "files", "sets", "mixups", "newest", "apart", "rounds", "between", "rush", "beside", "handover", "notices", "saveback", "pictures", "names", "previews", "system", "macapp"]
 PART = sys.argv[1] if len(sys.argv) > 1 else "all"
-BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701, "sets": 14941, "which": 15181, "mixups": 15421, "newest": 15661, "apart": 15901, "rounds": 16141, "rush": 16381, "between": 16621, "beside": 16861, "handover": 17341, "saveback": 17581, "notices": 17821, "names": 17101, "previews": 18301, "pictures": 18061}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
+BASE = {"render": 9101, "live": 9341, "server": 9581, "robust": 9741, "safe": 10861, "export": 11101, "rig": 11341, "photo": 11581, "images": 11821, "joints": 12061, "scatter": 12301, "sources": 12541, "kits": 12781, "paint": 13021, "reviews": 13261, "record": 13501, "history": 13741, "again": 13981, "models": 14221, "closed": 14461, "files": 14701, "sets": 14941, "which": 15181, "mixups": 15421, "newest": 15661, "apart": 15901, "rounds": 16141, "rush": 16381, "between": 16621, "beside": 16861, "handover": 17341, "saveback": 17581, "notices": 17821, "names": 17101, "previews": 18301, "system": 18541, "macapp": 18781, "pictures": 18061}.get(PART, 9101)  # hub 200 + render 20 + app 12 ports each
 STATE = os.path.join(tempfile.gettempdir(), f"blender-hub-app-test-{PART}")
 FAILED = []
 
@@ -55,7 +56,7 @@ def main():
     H = hub.Hub()
     t0 = time.time()
     try:
-        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "which": part_which, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files, "sets": part_sets, "mixups": part_mixups, "newest": part_newest, "apart": part_apart, "rounds": part_rounds, "rush": part_rush, "between": part_between, "beside": part_beside, "handover": part_handover, "saveback": part_saveback, "pictures": part_pictures, "notices": part_notices, "names": part_names, "previews": part_previews}[PART](hub, H)
+        {"render": part_render, "robust": part_robust, "safe": part_safe, "live": part_live, "export": part_export, "server": part_server, "rig": part_rig, "photo": part_photo, "images": part_images, "joints": part_joints, "scatter": part_scatter, "sources": part_sources, "kits": part_kits, "paint": part_paint, "reviews": part_reviews, "record": part_record, "which": part_which, "history": part_history, "again": part_again, "models": part_models, "closed": part_closed, "files": part_files, "sets": part_sets, "mixups": part_mixups, "newest": part_newest, "apart": part_apart, "rounds": part_rounds, "rush": part_rush, "between": part_between, "beside": part_beside, "handover": part_handover, "saveback": part_saveback, "pictures": part_pictures, "notices": part_notices, "names": part_names, "previews": part_previews, "system": part_system, "macapp": part_macapp}[PART](hub, H)
     finally:
         H.kill_all_unsafe()
     print(f"{PART}: {'FAILED ' + str(FAILED) if FAILED else 'all passed'} in {time.time() - t0:.0f}s")
@@ -202,7 +203,7 @@ def part_robust(hub, H):
     th = threading.Thread(target=lambda: box.update(r=H.call("r1", "turntable", token=t, agent="A", collection="Agent_A", shading="rendered", views=24, size=256, force=True)))
     th.start()
     time.sleep(1.2)
-    subprocess.run(["taskkill", "/PID", str(rec["pid"]), "/F"], capture_output=True)
+    __import__("hub_system").kill(rec["pid"])
     th.join(120)
     new = json.load(open(hub.RENDER_FILE))
     check("render worker killed mid-job: another one finishes the sheet", box.get("r", {}).get("ok") and new.get("pid") != rec["pid"], (box, new.get("pid")))
@@ -800,7 +801,8 @@ import os, sys
 st = sys.argv[1]; sys.argv = ['server.py', '--state', st]; sys.path.insert(0, os.environ['BH_APP'])
 import server
 os.makedirs(os.path.join(st, 'renders', 'w0'), exist_ok=True); f = os.path.join(st, 'renders', 'w0', 'a_sheet.png'); open(f, 'wb').close(); open(os.path.join(st, 'secret.png'), 'wb').close()
-os.path.realpath = lambda p, **k: 'Z:' + os.path.abspath(p)[2:] if os.path.isfile(p) else os.path.abspath(p)
+other = (lambda p: 'Z:' + p[2:]) if os.name == 'nt' else (lambda p: '/private' + p)
+os.path.realpath = lambda p, **k: other(os.path.abspath(p)) if os.path.isfile(p) else os.path.abspath(p)
 cls = next(v for v in vars(server).values() if isinstance(v, type) and hasattr(v, 'picture'))
 class Lib: items = {str(i): {'picture': {'file': x}} for i, x in enumerate(['w0/a_sheet.png', '../secret.png', os.path.join(st, 'secret.png'), 'w0/a_sheet.txt', '../renders2/a.png'])}
 print([bool(cls.picture(Lib, str(i)) and os.path.isfile(cls.picture(Lib, str(i)))) for i in range(5)])
@@ -1032,9 +1034,10 @@ def part_server(hub, H):
     # the installer, started by a program
     for n in ("a", "b"):
         open(os.path.join(STATE, n + ".py"), "w").close()
-    r = subprocess.run(["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", f"powershell -NoProfile -ExecutionPolicy Bypass -File '{ROOT}/install.ps1' -Check -Module \"K={STATE}/a.py\",\"L={STATE}/b.py\""],
+    r = subprocess.run(["bash", os.path.join(ROOT, "install.sh"), "--check", "--module", f"K={STATE}/a.py", "--module", f"L={STATE}/b.py"] if MAC else
+                       ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", f"powershell -NoProfile -ExecutionPolicy Bypass -File '{ROOT}/install.ps1' -Check -Module \"K={STATE}/a.py\",\"L={STATE}/b.py\""],
                        capture_output=True, text=True, stdin=subprocess.DEVNULL)
-    check("install.ps1 -File takes several modules", r.returncode == 0 and "not found" not in r.stdout, r.stdout[-400:])
+    check("the installer takes several modules", r.returncode == 0 and "not found" not in r.stdout, r.stdout[-400:])
     cfg = os.path.join(STATE, "client.json")
     open(cfg, "w").write("{}")
     r = subprocess.run([sys.executable, os.path.join(ROOT, "install.py"), "--claude-desktop", "--no-app", "--config", cfg], capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -1046,7 +1049,8 @@ def part_server(hub, H):
         env = json.load(open(cfg))["mcpServers"]["blender-hub"]["env"]
         got.append((env.get("BLENDER_HUB_GUI_DEFAULT"), env.get("MY_KEY"), "opens a Blender window" in r.stdout))
     check("without the app there is a window, unless somebody chose none; what the user added stays", got == [(None, "k", True), ("0", "k", False), ("1", "k", True), (None, "k", True)], got)
-    _install_and_remove()
+    if not MAC:  # there: part "macapp"
+        _install_and_remove()
 
 
 FAKE_WINDOW = """
@@ -2496,7 +2500,7 @@ np.save = bad
             break
         time.sleep(.5)
     check("a half-written image of a killed Blender is cleaned up", not os.path.exists(os.path.join(d, "images", "x.npy.tmp")))
-    subprocess.run(["taskkill", "/PID", str(H.workers()["p2"]["pid"]), "/F"], capture_output=True)
+    __import__("hub_system").kill(H.workers()["p2"]["pid"])
     H.restart_worker("p2")
     t2 = lease(H, "p2")
     n = run(H, "p2", t2, PIX.replace("('baked', 'red')", "('baked', 'red', 'late')"))
@@ -2518,8 +2522,8 @@ def part_reviews(hub, H):
     names = {a: hub._work_name(a) for a in ("Castle r2", "castle (review 3)", "Revisão 2: castle", "castle - rev. 1", "castle v2", "r2", "")}
     check("the review number is not part of the work's name; a version is", list(names.values()) == ["castle"] * 4 + ["castle v2", "", ""], names)
 
-    caps = [hub.capacity(*x) for x in ((32661, 20, 8192), (8061, 4, 0), (16261, 16, 2048), (65437, 32, 24576), (4000, 2, 0))]
-    check("the limit of Blenders follows the computer", caps == [(18, 5, 3266), (2, 1, 1500), (14, 5, 1626), (30, 15, 6543), (2, 1, 1500)], caps)
+    caps = [hub.capacity(*x) for x in ((32661, 20, 8192), (8061, 4, 0), (16261, 16, 2048), (65437, 32, 24576), (4000, 2, 0), (8192, 8, 0, 3690), (24576, 12, 0, 3690))]
+    check("the limit of Blenders follows the computer", caps == [(18, 5, 3266), (2, 1, 1500), (14, 5, 1626), (30, 15, 6543), (2, 1, 1500), (5, 1, 1500), (10, 4, 2457)], caps)
     keep, hub.MIN_FREE_MB = hub.MIN_FREE_MB, 10 ** 9
     try:
         call("hub_acquire", label="full", gui=False)
@@ -3451,7 +3455,7 @@ m.node_tree.links.new(hs.outputs[0], m.node_tree.nodes["Principled BSDF"].inputs
             break
         time.sleep(.25)
     check("a photo brings a 3D copy at once; the file it was saved to is known", os.path.exists(os.path.join(hi.folder(STATE, mid), "model.zip")) and x["files"] == ["castle.blend"], x)
-    subprocess.run(["taskkill", "/PID", str(H.workers()[a["worker"]]["pid"]), "/F"], capture_output=True)
+    __import__("hub_system").kill(H.workers()[a["worker"]]["pid"])
     H.restart_worker(a["worker"])
     after = model(a["worker"])
     check("Blender crashed: the same model, its clock did not go back", after and after["id"] == mid and after["work"]["s"] >= now["work"]["s"] - 5 and after["n"] == 0, (now, after))
@@ -5919,7 +5923,153 @@ save(W[0], 1); wipe(); bpy.ops.mesh.primitive_cube_add(); save(W[1], 0); save(W[
     check("worked on again while the tool runs: the newer shape stays", "changed" in r.get("error", "") and hi.read_manifest(state, ids[1])["tris"] == 999, r)
     os.remove(os.path.join(d, "model.zip"))
     check("worked on again and without a copy: its old autosave is not its last shape", ids[1] not in [x[0] for x in previews.missing(state)])
-    check("the two names of a folder of the Store", previews.bases(r"C:\Users\a\AppData\Local\Packages\X_1\LocalCache\Local\blender-hub\autosave\w0")[0] == r"C:\Users\a\AppData\Local\blender-hub\autosave\w0")
+    if not MAC:
+        check("the two names of a folder of the Store", previews.bases(r"C:\Users\a\AppData\Local\Packages\X_1\LocalCache\Local\blender-hub\autosave\w0")[0] == r"C:\Users\a\AppData\Local\blender-hub\autosave\w0")
+
+
+def part_system(hub, H):
+    """What Windows and macOS do differently (hub_system.py), and the rules of a Mac that need no Mac."""
+    import blender_paths as bp
+    import hub_system as S
+    import plistlib
+    me = S.identity(os.getpid())
+    check("this process: its program and when it started", me and os.path.isfile(me[0]) and me == S.identity(os.getpid()) and S.identity(0) is None, me)
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **S.detached())
+    was = S.identity(p.pid)
+    S.kill(p.pid)
+    t0 = time.time()
+    while S.identity(p.pid) and time.time() - t0 < 5:
+        time.sleep(.02)
+    check("a process that was ended is gone, also before anybody asked for its exit code", was and S.identity(p.pid) is None and p.wait(5) is not None, (was, p.returncode))
+    check("a program that is not Blender, or another one that got its number, is no worker", not hub._is_our_worker({"pid": os.getpid()}) and not S.is_blender(sys.executable)
+          and S.is_blender("/Applications/Blender.app/Contents/MacOS/Blender" if MAC else r"C:\x\blender.exe"))
+    total, free = S.memory()
+    check("RAM in MB", 2000 < free < total < 2 ** 21, (total, free))
+    check("RAM of this process", 5 < S.own_memory()[0] <= S.own_memory()[1] < 2000, S.own_memory())
+    check("the command line of a process", "test_app.py" in S.command_line(os.getpid()), S.command_line(os.getpid()))
+    f, n, most = os.path.join(STATE, "x.lock"), [], []
+
+    def one():
+        for _ in range(15):
+            with S.locked(f, 20, "locked", .001):
+                n.append(1)
+                most.append(len(n))
+                time.sleep(.002)
+                n.pop()
+    ts = [threading.Thread(target=one) for _ in range(6)]
+    [x.start() for x in ts]
+    [x.join() for x in ts]
+    code = f"import sys; sys.path.insert(0, {ROOT!r}); import hub_system as S\ntry:\n    with S.locked({f!r}, .2, 'busy'): print('in')\nexcept TimeoutError as e: print(e)"
+    other = lambda: subprocess.run([sys.executable, "-c", code], capture_output=True, text=True).stdout.strip()
+    with S.locked(f, 5, "locked"):
+        busy = other()
+    check("one at a time: threads of one process, and other processes", len(most) == 90 and max(most) == 1 and (busy, other()) == ("busy", "in"), (len(most), max(most), busy))
+    check("one path, written in several ways, on a Mac", len({S.mac_key(x) for x in ("/private/var/T/Caf\u00e9.blend", "/var/T/cafe\u0301.blend", "/VAR/t/CAF\u00c9.blend")}) == 1
+          and S.mac_key("/private/x") == "/private/x" and S.mac_key("/private/variable/a") == "/private/variable/a", S.mac_key("/private/var/T/Caf\u00e9.blend"))
+    text = """Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               10000.
+Pages active:                            200000.
+Pages wired down:                         60000.
+Pages purgeable:                           5000.
+"Translation faults":                  99999999.
+File-backed pages:                       150000.
+Anonymous pages:                         170000.
+Pages occupied by compressor:             20000.
+"""
+    check("free RAM of a Mac: what no program holds, not only the pages nobody touched", S.mac_memory(16 * 2 ** 30, text) == (16384, 16384 - 245000 * 16 // 1024), S.mac_memory(16 * 2 ** 30, text))
+    apps = os.path.join(STATE, "Applications")
+
+    def app(rel, v, bid=bp.BUNDLE_ID):
+        d = os.path.join(apps, rel, "Contents")
+        os.makedirs(os.path.join(d, "MacOS"))
+        open(os.path.join(d, "MacOS", "Blender"), "w").close()
+        with open(os.path.join(d, "Info.plist"), "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": bid, "CFBundleShortVersionString": v}, f)
+    app("Blender.app", "4.2.9")
+    app("Blender 5.3/Blender.app", "5.3.1")
+    app("Blender-4.5.app", "4.5.3 LTS")
+    app("Blender Hub.app", "9.9", "io.github.phreakzip.blenderhub")
+    got = [os.path.relpath(x, apps).replace("\\", "/").split("/Contents")[0] for x in bp.mac_apps([apps])]
+    check("Blender on a Mac: the newest first, and never Blender Hub.app", got == ["Blender 5.3/Blender.app", "Blender-4.5.app", "Blender.app"], got)
+    check("Blender.app stands for the program inside", bp.executable("/A/Blender.app/").replace("\\", "/") == "/A/Blender.app/Contents/MacOS/Blender" and bp.executable("C:/b.exe") == "C:/b.exe")
+    code = "import sys, json; sys.path.insert(0, sys.argv[1]); st = sys.argv[2]; sys.argv = ['x', '--state', st]; import server; print(json.dumps([server._no_folders(x) for x in json.loads(sys.stdin.read())]))"
+    said = ["saved in /Users/some one/proj/robot.blend, lid/base", "open('/private/var/folders/x1/T/a b/c.png')", "~/kits/sword.blend", "1/2 or a/b, see http://x.org/Users/a", "/tmp/kit/"]
+    r = subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "app"), STATE], input=json.dumps(said), capture_output=True, text=True)
+    check("the page never gets a folder of a Mac either", r.stdout and json.loads(r.stdout) == ["saved in robot.blend, lid/base", "open('c.png')", "sword.blend", said[3], "kit/"], r.stdout + r.stderr[-300:])
+
+
+def part_macapp(hub, H):
+    """Blender Hub.app of a copy of the hub: built, opened by an agent and by the user, uninstalled. In folders of its own."""
+    if not MAC:
+        return print("only on a Mac")
+    import hub_system as S
+    import plistlib
+    copy, apps, state = (os.path.join(STATE, n) for n in ("copy of the hub", "Applications", "state"))
+    shutil.copytree(ROOT, copy, ignore=shutil.ignore_patterns(".git", "__pycache__", "results", "launcher.json"))
+    os.makedirs(state)
+    app, env = os.path.join(apps, "Blender Hub.app"), dict(os.environ, BLENDER_HUB_APPLICATIONS=apps, BLENDER_HUB_STATE=state)
+    env.pop("BLENDER_HUB_APP", None)
+    sh = lambda *a, **k: subprocess.run(a, capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=120, **k)
+    server = lambda *a: sh(sys.executable, os.path.join(copy, "app", "server.py"), *a, "--state", state)
+    mine = lambda: [pid for pid, line in S.processes() if line.startswith(app)]
+    front = lambda: sh("sh", "-c", "lsappinfo info -only name `lsappinfo front`").stdout.strip()
+    gui = lambda: sh(sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hub; print(hub.gui_default())", copy).stdout.strip()
+
+    def until(f, s=25):
+        t0 = time.time()
+        while time.time() - t0 < s:
+            if f():
+                return True
+            time.sleep(.25)
+        return False
+
+    def seen():
+        a = json.load(open(os.path.join(state, "app.json"))) if os.path.exists(os.path.join(state, "app.json")) else None
+        if not a:
+            return None
+        q = __import__("urllib.request").request.Request(f"http://127.0.0.1:{a['port']}/api/ping", headers={"Authorization": f"Bearer {a['token']}"})
+        with contextlib.suppress(Exception):
+            return json.loads(__import__("urllib.request").request.urlopen(q, timeout=3).read()).get("client")
+    try:
+        before = gui()
+        r = sh("bash", os.path.join(copy, "install.sh"), "--app")
+        info = plistlib.load(open(os.path.join(app, "Contents", "Info.plist"), "rb")) if os.path.isdir(app) else {}
+        check("built and signed on this Mac, with its icon; agents work without windows from now on", r.returncode == 0 and info.get("CFBundleIdentifier") == "io.github.phreakzip.blenderhub"
+              and sh("codesign", "--verify", "--strict", app).returncode == 0 and (before, gui()) == ("True", "False"), (r.stdout + r.stderr, before, gui()))
+        check("nothing for Gatekeeper to ask", "quarantine" not in sh("xattr", "-r", app).stdout)
+        sh("open", "-a", "TextEdit")
+        time.sleep(3)
+        was = front()
+        server_p = subprocess.Popen([sys.executable, os.path.join(copy, "app", "server.py"), "--auto", "--state", state], env=env, **S.detached())
+        S.collect(server_p)
+        ok = until(seen)
+        check("an agent starts working: the app opens and shows the page", ok and len(mine()) == 1, (ok, mine(), front(), open(os.path.join(state, "app.log")).read()[-600:] if os.path.exists(os.path.join(state, "app.log")) else ""))
+        check("and the keyboard stays where it was", front() == was, (was, front()))
+        a = mine()
+        sh("open", app)
+        time.sleep(2)
+        check("opened by the user: the same window comes to the front", mine() == a and "Blender Hub" in front(), (a, mine(), front()))
+        sh("open", "-a", "TextEdit")
+        time.sleep(1)
+        server("--open")
+        time.sleep(2)
+        check("also when it is asked for from the hub", mine() == a and "Blender Hub" in front(), (mine(), front()))
+        r = sh("bash", os.path.join(copy, "install.sh"), "--app")
+        check("installed again over itself", r.returncode == 0 and os.path.isdir(app) and until(lambda: not mine(), 5), (r.stdout, mine()))
+        sh("open", app)
+        until(lambda: mine() and seen())
+        r = sh("bash", os.path.join(copy, "install.sh"), "--app", "--uninstall")
+        check("uninstalled: the window closes, the app is gone, the work stays, agents open windows again", r.returncode == 0 and not os.path.exists(app) and until(lambda: not mine(), 5)
+              and os.path.isdir(state) and gui() == "True", (r.stdout + r.stderr, mine(), gui()))
+        sh("bash", os.path.join(copy, "install.sh"), "--app")
+        shutil.rmtree(app)
+        check("moved to the Trash by the user: the same", gui() == "True")
+    finally:
+        for pid in mine():
+            S.kill(pid)
+        for pid, line in S.processes():
+            if copy in line and "server.py" in line:
+                S.kill(pid)
 
 
 def _not_in(hub, H, w):

@@ -7,8 +7,8 @@ hub_acquire / hub_lease returns; it goes into every tool call. That way several 
 in the same MCP process (the Claude Desktop case) stay separate, and a server restart
 locks nobody out: the token lives in the worker.
 
-Registry: %LOCALAPPDATA%/blender-hub/registry.json (or BLENDER_HUB_STATE), guarded by an
-msvcrt lock (Windows releases the lock by itself if the process dies).
+Registry: %LOCALAPPDATA%/blender-hub/registry.json, on a Mac ~/Library/Application Support/blender-hub (or BLENDER_HUB_STATE), guarded by an
+file lock (the system releases it by itself if the process dies). What Windows and macOS do differently is in hub_system.py.
 """
 import os
 import re
@@ -32,15 +32,15 @@ from history import is_generic as _is_generic, title_of as _title_of, related as
 from identity import words as _words
 
 VERSION = "0.17.0"
-# the hub runs without a console (pythonw.exe): console children like taskkill would each flash a window
-NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HERE = os.path.dirname(os.path.abspath(__file__))
 WORKER = os.path.join(HERE, "worker.py")
 sys.path.insert(0, HERE)
-from blender_paths import find_blender  # noqa: E402
+import hub_system  # noqa: E402
+from hub_system import path_key  # noqa: E402
+from blender_paths import executable, find_blender  # noqa: E402
 
-BLENDER = os.environ.get("BLENDER_EXE") or find_blender() or "blender"
-STATE_DIR = os.environ.get("BLENDER_HUB_STATE") or os.path.join(os.environ.get("LOCALAPPDATA", HERE), "blender-hub")
+BLENDER = executable(os.environ.get("BLENDER_EXE")) or find_blender() or "blender"
+STATE_DIR = os.environ.get("BLENDER_HUB_STATE") or hub_system.default_state_dir()
 REGISTRY = os.path.join(STATE_DIR, "registry.json")
 PORT_BASE = int(os.environ.get("BLENDER_HUB_PORT_BASE", "9881"))
 PORT_MAX = PORT_BASE + 200
@@ -57,19 +57,7 @@ GUI_DEFAULT = os.environ.get("BLENDER_HUB_GUI_DEFAULT", "").strip().lower()
 WINDOW_IDLE_S = os.environ.get("BLENDER_HUB_WINDOW_IDLE", "3600")
 def _memory():
     """(total, free) RAM in MB."""
-    import ctypes
-    from ctypes import wintypes
-
-    class MS(ctypes.Structure):
-        _fields_ = [("dwLength", wintypes.DWORD), ("dwMemoryLoad", wintypes.DWORD),
-                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
-                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
-                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
-                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
-    m = MS()
-    m.dwLength = ctypes.sizeof(MS)
-    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
-    return round(m.ullTotalPhys / 1048576), round(m.ullAvailPhys / 1048576)
+    return hub_system.memory()
 
 
 def free_mb():
@@ -77,34 +65,27 @@ def free_mb():
 
 
 def _video_mb():
-    """Memory of the largest graphics card, from its driver's registry entry; 0 = unknown."""
-    best = 0
-    with contextlib.suppress(ImportError, OSError):
-        import winreg
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}") as cards:
-            for i in range(winreg.QueryInfoKey(cards)[0]):
-                with contextlib.suppress(OSError, TypeError, ValueError):
-                    with winreg.OpenKey(cards, winreg.EnumKey(cards, i)) as card:
-                        best = max(best, int(winreg.QueryValueEx(card, "HardwareInformation.qwMemorySize")[0]) >> 20)
-    return best
+    """Memory of the largest graphics card; 0 = unknown, or a Mac (its graphics use the RAM)."""
+    return hub_system.video_mb()
 
 
 WORKER_MB, WINDOW_MB, WINDOW_VIDEO_MB = 700, 2400, 1290  # a background job with a model in it; a window after hours of work (measured)
 WINDOW_START_MB = 1100  # what a window needs to open and begin
 
 
-def capacity(total_mb, threads, video_mb):
+def capacity(total_mb, threads, video_mb, window_mb=WINDOW_MB):
     """How many Blenders this computer takes with room to spare for everything else: (jobs, windows among them, RAM that
     must stay free). A quarter of the RAM (4 GB at least), two processor threads and a fifth of the video memory are not ours."""
     ours = total_mb - max(4096, total_mb // 4)
     jobs = max(2, min(ours // WORKER_MB, threads - 2, 64))
-    windows = ours // WINDOW_MB
+    windows = ours // window_mb
     if video_mb >= 3072:  # less: a card that borrows its memory from the RAM
         windows = min(windows, int(video_mb * 0.8) // WINDOW_VIDEO_MB)
     return jobs, max(1, min(windows, jobs)), max(1500, total_mb // 10)
 
 
-_CAP = capacity(_memory()[0], os.cpu_count() or 4, _video_mb())  # each variable replaces its own number
+# on a Mac the picture of a window lies in the same RAM
+_CAP = capacity(_memory()[0], os.cpu_count() or 4, _video_mb(), WINDOW_MB + (WINDOW_VIDEO_MB if hub_system.MAC else 0))  # each variable replaces its own number
 MAX_WORKERS = int(os.environ.get("BLENDER_HUB_MAX_WORKERS") or _CAP[0])
 MAX_WINDOWS = int(os.environ.get("BLENDER_HUB_MAX_WINDOWS") or _CAP[1])
 MIN_FREE_MB = int(os.environ.get("BLENDER_HUB_MIN_FREE_MB") or _CAP[2])
@@ -136,6 +117,8 @@ def _parse_bool(v):
 def app_installed():
     """Did the installer build the app here? Asked each time: it can be added or removed while the hub runs."""
     app = os.path.join(HERE, "app")
+    if hub_system.MAC:  # Blender Hub.app lies outside of this folder: in the Trash it is uninstalled
+        return os.path.isfile(APP_SERVER) and os.path.isdir(_read_json(os.path.join(app, "launcher.json"), {}).get("bundle") or "")
     return os.path.isfile(APP_SERVER) and (os.path.isfile(os.path.join(app, "BlenderHub.exe"))
                                            or bool(_read_json(os.path.join(app, "launcher.json"), {}).get("app")))
 
@@ -150,7 +133,7 @@ def _as_opened(st, blend, named=False, where=None):
     with contextlib.suppress(OSError):
         path = os.path.abspath(blend)
         have = (st.get(where) or {}) if where else {**(st.get("saved") or {}), **((st.get("vouched") or {}) if named else {})}
-        return abs(os.path.getmtime(path) - have.get(os.path.normcase(path), 0)) < 0.01
+        return abs(os.path.getmtime(path) - have.get(path_key(path), 0)) < 0.01
     return False
 
 
@@ -172,13 +155,13 @@ def _autosave_of(blend):
     """The folder in autosave/ whose newest autosave this file is, or None."""
     if blend:
         d, f = os.path.split(os.path.abspath(blend))
-        if os.path.normcase(os.path.dirname(d)) == os.path.normcase(os.path.join(os.path.abspath(STATE_DIR), "autosave")) and (_blends(d) or [None])[-1] == f:
+        if path_key(os.path.dirname(d)) == path_key(os.path.join(os.path.abspath(STATE_DIR), "autosave")) and (_blends(d) or [None])[-1] == f:
             return os.path.basename(d)
     return None
 
 
 def _autosave_folder(path):
-    return os.path.normcase(os.path.abspath(path)).startswith(os.path.normcase(os.path.join(os.path.abspath(STATE_DIR), "autosave")) + os.sep)
+    return path_key(os.path.abspath(path)).startswith(path_key(os.path.join(os.path.abspath(STATE_DIR), "autosave")) + os.sep)
 
 
 def _mtime(path):
@@ -232,30 +215,9 @@ def _write_meta(name, **data):
 NAME_RE = re.compile(r"[A-Za-z0-9_\-]{1,32}")
 
 
-# ---------------------------------------------------------------- Windows: lock and processes
-@contextlib.contextmanager
+# ---------------------------------------------------------------- lock and processes
 def _locked(timeout=30):
-    import msvcrt
-    os.makedirs(STATE_DIR, exist_ok=True)
-    f = open(REGISTRY + ".lock", "a+")
-    t0 = time.time()
-    while True:
-        try:
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-            break
-        except OSError:
-            if time.time() - t0 > timeout:
-                f.close()
-                raise TimeoutError("registry locked")
-            time.sleep(0.02)
-    try:
-        yield
-    finally:
-        with contextlib.suppress(OSError):
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        f.close()
+    return hub_system.locked(REGISTRY + ".lock", timeout, "registry locked", 0.02)
 
 
 def _read_json(path, empty):
@@ -317,7 +279,7 @@ def _add_recycled(rec):
 
 def _write_recycled_update(rec):
     with _locked():
-        recs = [rec if os.path.normcase(r["archived"]) == os.path.normcase(rec["archived"]) else r for r in _read_recycled()]
+        recs = [rec if path_key(r["archived"]) == path_key(rec["archived"]) else r for r in _read_recycled()]
         _write_json(RECYCLED, recs)
 
 
@@ -381,34 +343,7 @@ def _archive_worker_files(name, arch):
 
 def _proc_identity(pid):
     """(executable path, creation time) of the PID, or None if it does not exist."""
-    if not pid:
-        return None
-    import ctypes
-    from ctypes import wintypes
-    k32 = ctypes.windll.kernel32
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
-    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)]
-    k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    h = k32.OpenProcess(0x1000 | 0x00100000, False, int(pid))  # QUERY_LIMITED_INFORMATION | SYNCHRONIZE
-    if not h:
-        return None
-    try:
-        code = wintypes.DWORD()
-        k32.GetExitCodeProcess(h, ctypes.byref(code))
-        if code.value != 259:  # STILL_ACTIVE
-            return None
-        buf = ctypes.create_unicode_buffer(1024)
-        size = wintypes.DWORD(1024)
-        k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size))
-        ft = [wintypes.FILETIME() for _ in range(4)]
-        k32.GetProcessTimes(h, *[ctypes.byref(x) for x in ft])
-        created = (ft[0].dwHighDateTime << 32) | ft[0].dwLowDateTime
-        return buf.value, created
-    finally:
-        k32.CloseHandle(h)
+    return hub_system.identity(pid)
 
 
 def _is_our_worker(w):
@@ -416,12 +351,13 @@ def _is_our_worker(w):
     if not ident:
         return False
     exe, created = ident
-    return os.path.basename(exe).lower() == "blender.exe" and (not w.get("created") or w["created"] == created)
+    return hub_system.is_blender(exe) and (not w.get("created") or w["created"] == created)
 
 
 def _port_free(port):
     # bind, not connect: on Windows a refused connect to localhost takes ~2 s
     with socket.socket() as s:
+        hub_system.reuse_port(s)
         try:
             s.bind(("127.0.0.1", port))
             return True
@@ -460,29 +396,8 @@ RENDER_IDLE_S = os.environ.get("BLENDER_HUB_RENDER_IDLE", "180")  # it holds ~2 
 SHARED_RENDER = os.environ.get("BLENDER_HUB_SHARED_RENDER", "1").strip().lower() not in _FALSE
 
 
-@contextlib.contextmanager
 def _file_lock(path, timeout=60):
-    import msvcrt
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    f = open(path, "a+")
-    t0 = time.time()
-    while True:
-        try:
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-            break
-        except OSError:
-            if time.time() - t0 > timeout:
-                f.close()
-                raise TimeoutError(f"locked: {path}")
-            time.sleep(0.05)
-    try:
-        yield
-    finally:
-        with contextlib.suppress(OSError):
-            f.seek(0)
-            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-        f.close()
+    return hub_system.locked(path, timeout, f"locked: {path}")
 
 
 def _render_alive(rec):
@@ -544,7 +459,7 @@ def _render_job(rec, job):
 
 def _kill_render(rec):
     if rec and _is_our_worker(rec):
-        subprocess.run(["taskkill", "/PID", str(rec["pid"]), "/F"], capture_output=True, creationflags=NO_WINDOW)
+        hub_system.kill(rec["pid"])
 
 
 def ensure_render():
@@ -571,7 +486,8 @@ def ensure_render():
                 p = subprocess.Popen([BLENDER, "-b", "--factory-startup", "--python", WORKER, "--", "--port", str(port),
                                       "--name", "_render", "--secret", secret, "--role", "render", "--autosave", "0",
                                       "--idle", RENDER_IDLE_S, "--state", STATE_DIR],
-                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, creationflags=NO_WINDOW)
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **hub_system.detached())
+            hub_system.collect(p)
             ident = _proc_identity(p.pid)
             rec = {"port": port, "secret": secret, "pid": p.pid, "created": ident[1] if ident else None}
             t0 = time.time()
@@ -596,11 +512,10 @@ def _tell_launcher():
     path = os.path.join(HERE, "app", "launcher.json")
     cur = _read_json(path, {})
     real = os.path.dirname(os.path.realpath(REGISTRY))  # a file: a folder alone may resolve to the public path
-    if os.path.normcase(real).startswith(os.path.normcase(os.path.realpath(tempfile.gettempdir()))):
+    if path_key(real).startswith(path_key(os.path.realpath(tempfile.gettempdir()))):
         return  # tests and the installer's smoke test: not the user's hub
     if not os.path.isfile(cur.get("python") or ""):  # not there, or a Python that was removed or updated: BlenderHub.exe could not start
-        w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-        cur.update(python=w if os.path.isfile(w) else sys.executable, state=None)
+        cur.update(python=hub_system.quiet_python(), state=None)
     if os.path.isfile(REGISTRY) and os.path.isfile(APP_SERVER) and cur.get("state") != real:
         _write_json(path, {**cur, "state": real})
 
@@ -613,16 +528,7 @@ def open_app():
 
     def go():
         with contextlib.suppress(Exception):
-            w = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
-            cmd = [w if os.path.isfile(w) else sys.executable, APP_SERVER, "--auto", "--state", STATE_DIR]
-            breakaway = 0x01000000  # not tied to the MCP client's process job, when the job allows it
-            for flags in (NO_WINDOW | breakaway, NO_WINDOW):
-                try:
-                    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                     creationflags=flags, close_fds=True)
-                    return
-                except OSError:
-                    continue
+            hub_system.leave([hub_system.quiet_python(), APP_SERVER, "--auto", "--state", STATE_DIR])
     threading.Thread(target=go, daemon=True).start()
 
 
@@ -669,7 +575,7 @@ class _State:
     def in_it(self, other):
         """Was the other one opened from a file that was saved here, and nothing done here since that version?"""
         path, at = other.st.get("began") or (None, 0)  # and when that version was written
-        return self.did <= at + 0.01 and any(os.path.normcase(p) == path for p in self.st.get("wrote") or {})
+        return self.did <= at + 0.01 and any(path_key(p) == path for p in self.st.get("wrote") or {})
 
     def files(self):
         """What the files of this work are called; not the one it was only opened from."""
@@ -681,7 +587,7 @@ class _State:
     def way(self):
         """How to open it when it was closed long ago: by its own file, while that has all of it."""
         for p, t in (self.st.get("wrote") or {}).items():
-            k = os.path.normcase(p)
+            k = path_key(p)
             if k in (self.st.get("saved") or {}) and (self.exported.get(k) or (0, True))[1] and t >= self.when - 0.01 and abs(_mtime(p) - t) < 0.01 and not _autosave_folder(p):
                 return f"hub_acquire(blend={p!r})".replace("\\\\", "/")
         return self.how
@@ -768,7 +674,7 @@ class Hub:
                 raise RuntimeError(f"{name} was just created by another process")
             if st.get("name") != name:
                 raise RuntimeError(f"port of {name} answers as {st.get('name')}")
-            if blend and os.path.normcase(st.get("file") or "") != os.path.normcase(blend):
+            if blend and path_key(st.get("file") or "") != path_key(blend):
                 raise RuntimeError(f"{name} is already running with another file: {st.get('file')}")
             return dict(cur, reused=True)
         for attempt in range(5):
@@ -796,7 +702,7 @@ class Hub:
             # in autosave/<name> and keys/<name>.json goes into an archive BEFORE booting, otherwise the autosave
             # rotation and the "fresh keys" step would delete the work. Restarting from its own autosave does not archive.
             own_dir = os.path.join(STATE_DIR, "autosave", name)
-            from_own = bool(blend) and os.path.normcase(os.path.dirname(blend)) == os.path.normcase(own_dir)
+            from_own = bool(blend) and path_key(os.path.dirname(blend)) == path_key(own_dir)
             if not from_own and (_blends(own_dir) or (not keep_keys and os.path.exists(keys_path))):
                 arch = os.path.join(STATE_DIR, "autosave", f"{name}-{time.strftime('%Y%m%d-%H%M%S')}")
                 try:
@@ -829,10 +735,11 @@ class Hub:
                 "--keep", "20"]
             with open(log_path, "w", encoding="utf-8", errors="replace") as log:
                 # stdin=DEVNULL: Blender must not inherit (and steal) the MCP stdio
-                # NO_WINDOW in both modes: blender.exe is a console program, and with the hub running as
+                # no console in both modes: blender.exe is a console program, and with the hub running as
                 # pythonw.exe a window worker would otherwise get its own empty console (the Blender window is unaffected)
                 p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                     creationflags=NO_WINDOW)
+                                     **hub_system.detached())
+            hub_system.collect(p)
             ident = _proc_identity(p.pid)
             with _locked():
                 reg = _read_reg()
@@ -909,7 +816,7 @@ class Hub:
         while time.time() - t0 < 15 and _is_our_worker(w):
             time.sleep(0.1)
         if _is_our_worker(w):  # accepted the quit but did not exit: identity checked before killing
-            subprocess.run(["taskkill", "/PID", str(w["pid"]), "/F"], capture_output=True, creationflags=NO_WINDOW)
+            hub_system.kill(w["pid"])
         with _locked():
             reg = _read_reg()
             if reg.get(name, {}).get("pid") == w["pid"]:
@@ -930,7 +837,7 @@ class Hub:
                 if c:
                     c.close()
             if _is_our_worker(w):
-                subprocess.run(["taskkill", "/PID", str(w["pid"]), "/F"], capture_output=True, creationflags=NO_WINDOW)
+                hub_system.kill(w["pid"])
         with _locked():
             _write_reg({})
         with contextlib.suppress(Exception):
@@ -988,7 +895,7 @@ class Hub:
                                   f"its deadline by > {grace:.0f}s (overdue {overdue}s)")
         if not _is_our_worker(w):
             raise RuntimeError("the registry PID is not the worker (not killing)")
-        subprocess.run(["taskkill", "/PID", str(w["pid"]), "/F"], capture_output=True, creationflags=NO_WINDOW)
+        hub_system.kill(w["pid"])
         t0 = time.time()
         while time.time() - t0 < 10 and _is_our_worker(w):
             time.sleep(0.1)
@@ -1213,13 +1120,13 @@ class Hub:
             if not hint and not blend:  # two people asked for the same thing
                 other = max((s for s in akin if s.same and s.worked and (s.mid != best.mid or not s.base and not best.base and s.st.get("restored") != best.name and not s.in_it(best)) and s.name not in before and now - s.at < 86400), key=lambda s: s.rank, default=None)
                 if other:
-                    file = next((p.replace("\\", "/") for p, t in reversed(list((other.st.get("wrote") or {}).items())) if abs(_mtime(p) - t) < 0.01 and os.path.normcase(p) in (other.st.get("saved") or {})), None)  # still what it wrote
+                    file = next((p.replace("\\", "/") for p, t in reversed(list((other.st.get("wrote") or {}).items())) if abs(_mtime(p) - t) < 0.01 and path_key(p) in (other.st.get("saved") or {})), None)  # still what it wrote
                     hint = told(other, ("is another model of this name" if other.mid != best.mid else "was made apart from this one" + ", later" * (other.when > best.when)) + (f" ({file})" if file else ""))
             part = next((s for s in states if s is not best and (s.gave(best) or (0, True))[1] is False), None)
             hint = hint or part and told(part, f"is what {os.path.basename(best.base[0])} was exported from, and has more than that file")
         if want and not blend and best.files() and want not in best.files() and _work_name(best.last)[:150] != want:  # it went on as a variant ("ruby axe"): the file of that name is older, and not what is here
             by, here = best.st.get("named") or {}, next(iter(best.files().values()))
-            own_file = next((p for p, _ in sorted((best.st.get("wrote") or {}).items(), key=lambda x: x[1], reverse=True) if want in (_work_name(_stem(p)), _work_name(by.get(p) or "")[:150]) and os.path.normcase(p) not in best.st["saved"] and os.path.exists(p) and not _autosave_folder(p)), None)
+            own_file = next((p for p, _ in sorted((best.st.get("wrote") or {}).items(), key=lambda x: x[1], reverse=True) if want in (_work_name(_stem(p)), _work_name(by.get(p) or "")[:150]) and path_key(p) not in best.st["saved"] and os.path.exists(p) and not _autosave_folder(p)), None)
             if own_file and _parts(here) - _parts(own_file) - _parts(want):  # golem_textured.blend is a step of the golem
                 own_file = own_file.replace("\\", "/")
                 best.file_of = f"{_title_of(label)!r} itself is {own_file}, this is {here}: hub_acquire(blend={own_file!r}) opens the first"
@@ -1359,10 +1266,10 @@ class Hub:
     def _closed(self, is_same, booting=()):
         """Work in Blenders that are closed. booting: names that do not answer yet; somebody may be opening this very work there."""
         with _moving():
-            alive, recs, found = self.workers(), {os.path.normcase(os.path.abspath(r["archived"])): r for r in _read_recycled()}, []
+            alive, recs, found = self.workers(), {path_key(os.path.abspath(r["archived"])): r for r in _read_recycled()}, []
             with contextlib.suppress(OSError):
                 for d in os.scandir(os.path.join(STATE_DIR, "autosave")):
-                    rec = recs.get(os.path.normcase(os.path.abspath(d.path)))
+                    rec = recs.get(path_key(os.path.abspath(d.path)))
                     if d.name in alive and d.name not in booting:
                         continue
                     with contextlib.suppress(OSError, ValueError, AttributeError):
@@ -1539,8 +1446,8 @@ class Hub:
         Agents resume as usual: hub_lease (shared) + agent_key.
         """
         archive = os.path.abspath(archive if os.path.dirname(str(archive)) else os.path.join(STATE_DIR, "autosave", str(archive)))
-        known = {os.path.normcase(os.path.abspath(r["archived"])) for r in _read_recycled()}
-        if os.path.normcase(archive) not in known or not os.path.isdir(archive):
+        known = {path_key(os.path.abspath(r["archived"])) for r in _read_recycled()}
+        if path_key(archive) not in known or not os.path.isdir(archive):
             raise ValueError(f"is not a registered recycle archive (hub_list_archives): {archive}")
         files = sorted(glob.glob(os.path.join(archive, "*.blend")))
         if not files:
@@ -1552,7 +1459,7 @@ class Hub:
         keys_src = os.path.join(archive, "keys.json")
         if name in self.workers(clean=True):
             raise RuntimeError(f"worker {name} already exists: choose another name")
-        rec = next((r for r in _read_recycled() if os.path.normcase(r["archived"]) == os.path.normcase(archive)), {})
+        rec = next((r for r in _read_recycled() if path_key(r["archived"]) == path_key(archive)), {})
         own_dir = os.path.join(STATE_DIR, "autosave", name)
         if rec.get("restored_as") == name and (_blends(own_dir) or os.path.exists(os.path.join(STATE_DIR, "keys", f"{name}.json"))):
             # already restored under this name and the restored worker has a life of its own (newer autosave/keys)
@@ -1566,7 +1473,7 @@ class Hub:
         w = self.start_worker(name, blend=files[-1], limit=MAX_WORKERS, check_ram=check_ram, keep_keys=False,
                               keys_from=keys_src, gui=bool(gui))
         for r in _read_recycled():
-            if os.path.normcase(r["archived"]) == os.path.normcase(archive):
+            if path_key(r["archived"]) == path_key(archive):
                 r["restored_as"] = name
                 _write_recycled_update(r)
         return dict(w, restored_from=files[-1], keys=os.path.exists(keys_src))
@@ -1665,7 +1572,7 @@ class Hub:
                 at = os.path.dirname(path) if path and was != name else w.get("recycled_from")
                 at = at if at and _blends(at) else None
                 rec = next((x for x in reversed(_read_recycled())
-                            if at and os.path.normcase(x["archived"]) == os.path.normcase(at)), None)
+                            if at and path_key(x["archived"]) == path_key(at)), None)
                 if was and was != name and (was in self.workers() or not rec or rec.get("reason")):
                     where = (f"is open again as {was}" if was in self.workers() else
                              f"is saved in {at}: hub_acquire with the same label opens it" + (f", or hub_restore_archive({at!r})" if rec else ""))
