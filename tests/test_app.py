@@ -5996,9 +5996,40 @@ Pages occupied by compressor:             20000.
     check("Blender on a Mac: the newest first, and never Blender Hub.app", got == ["Blender 5.3/Blender.app", "Blender-4.5.app", "Blender.app"], got)
     check("Blender.app stands for the program inside", bp.executable("/A/Blender.app/").replace("\\", "/") == "/A/Blender.app/Contents/MacOS/Blender" and bp.executable("C:/b.exe") == "C:/b.exe")
     code = "import sys, json; sys.path.insert(0, sys.argv[1]); st = sys.argv[2]; sys.argv = ['x', '--state', st]; import server; print(json.dumps([server._no_folders(x) for x in json.loads(sys.stdin.read())]))"
-    said = ["saved in /Users/some one/proj/robot.blend, lid/base", "open('/private/var/folders/x1/T/a b/c.png')", "~/kits/sword.blend", "1/2 or a/b, see http://x.org/Users/a", "/tmp/kit/"]
+    _own_bundle()
+    said = ["saved in /Users/some one/proj/robot.blend, lid/base", "open('/private/var/folders/x1/T/a b/c.png')", "~/kits/sword.blend", "1/2 or a/b, see http://x.org/Users/a", "/tmp/kit/", "saved:/Users/bob/secret/robot.blend", "file:///Users/bob/secret/robot.blend", "http://localhost:8080/Users/x"]
     r = subprocess.run([sys.executable, "-c", code, os.path.join(ROOT, "app"), STATE], input=json.dumps(said), capture_output=True, text=True)
-    check("the page never gets a folder of a Mac either", r.stdout and json.loads(r.stdout) == ["saved in robot.blend, lid/base", "open('c.png')", "sword.blend", said[3], "kit/"], r.stdout + r.stderr[-300:])
+    check("the page never gets a folder of a Mac either", r.stdout and json.loads(r.stdout) == ["saved in robot.blend, lid/base", "open('c.png')", "sword.blend", said[3], "kit/", "saved:robot.blend", "file://robot.blend", said[7]], r.stdout + r.stderr[-300:])
+
+
+def _own_bundle():
+    """Which Blender Hub.app may be replaced or removed. With files only: no Mac needed."""
+    import install as I
+    import plistlib
+    at = os.path.join(STATE, "bundles")
+
+    def make(name, home, bid=I.BUNDLE_ID):
+        d = os.path.join(at, name, "Contents")
+        os.makedirs(os.path.join(d, "Resources"))
+        with open(os.path.join(d, "Info.plist"), "wb") as f:
+            plistlib.dump({"CFBundleIdentifier": bid}, f)
+        if home:
+            json.dump({"home": home}, open(os.path.join(d, "Resources", "launcher.json"), "w"))
+        return os.path.join(at, name)
+    other = os.path.join(STATE, "another hub")
+    os.makedirs(other)
+    open(os.path.join(other, "hub.py"), "w").close()
+    keep, I.path_key = I.path_key, lambda p: p.lower()  # as a disk of a Mac
+    got = [I._is_ours(x) for x in (make("a", I.HERE), make("b", I.HERE.swapcase()), make("c", os.path.join(STATE, "moved away")), make("d", other), make("e", None, "org.somebody.else"), os.path.join(at, "none"))]
+    I.path_key = keep
+    check("a Blender Hub.app is ours when it is of this folder, however it is written, or of one that is gone", got == [True, True, True, False, False, False], got)
+    foreign = make("f", None, "org.somebody.else")
+    try:
+        I.build_bundle(foreign)
+        said = "replaced"
+    except RuntimeError as e:
+        said = str(e)
+    check("another program with the same name is never replaced", "another program" in said and os.path.isfile(os.path.join(foreign, "Contents", "Info.plist")), said)
 
 
 def part_macapp(hub, H):
@@ -6034,6 +6065,9 @@ def part_macapp(hub, H):
         with contextlib.suppress(Exception):
             return json.loads(__import__("urllib.request").request.urlopen(q, timeout=3).read()).get("client")
     try:
+        w = H.start_worker("m1")
+        line = S.command_line(w["pid"])
+        check("the secret of a worker is on no command line, which other accounts could read, and its file is gone", "--secret-file" in line and w["secret"] not in line and not glob.glob(os.path.join(STATE, "start-*")), line)
         before = gui()
         r = sh("bash", os.path.join(copy, "install.sh"), "--app")
         info = plistlib.load(open(os.path.join(app, "Contents", "Info.plist"), "rb")) if os.path.isdir(app) else {}
@@ -6057,6 +6091,25 @@ def part_macapp(hub, H):
         server("--open")
         time.sleep(2)
         check("also when it is asked for from the hub", mine() == a and "Blender Hub" in front(), (mine(), front()))
+        closed = lambda: (json.load(open(os.path.join(state, "app-prefs.json"))).get("closed_at") or 0) > time.time() - 60
+        for how, quit_ in (("Cmd+Q", ["osascript", "-e", 'quit app id "io.github.phreakzip.blenderhub"']),
+                           ("its close button", ["osascript", "-l", "JavaScript", "-e", """ObjC.import('ApplicationServices'); const app = $.AXUIElementCreateApplication(%d), w = Ref(), b = Ref();
+const e = [$.AXUIElementCopyAttributeValue(app, $('AXWindows'), w)]; const win = ObjC.castRefToObject(w[0]).objectAtIndex(0); e.push($.AXUIElementCopyAttributeValue(win, $('AXCloseButton'), b)); e.push($.AXUIElementPerformAction(b[0], $('AXPress'))); e.join()"""])):
+            if not mine():
+                sh("open", app)
+                until(lambda: mine() and seen())
+            r = sh(*[x % mine()[0] if "%d" in x else x for x in quit_])
+            gone = until(lambda: not mine(), 8)
+            if not gone and "AX" in quit_[-1]:
+                print("the close button could not be pressed here (no permission):", r.stdout[-200:], r.stderr[-200:])
+                continue
+            check(f"closed with {how}: agents do not open it again for hours", gone and until(closed, 8), (gone, r.stdout + r.stderr, open(os.path.join(state, "app-prefs.json")).read()))
+            until(lambda: not os.path.exists(os.path.join(state, "app.json")), 8)
+            server("--auto")
+            time.sleep(2)
+            check(f"closed with {how}: an agent that starts now opens nothing", not mine(), mine())
+        sh("open", app)
+        check("but the user can", until(lambda: mine() and seen()), mine())
         r = sh("bash", os.path.join(copy, "install.sh"), "--app")
         check("installed again over itself", r.returncode == 0 and os.path.isdir(app) and until(lambda: not mine(), 5), (r.stdout, mine()))
         sh("open", app)

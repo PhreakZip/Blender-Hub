@@ -85,7 +85,7 @@ def state_dir():
     program started from the desktop would look in the wrong place: the installer writes the real path in launcher.json."""
     d = _arg("--state") or _load(os.path.join(HERE, "launcher.json"), {}).get("state") or os.environ.get("BLENDER_HUB_STATE") \
         or hub_system.default_state_dir()
-    os.makedirs(d, exist_ok=True)
+    hub_system.private(d)
     return os.path.realpath(d)
 
 
@@ -131,7 +131,7 @@ def _blob_path(bid):
     return os.path.join(CACHE, "blobs", bid[2:4], bid)
 
 
-FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?<![:/\w.~])~?/(?=(?:Users|private|var|tmp|Volumes|Applications|Library|opt|home)/)|(?<![:/\w.])~/|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?![ (])(?:(?!\.[A-Za-z]\w{1,5}[\s,;.)]| \((?![^()\\/]*\)[\\/]))[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
+FOLDER_RE = re.compile(r"""(?:\b[A-Za-z]:[\\/]+|(?:(?<=file://)|(?<![/\w.~]))~?/(?=(?:Users|private|var|tmp|Volumes|Applications|Library|opt|home)/)|(?<![/\w.])~/|(?<![:/\w])//(?=[^\s/])|\\\\(?=[^\s\\]))(?:(?![ (])(?:(?!\.[A-Za-z]\w{1,5}[\s,;.)]| \((?![^()\\/]*\)[\\/]))[^'"<>|*?:\r\n\\/])+[\\/]+)+(?=(\Z|[\s'",;)])?)""")
 
 
 def _no_folders(text):
@@ -931,7 +931,12 @@ def open_window(port, token, quiet):
     url = f"http://127.0.0.1:{port}/#{token}"
     if hub_system.MAC:  # Blender Hub.app asks for the address itself (--address); without it, the browser shows the same page
         if not (_bundle() and _open_mac(_bundle(), quiet)):
-            _open_mac(url, quiet)
+            page = os.path.join(STATE, "app-open.html")  # not the address itself: every account of a Mac can read command lines, and it has the key
+            with contextlib.suppress(OSError):
+                os.remove(page)
+            with open(os.open(page, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as f:
+                f.write(f"<!doctype html><title>{TITLE}</title><script>location.replace({json.dumps(url)})</script>")
+            _open_mac(page, quiet)
         return
     exe = _edge()
     if not exe:  # no Edge: the default browser shows the same page
@@ -1007,9 +1012,21 @@ def address():
     print(f"http://127.0.0.1:{run['port']}/#{run['token']}", flush=True)
 
 
+def bye():
+    """Blender Hub.app was closed by the user: its page cannot be trusted to say so when the program ends."""
+    import urllib.request
+    a = _load(APP_FILE, {})
+    if a.get("port"):
+        q = urllib.request.Request(f"http://127.0.0.1:{a['port']}/api/bye", data=b"{}", headers={"Authorization": f"Bearer {a['token']}", "Content-Type": "application/json"})
+        with contextlib.suppress(OSError):
+            urllib.request.build_opener(urllib.request.ProxyHandler({})).open(q, timeout=2).close()
+
+
 def main():
     if "--close" in sys.argv:
         return close_windows()
+    if "--bye" in sys.argv:
+        return bye()
     if "--address" in sys.argv:
         return address()
     if "--serve" in sys.argv:

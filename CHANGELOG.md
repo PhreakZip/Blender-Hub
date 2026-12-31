@@ -2,7 +2,7 @@
 
 ## 0.18.0 — 2026-12-30
 - **macOS on Apple Silicon:** the hub, Blender without its window, live windows, the app and the installer (`bash install.sh --claude-desktop --test`). The app is a window of its own, built on the Mac out of a text file of this repository: **Blender Hub** in `~/Applications`. Tested on GitHub's Apple Silicon Macs at every change.
-- Nothing changes on Windows. What the two systems do differently is in one file, `hub_system.py`.
+- Nothing else changes on Windows. What the two systems do differently is in one file, `hub_system.py`.
 - Notes and error messages with folders of a Mac or Linux (`/Users/...`, `~/...`) reach the app's page without the folder, as those of Windows did.
 
 ## 0.17.0 — 2026-12-26

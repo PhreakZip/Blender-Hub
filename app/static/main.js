@@ -490,15 +490,15 @@ $('#find').oninput = e => { S.find = e.target.value; partsKey = null; render(); 
 $('#showall').onclick = () => { S.hidden.clear(); S.only = null; upd(); };
 $('#big').onclick = () => $('#big').close();
 cam.onPick = (ray, clicks) => { const m = models.get(S.open); if (!m) return; const [w, h] = size(), r = R.canvas.getBoundingClientRect(), k = w / R.canvas.clientWidth; const x = cam.pickAt[0] - r.left, y = cam.pickAt[1] - r.top; S.sel = R.pick(m, cam.view(), { hidden: S.hidden, only: S.only, w, h }, x * k, y * k); if (clicks > 1 && S.sel) frame(); upd(); };
-addEventListener('keydown', e => {
+addEventListener('keydown', e => { // preventDefault: a Mac beeps at a key that nobody took
   const pad = S.open && !$('#big').open && !e.altKey && !e.metaKey && !/^(INPUT|TEXTAREA)$/.test(e.target.tagName) && /^Numpad([137])$/.exec(e.code);
   if (pad) { e.preventDefault(); if (!e.repeat) look(VIEWS.find(v => v.pad === +pad[1] && v.back === e.ctrlKey)); return; }
-  if (!S.open && S.view === 'history' && e.key === 'Escape') { if ($('#hfind').value) { $('#hfind').value = ''; $('#hfind').oninput({ target: $('#hfind') }); } else go('bench'); return; }
+  if (!S.open && S.view === 'history' && e.key === 'Escape') { e.preventDefault(); if ($('#hfind').value) { $('#hfind').value = ''; $('#hfind').oninput({ target: $('#hfind') }); } else go('bench'); return; }
   if (!S.open || $('#big').open || e.ctrlKey || e.altKey || e.metaKey) return;
   const typing = /^(INPUT|TEXTAREA)$/.test(e.target.tagName);
-  if (e.key === 'Escape') { if (typing && S.find) { $('#find').value = S.find = ''; upd(); } else if (S.sel) { S.sel = null; upd(); } else close(); return; }
+  if (e.key === 'Escape') { e.preventDefault(); if (typing && S.find) { $('#find').value = S.find = ''; upd(); } else if (S.sel) { S.sel = null; upd(); } else close(); return; }
   if (typing) return;
-  if (e.code === 'KeyF') { frame(); e.preventDefault(); } else if (e.code === 'KeyG') { if (!e.repeat) { toggleGrid(); modes(); redraw(); } } else if (/^Digit[1-5]$/.test(e.code)) { S.mode = +e.code[5] - 1; modes(); redraw(); }
+  if (e.code === 'KeyF') { frame(); e.preventDefault(); } else if (e.code === 'KeyG') { e.preventDefault(); if (!e.repeat) { toggleGrid(); modes(); redraw(); } } else if (/^Digit[1-5]$/.test(e.code)) { e.preventDefault(); S.mode = +e.code[5] - 1; modes(); redraw(); }
 });
 window.__hub = { S, H, models, cam, R, redraw }; // for the tests
 setLang(getLang()); render(); poke();

@@ -11,9 +11,13 @@ const pt = () => /^pt/i.test(ObjC.unwrap($.NSLocale.preferredLanguages.objectAtI
 
 const read = at => { const s = ObjC.unwrap($.NSString.stringWithContentsOfFileEncodingError(at, $.NSUTF8StringEncoding, null)); if (!s) throw new Error('File not found: ' + at); return JSON.parse(s); };
 
-function address() {
+function server(what) {
   const home = read(ObjC.unwrap($.NSBundle.mainBundle.resourcePath) + '/launcher.json').home, cfg = read(home + '/app/launcher.json');
-  const url = me.doShellScript(`${quote(cfg.python)} ${quote(home + '/app/server.py')} --address 2>&1`).trim().split(/[\r\n]+/).pop();
+  return me.doShellScript(`${quote(cfg.python)} ${quote(home + '/app/server.py')} ${what} 2>&1`).trim();
+}
+
+function address() {
+  const url = server('--address').split(/[\r\n]+/).pop();
   if (!/^http:\/\/127\.0\.0\.1:\d+\/#./.test(url)) throw new Error(url);
   return url;
 }
@@ -29,20 +33,19 @@ function run() {
 
 function show() {
   if (!$.HubWindow) ObjC.registerSubclass({ name: 'HubWindow', protocols: ['NSWindowDelegate'], methods: {
-    'windowWillClose:': { types: ['void', ['id']], implementation: () => { bye(); $.NSApp.terminate(null); } } } });
+    'windowWillClose:': { types: ['void', ['id']], implementation: () => $.NSApp.terminate(null) },
+    'appWillEnd:': { types: ['void', ['id']], implementation: bye } } });  // the window, Cmd+Q, the menu and the Dock all end here
   const box = $.NSMakeRect(0, 0, 1440, 900), w = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(box, 15, 2, false); // title, close, minimize, resize
   w.releasedWhenClosed = false; w.title = 'Blender Hub'; w.minSize = $.NSMakeSize(640, 420);
   w.backgroundColor = $.NSColor.colorWithSRGBRedGreenBlueAlpha(.07, .08, .09, 1);
   const web = $.WKWebView.alloc.initWithFrameConfiguration(box, $.WKWebViewConfiguration.alloc.init);
   w.contentView = web; w.center; w.setFrameAutosaveName('BlenderHub'); G.delegate = $.HubWindow.alloc.init; w.delegate = G.delegate;
+  $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(G.delegate, 'appWillEnd:', 'NSApplicationWillTerminateNotification', $());
   G.win = w; G.web = web; load(); w.makeKeyAndOrderFront(null); w.makeFirstResponder(web);
 }
 
 // the page cannot be trusted to say it when its window goes away
-function bye() {
-  const [base, key] = G.url.split('/#');
-  try { me.doShellScript(`/usr/bin/curl -s -m 2 -X POST -H ${quote('Authorization: Bearer ' + key)} -H 'Content-Type: application/json' -d '{}' ${quote(base + '/api/bye')}`); } catch (e) { }
-}
+function bye() { if (!G.gone) { G.gone = true; try { server('--bye'); } catch (e) { } } }
 
 function load() { G.web.loadRequest($.NSURLRequest.requestWithURL($.NSURL.URLWithString(G.url))); }
 

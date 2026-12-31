@@ -167,7 +167,8 @@ bash install.sh --app --uninstall            # remove only the app, or move it t
 bash install.sh --claude-desktop --uninstall # remove everything but your work
 ```
 - **Clone into a folder such as `~/Blender-Hub`**, not Desktop, Documents, Downloads or iCloud: macOS asks each program for permission to read those.
-- **The app** is **Blender Hub** in `~/Applications` (also in Launchpad and Spotlight): a window of its own, not a browser tab. It is built on your Mac with a tool of macOS from a text file of this repository and signed for this Mac only. Nothing is downloaded, so there is no warning about an unknown developer.
+- **The app** is **Blender Hub** in `~/Applications` (also in Spotlight): a window of its own, not a browser tab. It is built on your Mac with a tool of macOS from a text file of this repository and signed for this Mac only. Nothing is downloaded, so there is no warning about an unknown developer.
+- **Other commands of this page:** `python3` instead of `python`, and `/` instead of `\`: `python3 previews.py`, `python3 tests/test_app.py system`.
 - **The state folder** is `~/Library/Application Support/blender-hub`.
 - **Memory:** a Mac has no video memory of its own, so a Blender window counts with about 3.7 GB.
 - **How it was tested:** on the Apple Silicon Macs of GitHub, at every change ([macOS workflow](.github/workflows/mac.yml)), not yet on a Mac in daily use. If something is wrong, please open an issue with the text of the installer.
@@ -304,7 +305,7 @@ For fully independent tasks (10 different assets), give each agent its own **exc
 | `hub_list_archives` / `hub_restore_archive` | Work archived when it was approved, or when a worker was recycled or its name reused, newest first (`name`: of the worker or of the work); restore it into a new worker with its agent keys. `hub_acquire` with its label is the usual way back. |
 
 ## The app (BlenderHub.exe)
-Optional (see [Install](#install-humans)). Opens by itself when an agent starts working (without taking the keyboard from you), or from the **Blender Hub** desktop shortcut; on a Mac from `~/Applications`, Launchpad or Spotlight. Close it whenever you like: the agents go on, and it does not reopen on its own for 8 hours.
+Optional (see [Install](#install-humans)). Opens by itself when an agent starts working (without taking the keyboard from you), or from the **Blender Hub** desktop shortcut; on a Mac from `~/Applications` or Spotlight. Close it whenever you like: the agents go on, and it does not reopen on its own for 8 hours.
 
 - **Bench:** one card per job in progress with a live 3D preview, the current step, triangles, parts, the running creation time and the number of reviews. Below, **Recent**: what was finished while you were not looking, marked *New* until you open it. What you did not open yet stays for a week; what you did, for a day.
 - **History:** every model the agents ever made, newest first, with search by model, agent or file name. Each keeps its last shape in 3D, latest photo, agents, activity, creation date, total creation time and reviews. *Delete from history* removes the record, never a `.blend`. Models made before 0.15 are listed with what is known of them (date, agent and photo; not their time); `python previews.py` gives them their 3D shape from their autosaves.
@@ -476,7 +477,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design, the guarantees 
 
 ## Security
 - The app's server listens on **127.0.0.1 only**, needs a random key (kept in the state folder, so that a window left open works again after a restart), checks `Host` and `Origin`, and can only read: it has no endpoint that runs anything in Blender. The only things it changes are the app's own: what was seen, and records you delete from the history. Worker secrets, lease tokens, agent keys and folders never reach the page (a path in a note or an error is cut down to its last name).
-- Workers listen on **127.0.0.1 only** and require a per-worker secret; leases require tokens. This separates sessions; it is **not** a sandbox.
+- Workers listen on **127.0.0.1 only** and require a per-worker secret (kept in the state folder; on a Mac never on a command line, which other accounts could read); leases require tokens. This separates sessions; it is **not** a sandbox.
 - `hub_exec` runs **arbitrary Python** inside Blender with your user's permissions — the same trust level as any Blender MCP add-on. Only connect AI clients you trust.
 
 ## License

@@ -24,7 +24,7 @@ jobs:
       matrix:
         include:
           - { name: system, probe: true, parts: "system macapp server which previews" }
-          - { name: suite, suite: "core life mcp", parts: "" }
+          - { name: suite, suite: "core life mcp window", parts: "" }
           - { name: pictures, parts: "render live export photo images paint pictures scatter kits sources" }
           - { name: work, parts: "rig joints robust safe history record reviews names notices again models closed files sets mixups newest apart rounds between rush beside handover saveback" }
     name: ${{ matrix.name }}

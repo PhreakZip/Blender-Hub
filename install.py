@@ -408,6 +408,21 @@ def _bundle_home(bundle):
         return None
 
 
+def _is_ours(bundle):
+    """Of this folder, or of a hub that is no longer where it was (moved, renamed or deleted)."""
+    home = _bundle_home(bundle)
+    return bool(home) and (path_key(os.path.abspath(home)) == path_key(HERE) or _bundle_id(bundle) == BUNDLE_ID and not os.path.isfile(os.path.join(home, "hub.py")))
+
+
+def _bundle_id(bundle):
+    import plistlib
+    try:
+        with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as f:
+            return plistlib.load(f).get("CFBundleIdentifier")
+    except (OSError, ValueError, AttributeError, plistlib.InvalidFileException):
+        return None
+
+
 def _tool(*cmd):
     r = subprocess.run(cmd, capture_output=True, text=True, errors="replace", stdin=subprocess.DEVNULL)
     if r.returncode != 0:
@@ -420,6 +435,8 @@ def build_bundle(bundle):
     downloaded, so Gatekeeper has nothing to ask. Python is read from app/launcher.json at each start: the bundle is signed
     (for this computer only) and may not change."""
     import plistlib
+    if os.path.lexists(bundle) and _bundle_id(bundle) != BUNDLE_ID:
+        raise RuntimeError(f"{bundle} is another program: move it away first")
     tmp = tempfile.mkdtemp(prefix="blender-hub-app-")
     try:
         new = os.path.join(tmp, "Blender Hub.app")
@@ -444,13 +461,15 @@ def build_bundle(bundle):
         subprocess.run([sys.executable, os.path.join(HERE, "app", "server.py"), "--close"], timeout=20, capture_output=True)
         os.makedirs(os.path.dirname(bundle), exist_ok=True)
         shutil.rmtree(bundle, ignore_errors=True)
+        if os.path.lexists(bundle):
+            raise RuntimeError(f"the old {bundle} could not be removed")
         shutil.move(new, bundle)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
 def _have_app():
-    return _bundle_home(mac_bundle()) == HERE if MAC else os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe"))
+    return _is_ours(mac_bundle()) if MAC else os.path.isfile(os.path.join(HERE, "app", "BlenderHub.exe"))
 
 
 def _version():
@@ -468,7 +487,7 @@ def build_mac_app():
         return
     _launcher(bundle=bundle)
     _show_again(cfg["state"])
-    say(f"app ready: {bundle} (also in Launchpad and Spotlight). To uninstall only the app, move it to the Trash", "ok")
+    say(f"app ready: {bundle} (also in Spotlight). To uninstall only the app, move it to the Trash", "ok")
 
 
 def remove_mac_app():
@@ -481,12 +500,15 @@ def remove_mac_app():
         subprocess.run([sys.executable, os.path.join(HERE, "app", "server.py"), "--close"], timeout=20, capture_output=True)
     except (OSError, subprocess.SubprocessError):
         pass
-    if _bundle_home(bundle) == HERE:  # another copy of the hub has its own
+    ours = _is_ours(bundle)
+    if ours:
         shutil.rmtree(bundle, ignore_errors=True)
     try:
         os.remove(os.path.join(HERE, "app", "launcher.json"))
     except OSError:
         pass
+    if os.path.lexists(bundle):
+        say(f"{bundle} was left where it is: " + ("it could not be removed, move it to the Trash" if ours else "it belongs to another copy of the hub"), "warn")
     say("app removed; models, history and autosaves stay in the blender-hub state folder. From now on each job opens a Blender window "
         "(if an entry has BLENDER_HUB_GUI_DEFAULT=0, not before you register it again with --no-app)", "ok")
 

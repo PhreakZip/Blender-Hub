@@ -3,6 +3,7 @@
 The hub, the worker (inside Blender), the app and the installer import it. Nothing here keeps a state."""
 import contextlib
 import ctypes
+import hashlib
 import os
 import re
 import signal
@@ -24,6 +25,11 @@ SUPPORT = os.path.join(os.path.expanduser("~"), "Library", "Application Support"
 def default_state_dir():
     """Where the hub keeps its state when BLENDER_HUB_STATE does not say it."""
     return os.path.join(SUPPORT if MAC else os.environ.get("LOCALAPPDATA", HERE), "blender-hub")
+
+
+def private(folder):
+    """Makes the folder of the state. On a Mac only its owner may look inside: keys lie there (on Windows others cannot anyway)."""
+    os.makedirs(folder, **({"mode": 0o700} if MAC else {}), exist_ok=True)
 
 
 # ---------------------------------------------------------------- paths
@@ -66,7 +72,7 @@ else:
 @contextlib.contextmanager
 def locked(path, timeout, message, step=0.05):
     """Holds the lock of this file, or raises TimeoutError(message)."""
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    private(os.path.dirname(path))
     f = open(path, "a+")
     t0 = time.time()
     while True:
@@ -154,6 +160,28 @@ def kill(pid):
     else:
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.kill(int(pid), signal.SIGKILL)
+
+
+def secret_args(folder, secret):
+    """How a worker is told its secret. On a Mac every account can read the command lines of all programs: a file that only
+    this user can read, and that the worker deletes."""
+    if not MAC:
+        return ["--secret", secret]
+    path = _secret_file(folder, secret)
+    with open(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w") as f:
+        f.write(secret)
+    return ["--secret-file", path]
+
+
+def _secret_file(folder, secret):
+    return os.path.join(folder, "start-" + hashlib.sha256(secret.encode()).hexdigest()[:16])
+
+
+def forget_secret(folder, secret):
+    """The file of a worker that ended before it read it."""
+    if MAC:
+        with contextlib.suppress(OSError):
+            os.remove(_secret_file(folder, secret))
 
 
 def end(pid):

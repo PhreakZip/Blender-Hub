@@ -7,7 +7,7 @@ hub_acquire / hub_lease returns; it goes into every tool call. That way several 
 in the same MCP process (the Claude Desktop case) stay separate, and a server restart
 locks nobody out: the token lives in the worker.
 
-Registry: %LOCALAPPDATA%/blender-hub/registry.json, on a Mac ~/Library/Application Support/blender-hub (or BLENDER_HUB_STATE), guarded by an
+Registry: %LOCALAPPDATA%/blender-hub/registry.json, on a Mac ~/Library/Application Support/blender-hub (or BLENDER_HUB_STATE), guarded by a
 file lock (the system releases it by itself if the process dies). What Windows and macOS do differently is in hub_system.py.
 """
 import os
@@ -484,7 +484,7 @@ def ensure_render():
             log_path = os.path.join(STATE_DIR, "_render.log")
             with open(log_path, "w", encoding="utf-8", errors="replace") as log:
                 p = subprocess.Popen([BLENDER, "-b", "--factory-startup", "--python", WORKER, "--", "--port", str(port),
-                                      "--name", "_render", "--secret", secret, "--role", "render", "--autosave", "0",
+                                      "--name", "_render", *hub_system.secret_args(STATE_DIR, secret), "--role", "render", "--autosave", "0",
                                       "--idle", RENDER_IDLE_S, "--state", STATE_DIR],
                                      stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, **hub_system.detached())
             hub_system.collect(p)
@@ -496,6 +496,7 @@ def ensure_render():
                     _write_json(RENDER_FILE, rec)
                     return rec
                 time.sleep(0.1)
+            hub_system.forget_secret(STATE_DIR, secret)
             if p.poll() is None:
                 p.kill()
         raise RuntimeError("the render worker did not start")
@@ -730,7 +731,7 @@ class Hub:
                 os.makedirs(os.path.dirname(keys_path), exist_ok=True)
                 shutil.copyfile(keys_from, keys_path)
             cmd = [BLENDER] + ([] if gui else ["-b"]) + ["--factory-startup"] + ([blend] if blend else []) + [
-                "--python", WORKER, "--", "--port", str(port), "--name", name, "--secret", secret,
+                "--python", WORKER, "--", "--port", str(port), "--name", name, *hub_system.secret_args(STATE_DIR, secret),
                 "--idle", WINDOW_IDLE_S if gui else IDLE_S, "--autosave", AUTOSAVE_S, "--state", STATE_DIR, "--keys", keys_path,
                 "--keep", "20"]
             with open(log_path, "w", encoding="utf-8", errors="replace") as log:
@@ -763,6 +764,7 @@ class Hub:
                     pass
                 time.sleep(0.1)
             code = p.poll()
+            hub_system.forget_secret(STATE_DIR, secret)
             with _locked():
                 reg = _read_reg()
                 if reg.get(name, {}).get("secret") == secret:  # it may be another one already

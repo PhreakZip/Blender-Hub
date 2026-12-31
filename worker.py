@@ -68,7 +68,7 @@ BASE = "base"
 # ---------------------------------------------------------------- arguments
 def _args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
-    out = {"port": "9881", "name": "worker", "host": "127.0.0.1", "secret": "", "idle": "1800",
+    out = {"port": "9881", "name": "worker", "host": "127.0.0.1", "secret": "", "secret-file": "", "idle": "1800",
            "autosave": "300", "keep": "5", "state": os.path.join(os.environ.get("TEMP", "."), "blender-hub"),
            "keys": "", "role": "model"}
     i = 0
@@ -79,6 +79,10 @@ def _args():
             i += 2
         else:
             i += 1
+    if out["secret-file"]:  # a Mac: hub_system.secret_args
+        with open(out["secret-file"], encoding="utf-8") as f:
+            out["secret"] = f.read().strip()
+        os.remove(out["secret-file"])
     for k in ("port", "keep"):
         out[k] = int(out[k])
     for k in ("idle", "autosave"):
