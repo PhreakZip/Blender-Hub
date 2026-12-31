@@ -2291,7 +2291,10 @@ for x in k_.all_objects: x.location.y += 7
             r = [H._call("p1", "turntable", token=t, agent="A", collection="M", views=1, size=128, shading=sh, sheet=False, force=True)["result"] for sh in ("solid", "wireframe")]
             f.append([x["frames"][0] for x in r])
             told.append(r[0].get("warning"))
-        check(f"a kit scattered by nodes keeps its cutters out when the model is hidden by its {name}, and says so", all(same(x, y) for x, y in zip(*f)) and "left out of its kit as cutters: hole" in str(told[1]) and "drawn" not in str(told[1]), (f, told))
+        good = [same(x, y) for x, y in zip(*f)] + ["left out of its kit as cutters: hole" in str(told[1]), "drawn" not in str(told[1])]
+        check(f"a kit scattered by nodes keeps its cutters out when the model is hidden by its {name}, and says so", all(good), None if all(good) else (good, told, run(H, "p1", t, """
+G = refresh.__globals__; a = bpy.data.collections['M']; obs = [o for o in a.all_objects if o.type in G['MESH_TYPES']]; s = G['_sources'](obs)
+result = [[(o.name, o.visible_get(), o.hide_viewport, o.hide_get(), o.hide_render, [m.type + ':' + ','.join(v.name for v in G['_uses'](m)) for m in o.modifiers]) for o in obs], [sorted(x) for x in s], sorted(G['_seen_through'](obs, s[1])), bpy.app.version_string]""")))
     # kit parts, or the empties, that are also linked somewhere else do not keep the houses of a hidden model away
     wall = "cube('wall', 1, (0, 0, .5), (1, .8, .5), k_); cube('roof', .6, (0, 0, 1.2), (.8, .2, .1), k_); z = bpy.data.collections.new('Library'); bpy.context.scene.collection.children.link(z); "
     for name, put_ in (("the parts", "[z.objects.link(o) for o in k_.objects]"), ("the empties", "[z.objects.link(o) for o in a.objects]")):
@@ -6011,7 +6014,7 @@ def part_macapp(hub, H):
     env.pop("BLENDER_HUB_APP", None)
     sh = lambda *a, **k: subprocess.run(a, capture_output=True, text=True, env=env, stdin=subprocess.DEVNULL, timeout=120, **k)
     server = lambda *a: sh(sys.executable, os.path.join(copy, "app", "server.py"), *a, "--state", state)
-    mine = lambda: [pid for pid, line in S.processes() if line.startswith(app)]
+    mine = lambda: S.programs_in(app)
     front = lambda: sh("sh", "-c", "lsappinfo info -only name `lsappinfo front`").stdout.strip()
     gui = lambda: sh(sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import hub; print(hub.gui_default())", copy).stdout.strip()
 
@@ -6048,7 +6051,7 @@ def part_macapp(hub, H):
         a = mine()
         sh("open", app)
         time.sleep(2)
-        check("opened by the user: the same window comes to the front", mine() == a and "Blender Hub" in front(), (a, mine(), front()))
+        check("opened by the user: the same window comes to the front", a and mine() == a and "Blender Hub" in front(), (a, mine(), front()))
         sh("open", "-a", "TextEdit")
         time.sleep(1)
         server("--open")
@@ -6057,7 +6060,7 @@ def part_macapp(hub, H):
         r = sh("bash", os.path.join(copy, "install.sh"), "--app")
         check("installed again over itself", r.returncode == 0 and os.path.isdir(app) and until(lambda: not mine(), 5), (r.stdout, mine()))
         sh("open", app)
-        until(lambda: mine() and seen())
+        check("the new one opens too", until(lambda: mine() and seen()), mine())
         r = sh("bash", os.path.join(copy, "install.sh"), "--app", "--uninstall")
         check("uninstalled: the window closes, the app is gone, the work stays, agents open windows again", r.returncode == 0 and not os.path.exists(app) and until(lambda: not mine(), 5)
               and os.path.isdir(state) and gui() == "True", (r.stdout + r.stderr, mine(), gui()))

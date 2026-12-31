@@ -843,7 +843,7 @@ def _bundle():
 def _mac_app():
     """The process of Blender Hub.app: macOS keeps it to one, with one window."""
     b = _bundle()
-    return [pid for pid, line in hub_system.processes() if line.startswith(os.path.join(b, "Contents", "MacOS") + "/")] if b else []
+    return hub_system.programs_in(os.path.join(b, "Contents", "MacOS")) if b else []
 
 
 def _app_windows():

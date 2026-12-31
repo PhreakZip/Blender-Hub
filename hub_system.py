@@ -168,6 +168,12 @@ def processes():
     return [(int(a), b) for a, b in re.findall(r"^\s*(\d+) (.*)$", out, re.M)]
 
 
+def programs_in(folder):
+    """The PIDs of this user's programs on a Mac that lie in a folder. The system may name it by another path (/private/var)."""
+    at = path_key(os.path.abspath(folder)) + "/"
+    return [pid for pid, line in processes() if path_key(line).startswith(at)]
+
+
 def detached():
     """Arguments of Popen for a process that does not depend on this one or its console."""
     return {"creationflags": NO_WINDOW} if WINDOWS else {"start_new_session": True}

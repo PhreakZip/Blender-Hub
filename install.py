@@ -15,7 +15,7 @@ Options:
     --config PATH    Claude Desktop config file (default: auto-detect; required if several exist)
     --name NAME      MCP server name (default: blender-hub)
     --module N=PATH  load a Python file into every hub_exec as `N`; repeat the flag for several
-                     (install.ps1: -Module "K=a.py","L=b.py"), e.g. --module K=C:\kits\kit.py
+                     (install.ps1: -Module "K=a.py","L=b.py"), e.g. --module K=C:\\kits\\kit.py
     --app            only (re)build the app: app\\BlenderHub.exe, its desktop icon and its entry in Windows' list of apps;
                      on a Mac, Blender Hub in ~/Applications
                      (with --uninstall: only remove them)
