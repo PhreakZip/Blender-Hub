@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { name: system, probe: true, parts: "system macapp server which previews" }
+          - { name: system, install: true, parts: "system macapp server which previews" }
           - { name: suite, suite: "core life mcp window", parts: "" }
           - { name: pictures, parts: "render live export photo images paint pictures scatter kits sources" }
           - { name: work, parts: "rig joints robust safe history record reviews names notices again models closed files sets mixups newest apart rounds between rush beside handover saveback" }
@@ -36,12 +36,8 @@ jobs:
           V=5.3.1; B=blender-$V-macos-arm64.dmg; U=https://download.blender.org/release/Blender5.3
           curl -fsSLO --retry 5 $U/$B; curl -fsSL --retry 5 $U/blender-$V.sha256 | grep " $B" | shasum -a 256 -c
           hdiutil attach -nobrowse -quiet -mountpoint /tmp/bl $B; ditto /tmp/bl/Blender.app /Applications/Blender.app; hdiutil detach -quiet /tmp/bl
-      - name: What this Mac does
-        if: matrix.probe
-        continue-on-error: true
-        run: BLENDER_EXE=/Applications/Blender.app/Contents/MacOS/Blender python3 tests/mac_probe.py
       - name: Installer
-        if: matrix.probe
+        if: matrix.install
         run: |
           python3 tests/ci_report.py "install.sh --check" bash install.sh --check
           PATH=/usr/bin:/bin python3 tests/ci_report.py "Python of Apple" /usr/bin/python3 install.py --claude-desktop --test --yes --no-app

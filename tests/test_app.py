@@ -6118,18 +6118,21 @@ def part_macapp(hub, H):
         time.sleep(2)
         check("also when it is asked for from the hub", mine() == a and "Blender Hub" in front(), (mine(), front()))
         closed = lambda: (json.load(open(os.path.join(state, "app-prefs.json"))).get("closed_at") or 0) > time.time() - 60
-        for how, quit_ in (("Cmd+Q", ["osascript", "-e", 'quit app id "io.github.phreakzip.blenderhub"']),
-                           ("its close button", ["osascript", "-l", "JavaScript", "-e", """ObjC.import('ApplicationServices'); const app = $.AXUIElementCreateApplication(%d), w = Ref(), b = Ref();
-const e = [$.AXUIElementCopyAttributeValue(app, $('AXWindows'), w)]; const win = ObjC.castRefToObject(w[0]).objectAtIndex(0); e.push($.AXUIElementCopyAttributeValue(win, $('AXCloseButton'), b)); e.push($.AXUIElementPerformAction(b[0], $('AXPress'))); e.join()"""])):
+        button = """ObjC.import('ApplicationServices'); const app = $.AXUIElementCreateApplication(%d), w = Ref(), b = Ref();
+const e = [$.AXUIElementCopyAttributeValue(app, $('AXWindows'), w)]; const win = ObjC.castRefToObject(w[0]).objectAtIndex(0); e.push($.AXUIElementCopyAttributeValue(win, $('AXCloseButton'), b)); e.push($.AXUIElementPerformAction(b[0], $('AXPress'))); e.join()"""
+        for how, ways in (("Cmd+Q", [["osascript", "-e", 'quit app id "io.github.phreakzip.blenderhub"']]),
+                          ("the close button of its window", [["osascript", "-l", "JavaScript", "-e", button],  # needs a permission that a test machine may not give
+                                                              ["osascript", "-e", 'tell application id "io.github.phreakzip.blenderhub" to close window 1']])):
             if not mine():
                 sh("open", app)
                 until(lambda: mine() and seen())
-            r = sh(*[x % mine()[0] if "%d" in x else x for x in quit_])
-            gone = until(lambda: not mine(), 8)
-            if not gone and "AX" in quit_[-1]:
-                print("the close button could not be pressed here (no permission):", r.stdout[-200:], r.stderr[-200:])
-                continue
-            check(f"closed with {how}: agents do not open it again for hours", gone and until(closed, 8), (gone, r.stdout + r.stderr, open(os.path.join(state, "app-prefs.json")).read()))
+            said = []
+            for way in ways:
+                r = sh(*[x % mine()[0] if "%d" in x else x for x in way])
+                said.append((r.stdout + r.stderr).strip()[-200:])
+                if until(lambda: not mine(), 6):
+                    break
+            check(f"closed with {how}: agents do not open it again for hours", not mine() and until(closed, 8), (mine(), said))
             until(lambda: not os.path.exists(os.path.join(state, "app.json")), 8)
             server("--auto")
             time.sleep(2)

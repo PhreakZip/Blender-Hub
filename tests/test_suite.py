@@ -1219,8 +1219,8 @@ result = bpy.context.mode
         time.sleep(0.5)
     check("window: autosave written a few seconds after the change", hubmod._blends(adir_g), round(time.time() - t0, 1))
     # a "user" edit (outside any agent command: Blender's own timer) also goes into the autosave.
-    # The edit fires 8 s after the agent's command, so the agent's own autosave is already out; then a NEWER
-    # autosave must appear after the edit (only the user-edit handler can cause it).
+    # The edit fires 8 s after the agent's command, so the agent's own autosave is already out; then another
+    # autosave must appear (only the user-edit handler can cause it): at once, the last one is long enough ago.
     res(ex("window1", tg, "G", """
 def _edit_like_user():
     bpy.data.objects['Suzanne'].location.x += 2.0
@@ -1232,11 +1232,12 @@ bpy.app.timers.register(_edit_like_user, first_interval=8.0)
     def newest():
         fs = [os.path.join(adir_g, f) for f in os.listdir(adir_g) if f.endswith(".blend")]
         return max((os.path.getmtime(f) for f in fs), default=0)
-    t0 = time.time()
-    while time.time() - t0 < 30 and newest() <= t_edit + 0.2:
+    time.sleep(max(0, t_edit - 1 - time.time()))
+    was, t0 = newest(), time.time()
+    while time.time() - t0 < 30 and newest() <= was:
         time.sleep(0.5)
     check("window: an edit made outside the agent's commands also goes into the autosave",
-          newest() > t_edit + 0.2, round(newest() - t_edit, 1))
+          was < t_edit - 1 and newest() > t_edit - 0.5, (round(was - t_edit, 1), round(newest() - t_edit, 1)))
     # recycling never closes the window
     H.call("window1", "release", token=tg)
     rec = _safe(lambda: H._recycle_one({"window1": H.workers()["window1"]}))
